@@ -1,0 +1,320 @@
+use crate::fonts::{FaceId, FontBook, Ink};
+use crate::scene::{self, GlyphRun, Item, PathOp, Rect, Stroke};
+use crate::subst::Rules;
+use hwp_model::{Equation, FontFace};
+use ttoryeot_equation::{Face, FaceKind, Frame, Metrics};
+
+fn baseline_fraction(equation: &Equation) -> f32 {
+    if equation.baseline > 0.0 && equation.baseline <= 100.0 {
+        equation.baseline as f32 / 100.0
+    } else {
+        0.85
+    }
+}
+
+pub(crate) fn items(fonts: &mut FontBook, equation: &Equation, rect: Rect) -> Vec<Item> {
+    let rules = Rules::builtin();
+    let Some(faces) = Faces::resolve(fonts, rules, &equation.font) else {
+        return Vec::new();
+    };
+    let pua = faces.pua;
+    let mut painter = EquationPainter::new(fonts, faces);
+    let Some(frame) = ttoryeot_equation::layout(equation, pua, &mut painter) else {
+        return Vec::new();
+    };
+    painter.ops(&frame, rect, baseline_fraction(equation), equation.color)
+}
+
+struct Faces {
+    pua: bool,
+    math: (FaceId, bool),
+    math_bold: (FaceId, bool),
+    italic: Option<(FaceId, bool)>,
+    italic_bold: Option<(FaceId, bool)>,
+    text: (FaceId, bool),
+    text_bold: (FaceId, bool),
+}
+
+impl Faces {
+    fn resolve(fonts: &FontBook, rules: &Rules, name: &str) -> Option<Self> {
+        let pick = |names: &[&str], bold: bool| -> Option<(FaceId, bool)> {
+            names
+                .iter()
+                .find_map(|candidate| fonts.find(candidate, bold))
+        };
+        let anything = || fonts.any_face().map(|id| (id, false));
+        let equation = (!name.is_empty())
+            .then(|| fonts.find(name, false))
+            .flatten()
+            .or_else(|| fonts.find("HyhwpEQ", false));
+        let text_face = |bold: bool| {
+            rules
+                .resolve(
+                    fonts,
+                    &FontFace::new("한컴바탕".to_string()),
+                    "hangul",
+                    bold,
+                )
+                .or_else(|| {
+                    pick(
+                        &[
+                            "Batang",
+                            "바탕",
+                            "NanumMyeongjo",
+                            "AppleMyungjo",
+                            "Liberation Serif",
+                        ],
+                        bold,
+                    )
+                })
+                .or_else(anything)
+        };
+        let math = equation
+            .or_else(|| {
+                pick(
+                    &[
+                        "Times New Roman",
+                        "Times",
+                        "Liberation Serif",
+                        "Nimbus Roman",
+                    ],
+                    false,
+                )
+            })
+            .or_else(|| text_face(false))?;
+        let math_bold = equation
+            .map(|(id, _)| (id, false))
+            .or_else(|| {
+                pick(
+                    &[
+                        "Times New Roman Bold",
+                        "Liberation Serif Bold",
+                        "Nimbus Roman Bold",
+                    ],
+                    true,
+                )
+            })
+            .unwrap_or(math);
+        let italic = equation.or_else(|| {
+            pick(
+                &[
+                    "Times New Roman Italic",
+                    "Liberation Serif Italic",
+                    "Nimbus Roman Italic",
+                ],
+                false,
+            )
+        });
+        let italic_bold = equation.or_else(|| {
+            pick(
+                &[
+                    "Times New Roman Bold Italic",
+                    "Liberation Serif Bold Italic",
+                    "Nimbus Roman Bold Italic",
+                ],
+                false,
+            )
+        });
+        let text = text_face(false).unwrap_or(math);
+        let text_bold = text_face(true).unwrap_or(text);
+        Some(Self {
+            math,
+            math_bold,
+            italic,
+            italic_bold,
+            text,
+            text_bold,
+            pua: equation.is_some(),
+        })
+    }
+
+    fn of(&self, face: Face) -> (FaceId, bool, bool) {
+        let (slot, synthetic) = match (face.kind, face.bold) {
+            (FaceKind::Math, false) => (self.math, false),
+            (FaceKind::Math, true) => (self.math_bold, false),
+            (FaceKind::Italic, false) => match self.italic {
+                Some(slot) => (slot, false),
+                None => (self.math, true),
+            },
+            (FaceKind::Italic, true) => match self.italic_bold {
+                Some(slot) => (slot, false),
+                None => match self.italic {
+                    Some(slot) => (slot, true),
+                    None => (self.math_bold, true),
+                },
+            },
+            (FaceKind::Text, false) => (self.text, false),
+            (FaceKind::Text, true) => (self.text_bold, false),
+        };
+        (slot.0, slot.1, synthetic)
+    }
+}
+
+struct EquationPainter<'a> {
+    fonts: &'a mut FontBook,
+    faces: Faces,
+    fallbacks: Vec<FaceId>,
+}
+
+fn is_stale(frame: &Frame, rect: Rect) -> bool {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return true;
+    }
+    let height_ratio = (frame.asc + frame.desc) / rect.height;
+    let width_ratio = frame.width / rect.width;
+    height_ratio > 1.2 || height_ratio < 0.7 || width_ratio > 1.45 || width_ratio < 0.55
+}
+
+impl Metrics for EquationPainter<'_> {
+    fn advance(&mut self, text: &str, face: Face) -> f32 {
+        let (id, _, _) = self.faces.of(face);
+        let mut width = 0.0;
+        for character in text.chars() {
+            if let Some(info) = self.fonts.glyph(id, character) {
+                width += info.advance;
+            }
+        }
+        width
+    }
+
+    fn ink(&mut self, text: &str, face: Face) -> Ink {
+        let (id, _, _) = self.faces.of(face);
+        self.fonts.ink(id, text)
+    }
+}
+
+impl<'a> EquationPainter<'a> {
+    fn new(fonts: &'a mut FontBook, faces: Faces) -> Self {
+        let rules = Rules::builtin();
+        let fallbacks = rules
+            .fallback_glyph
+            .iter()
+            .chain(&rules.fallback_serif)
+            .chain(&rules.fallback_gothic)
+            .filter_map(|name| fonts.find(name, false).map(|(id, _)| id))
+            .collect();
+        Self {
+            fonts,
+            faces,
+            fallbacks,
+        }
+    }
+
+    fn select(&mut self, text: &str, face: Face) -> (FaceId, bool, bool) {
+        let (id, bold, synthetic) = self.faces.of(face);
+        if text
+            .chars()
+            .all(|character| self.fonts.glyph(id, character).is_some())
+        {
+            return (id, bold, synthetic);
+        }
+        for fallback in &self.fallbacks {
+            let fallback = *fallback;
+            if text
+                .chars()
+                .all(|character| self.fonts.glyph(fallback, character).is_some())
+            {
+                return (fallback, false, false);
+            }
+        }
+        (id, bold, synthetic)
+    }
+
+    fn ops(&mut self, frame: &Frame, rect: Rect, scale_y_baseline: f32, color: u32) -> Vec<Item> {
+        let stale = is_stale(frame, rect);
+        let (scale, left, base) = if stale {
+            (1.0, rect.x, rect.y + frame.asc)
+        } else {
+            let scale = if rect.width > 0.0 {
+                (rect.width / frame.width).clamp(0.8, 1.25)
+            } else {
+                1.0
+            };
+            (
+                scale,
+                rect.x + ((rect.width - frame.width * scale) / 2.0).max(0.0),
+                rect.y + rect.height * scale_y_baseline,
+            )
+        };
+        let mut items = Vec::new();
+        for run in &frame.runs {
+            if run.text.is_empty() {
+                continue;
+            }
+            let (face, real_bold, synthetic_italic) = self.select(&run.text, run.face);
+            let mut glyphs = Vec::new();
+            let mut text = String::new();
+            let mut ranges = Vec::new();
+            let mut x = 0.0f32;
+            for character in run.text.chars() {
+                let Some(info) = self.fonts.glyph(face, character) else {
+                    continue;
+                };
+                let start = text.len();
+                text.push(character);
+                ranges.push(start..text.len());
+                glyphs.push((info.glyph, x));
+                x += info.advance * run.size;
+            }
+            if glyphs.is_empty() {
+                continue;
+            }
+            let baseline = base + run.y;
+            let stroke = (run.face.bold && !real_bold).then_some(run.size * 0.02);
+            if (run.vs - 1.0).abs() > 1e-4 {
+                items.push(Item::Transform([
+                    1.0,
+                    0.0,
+                    0.0,
+                    run.vs,
+                    0.0,
+                    baseline * (1.0 - run.vs),
+                ]));
+            }
+            items.push(Item::Glyphs(GlyphRun {
+                face,
+                size: run.size,
+                origin: (left + run.x * scale, baseline),
+                scale_x: scale * run.hs,
+                italic: synthetic_italic,
+                bold_stroke: stroke,
+                color,
+                glyphs,
+                text,
+                ranges,
+            }));
+            if (run.vs - 1.0).abs() > 1e-4 {
+                items.push(Item::Pop);
+            }
+        }
+        for rule in &frame.rules {
+            if rule.width <= 0.0 || rule.height <= 0.0 {
+                continue;
+            }
+            let area = Rect::new(
+                left + rule.x * scale,
+                base + rule.y,
+                rule.width * scale,
+                rule.height,
+            );
+            items.push(Item::Fill {
+                path: scene::rect_path(area),
+                color,
+                alpha: 1.0,
+            });
+        }
+        for seg in &frame.segs {
+            let a = (left + seg.a.0 * scale, base + seg.a.1);
+            let b = (left + seg.b.0 * scale, base + seg.b.1);
+            items.push(Item::Stroke {
+                path: vec![PathOp::Move(a.0, a.1), PathOp::Line(b.0, b.1)],
+                stroke: Stroke {
+                    width: seg.width,
+                    color,
+                    dash: Vec::new(),
+                },
+            });
+        }
+        items
+    }
+}

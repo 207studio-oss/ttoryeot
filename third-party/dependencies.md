@@ -1,7 +1,7 @@
 # 의존 크레이트 라이선스
 
 이 파일은 `cargo about generate`로 만듭니다. 직접 고치지 말고 `tools/licenses.sh`를 실행하세요.
-저장소 안의 크레이트(`ttoryeot-hwp-core`, `ttoryeot`, `ttoryeot-cli`, `ttoryeot-mcp`, `ttoryeot-alloc`)도
+저장소 안에서 crates.io에 올리는 크레이트도
 목록에 나오며, 이 저장소의 라이선스([LICENSING.md](../LICENSING.md))를 따릅니다. 올리지 않는
 `ttoryeot-ffi`와 `ttoryeot-score`는 목록에 없고 같은 라이선스를 따릅니다.
 
@@ -9,9 +9,9 @@
 
 - Apache License 2.0 (143)
 - MIT License (37)
+- GNU Affero General Public License v3.0 only (10)
 - Unicode License v3 (7)
 - BSD 3-Clause "New" or "Revised" License (5)
-- GNU Affero General Public License v3.0 only (4)
 - zlib License (2)
 - BSD Zero Clause License (1)
 - BSD 2-Clause "Simplified" License (1)
@@ -40,10 +40,16 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ### GNU Affero General Public License v3.0 only
 
-- ttoryeot-hwp-core 0.3.2
-- ttoryeot 0.3.2
-- ttoryeot-cli 0.3.2
-- ttoryeot-mcp 0.3.2
+- ttoryeot-hwp-core 0.3.3
+- hwp-hwp5 0.3.3
+- hwp-hwpml 0.3.3
+- hwp-hwpx 0.3.3
+- hwp-model 0.3.3
+- ttoryeot 0.3.3
+- ttoryeot-cli 0.3.3
+- ttoryeot-equation 0.3.3
+- ttoryeot-layout 0.3.3
+- ttoryeot-mcp 0.3.3
 
 ```text
 GNU AFFERO GENERAL PUBLIC LICENSE
@@ -286,7 +292,7 @@ You should also get your employer (if you work as a programmer) or school, if an
 
 ### Apache License 2.0
 
-- ttoryeot-alloc 0.3.2
+- ttoryeot-alloc 0.3.3
 - cmov 0.5.4
 - ctutils 0.4.7
 - kurbo 0.13.1

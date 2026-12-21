@@ -25,6 +25,24 @@ ignore = true
 
 # 207studio 자기 크레이트만 AGPL-3.0을 허용한다(제3자 의존성에는 허용하지 않는다). LICENSING.md 참고.
 
+[hwp-model]
+accepted = ["AGPL-3.0-only"]
+
+[hwp-hwp5]
+accepted = ["AGPL-3.0-only"]
+
+[hwp-hwpx]
+accepted = ["AGPL-3.0-only"]
+
+[hwp-hwpml]
+accepted = ["AGPL-3.0-only"]
+
+[ttoryeot-equation]
+accepted = ["AGPL-3.0-only"]
+
+[ttoryeot-layout]
+accepted = ["AGPL-3.0-only"]
+
 [ttoryeot]
 accepted = ["AGPL-3.0-only"]
 

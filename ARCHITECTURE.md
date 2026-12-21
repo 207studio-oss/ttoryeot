@@ -21,8 +21,14 @@ HWP/HWPX 바이트
 
 | 크레이트 | 종류 | 책임 |
 |---|---|---|
-| `hwp-core` (패키지 `ttoryeot-hwp-core`) | 엔진 라이브러리 | 입력 해석, 문서 모델, 응답 프레임 |
-| `ttoryeot` | 엔진 라이브러리 | 배치, 글꼴, PDF 쓰기 |
+| `hwp-model` | 엔진 라이브러리 | 공통 문서 모델, 기하, 정규화, 응답 프레임 |
+| `hwp-hwp5` | 엔진 라이브러리 | HWP5 파서 |
+| `hwp-hwpx` | 엔진 라이브러리 | HWPX 파서와 편집기 |
+| `hwp-hwpml` | 엔진 라이브러리 | HWPML 형식 감지 (파싱은 미지원) |
+| `hwp-core` (패키지 `ttoryeot-hwp-core`) | 엔진 라이브러리 | 형식 감지, 파서 선택, 구조 탐색과 공개 API |
+| `ttoryeot-equation` | 엔진 라이브러리 | 수식 스크립트 해석과 배치 |
+| `ttoryeot-layout` | 엔진 라이브러리 | 글꼴 색인·대체, 쪽 배치와 그리기 명령 |
+| `ttoryeot` | 엔진 라이브러리 | 공개 API, 문서 보기와 krilla PDF 쓰기 |
 | `ttoryeot-cli` | 실행 파일 | 명령줄 인터페이스, 운영체제 글꼴 폴더, `hwp-dump` |
 | `ttoryeot-mcp` | 실행 파일 | stdio MCP 서버, 운영체제 글꼴 폴더 |
 | `ttoryeot-ffi` | `staticlib` + 라이브러리 | C ABI, Swift 다리, iOS XCFramework |
@@ -31,17 +37,22 @@ HWP/HWPX 바이트
 
 ## 모듈 경계
 
-엔진은 `hwp-core`와 `ttoryeot`입니다. 나머지 크레이트는 모두 플랫폼 모듈입니다. 의존은 플랫폼에서
-엔진으로 한 방향만 흐릅니다.
+플랫폼 모듈은 `hwp-core`와 `ttoryeot`의 공개 API를 씁니다. 두 라이브러리는 아래 엔진을 조합합니다.
+화살표는 직접 의존하는 방향입니다.
 
 ```text
-ttoryeot-cli    ┐
-ttoryeot-mcp    │
-ttoryeot-ffi    ├──▶ ttoryeot ──▶ hwp-core
-ttoryeot-score  ┘
+hwp-core ──▶ hwp-model, hwp-hwp5, hwp-hwpx, hwp-hwpml
+hwp-hwp5, hwp-hwpx, hwp-hwpml ──▶ hwp-model
+
+ttoryeot ──▶ hwp-core, ttoryeot-layout
+ttoryeot-layout ──▶ hwp-model, ttoryeot-equation
+ttoryeot-equation ──▶ hwp-model
 
 ttoryeot-cli, ttoryeot-mcp, ttoryeot-ffi ──▶ ttoryeot-alloc
 ```
+
+수식 엔진은 `Metrics`로 글자 폭과 잉크 상자를 받아 수식의 상대 위치를 계산합니다.
+`ttoryeot-layout`이 글꼴을 고르고 치수를 제공하며, 계산된 결과를 장면에 그립니다.
 
 규칙은 다음과 같습니다.
 
@@ -53,7 +64,7 @@ ttoryeot-cli, ttoryeot-mcp, ttoryeot-ffi ──▶ ttoryeot-alloc
 
 `tools/check-boundaries.py`가 이 규칙을 검사합니다. `tools/test-check-boundaries.sh`는 위반을
 일부러 넣어 검사가 실제로 실패하는지 봅니다. `tools/check-module-removal.sh`는 모듈을 하나씩 지운
-트리가 빌드되는지 봅니다. `ttoryeot*` 디렉터리는 작업공간에 자동으로 들어오므로 새 모듈은 위 표를
+트리가 빌드되는지 봅니다. `hwp-*`와 `ttoryeot*` 디렉터리는 작업공간에 자동으로 들어오므로 새 모듈은 위 표를
 고치지 않아도 같은 규칙을 받습니다.
 
 | 모듈 | 디렉터리 | 지우는 법 |

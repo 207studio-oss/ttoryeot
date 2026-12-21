@@ -1,0 +1,19 @@
+[package]
+name = "ttoryeot-layout"
+version.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "또렷: 글꼴 색인, 문서 쪽 배치와 그리기 명령"
+readme = "../README.md"
+
+[dependencies]
+hwp-model.workspace = true
+ttoryeot-equation.workspace = true
+image.workspace = true
+krilla.workspace = true
+skrifa = "0.42"
+unicode-normalization = "0.1"
+imagesize = "0.14"

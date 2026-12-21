@@ -96,7 +96,13 @@ gh release create v0.3.0 ../ttoryeot-dist/ttoryeot-v0.3.0-* ../ttoryeot-dist/SHA
 
 ```bash
 (cd vendor/krilla && cargo publish)
+cargo publish -p hwp-model
+cargo publish -p hwp-hwp5
+cargo publish -p hwp-hwpx
+cargo publish -p hwp-hwpml
 cargo publish -p ttoryeot-hwp-core
+cargo publish -p ttoryeot-equation
+cargo publish -p ttoryeot-layout
 cargo publish -p ttoryeot
 cargo publish -p ttoryeot-alloc
 cargo publish -p ttoryeot-cli

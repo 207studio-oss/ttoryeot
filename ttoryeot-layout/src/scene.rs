@@ -1,0 +1,113 @@
+use crate::fonts::FaceId;
+use std::ops::Range;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct Page {
+    pub width: f32,
+    pub height: f32,
+    pub scale: f32,
+    pub items: Vec<Item>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Rect {
+    pub fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub fn right(&self) -> f32 {
+        self.x + self.width
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.height
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PathOp {
+    Move(f32, f32),
+    Line(f32, f32),
+    Cubic(f32, f32, f32, f32, f32, f32),
+    Close,
+}
+
+#[derive(Clone, Debug)]
+pub struct Stroke {
+    pub width: f32,
+    pub color: u32,
+    pub dash: Vec<f32>,
+}
+
+#[derive(Clone)]
+pub struct GlyphRun {
+    pub face: FaceId,
+    pub size: f32,
+    pub origin: (f32, f32),
+    pub scale_x: f32,
+    pub italic: bool,
+    pub bold_stroke: Option<f32>,
+    pub color: u32,
+    pub glyphs: Vec<(u32, f32)>,
+    pub text: String,
+    pub ranges: Vec<Range<usize>>,
+}
+
+#[derive(Clone)]
+pub enum ImageData {
+    Png(Arc<Vec<u8>>),
+    Jpeg(Arc<Vec<u8>>),
+    Gif(Arc<Vec<u8>>),
+    Webp(Arc<Vec<u8>>),
+    Bmp(Arc<Vec<u8>>),
+}
+
+#[derive(Clone)]
+pub enum Item {
+    Glyphs(GlyphRun),
+    Fill {
+        path: Vec<PathOp>,
+        color: u32,
+        alpha: f32,
+    },
+    Stroke {
+        path: Vec<PathOp>,
+        stroke: Stroke,
+    },
+    LinearFill {
+        rect: Rect,
+        from: (f32, f32),
+        to: (f32, f32),
+        stops: Vec<(f32, u32)>,
+    },
+    Image {
+        data: Arc<ImageData>,
+        rect: Rect,
+    },
+    Clip(Rect),
+    Transform([f32; 6]),
+    Pop,
+}
+
+pub fn rect_path(rect: Rect) -> Vec<PathOp> {
+    vec![
+        PathOp::Move(rect.x, rect.y),
+        PathOp::Line(rect.right(), rect.y),
+        PathOp::Line(rect.right(), rect.bottom()),
+        PathOp::Line(rect.x, rect.bottom()),
+        PathOp::Close,
+    ]
+}

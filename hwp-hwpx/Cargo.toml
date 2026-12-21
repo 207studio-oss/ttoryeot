@@ -1,0 +1,20 @@
+[package]
+name = "hwp-hwpx"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "또렷: HWPX 문서 파서와 편집기"
+readme = "../README.md"
+
+[dependencies]
+hwp-model.workspace = true
+aes.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+hmac.workspace = true
+quick-xml = "0.42"
+sha1.workspace = true
+sha2.workspace = true

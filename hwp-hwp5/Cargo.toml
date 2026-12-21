@@ -1,0 +1,20 @@
+[package]
+name = "hwp-hwp5"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "또렷: HWP5 문서 파서"
+readme = "../README.md"
+
+[dependencies]
+hwp-model.workspace = true
+aes.workspace = true
+cfb.workspace = true
+crc32fast.workspace = true
+des.workspace = true
+flate2.workspace = true
+serde.workspace = true
+sha1.workspace = true

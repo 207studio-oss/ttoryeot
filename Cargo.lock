@@ -780,6 +780,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "hwp-hwp5"
+version = "0.3.3"
+dependencies = [
+ "aes",
+ "cfb",
+ "crc32fast",
+ "des",
+ "flate2",
+ "hwp-model",
+ "serde",
+ "sha1",
+]
+
+[[package]]
+name = "hwp-hwpml"
+version = "0.3.3"
+dependencies = [
+ "hwp-model",
+]
+
+[[package]]
+name = "hwp-hwpx"
+version = "0.3.3"
+dependencies = [
+ "aes",
+ "crc32fast",
+ "flate2",
+ "hmac",
+ "hwp-model",
+ "quick-xml",
+ "sha1",
+ "sha2",
+]
+
+[[package]]
+name = "hwp-model"
+version = "0.3.3"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1634,13 +1677,11 @@ version = "0.3.3"
 dependencies = [
  "flate2",
  "image",
- "imagesize",
  "serde",
  "serde_json",
- "skrifa 0.42.1",
  "ttoryeot-hwp-core",
  "ttoryeot-krilla",
- "unicode-normalization",
+ "ttoryeot-layout",
 ]
 
 [[package]]
@@ -1665,6 +1706,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ttoryeot-equation"
+version = "0.3.3"
+dependencies = [
+ "hwp-model",
+]
+
+[[package]]
 name = "ttoryeot-ffi"
 version = "0.3.3"
 dependencies = [
@@ -1685,7 +1733,10 @@ dependencies = [
  "des",
  "flate2",
  "hmac",
- "quick-xml",
+ "hwp-hwp5",
+ "hwp-hwpml",
+ "hwp-hwpx",
+ "hwp-model",
  "serde",
  "serde_json",
  "sha1",
@@ -1718,6 +1769,19 @@ dependencies = [
  "xmp-writer",
  "yoke",
  "zune-jpeg",
+]
+
+[[package]]
+name = "ttoryeot-layout"
+version = "0.3.3"
+dependencies = [
+ "hwp-model",
+ "image",
+ "imagesize",
+ "skrifa 0.42.1",
+ "ttoryeot-equation",
+ "ttoryeot-krilla",
+ "unicode-normalization",
 ]
 
 [[package]]

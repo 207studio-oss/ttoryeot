@@ -15,14 +15,19 @@ categories = ["parser-implementations"]
 name = "hwp_core"
 
 [dependencies]
-aes = "0.9"
-cfb = "0.15"
-crc32fast = "1"
-des = { version = "0.9", default-features = false }
-flate2 = "1"
-hmac = { version = "0.13", default-features = false }
-quick-xml = "0.42"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha1 = { version = "0.11", default-features = false }
-sha2 = { version = "0.11", default-features = false }
+hwp-model.workspace = true
+hwp-hwp5.workspace = true
+hwp-hwpx.workspace = true
+hwp-hwpml.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+aes.workspace = true
+cfb.workspace = true
+crc32fast.workspace = true
+des.workspace = true
+flate2.workspace = true
+hmac.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true

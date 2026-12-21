@@ -302,8 +302,14 @@ iOS 기기·시뮬레이터용 XCFramework와 Swift 호출 방법은 [iOS 문서
 
 | 경로 | 크레이트 | 하는 일 |
 |---|---|---|
-| `hwp-core/` | `ttoryeot-hwp-core` | 엔진. HWP5·HWPX 파서, 공통 문서 모델 |
-| `ttoryeot/` | `ttoryeot` | 엔진. 쪽 배치, 글꼴 색인·대체, krilla PDF 쓰기 |
+| `hwp-model/` | `hwp-model` | 엔진. 공통 문서 모델, 기하, 정규화, 응답 프레임 |
+| `hwp-hwp5/` | `hwp-hwp5` | 엔진. HWP5 파서 |
+| `hwp-hwpx/` | `hwp-hwpx` | 엔진. HWPX 파서와 편집기 |
+| `hwp-hwpml/` | `hwp-hwpml` | 엔진. HWPML 형식 감지 (파싱은 미지원) |
+| `hwp-core/` | `ttoryeot-hwp-core` | 엔진. 형식 감지, 파서 선택, 구조 탐색과 공개 API |
+| `ttoryeot-equation/` | `ttoryeot-equation` | 엔진. 수식 스크립트 해석과 배치 |
+| `ttoryeot-layout/` | `ttoryeot-layout` | 엔진. 글꼴 색인·대체, 쪽 배치와 그리기 명령 |
+| `ttoryeot/` | `ttoryeot` | 엔진. 공개 API, 문서 보기와 krilla PDF 쓰기 |
 | `ttoryeot-cli/` | `ttoryeot-cli` | 플랫폼. `ttoryeot` 명령줄 도구, `hwp-dump` |
 | `ttoryeot-mcp/` | `ttoryeot-mcp` | 플랫폼. stdio MCP 서버 |
 | `ttoryeot-ffi/` | `ttoryeot-ffi` | 플랫폼. C ABI, Swift 다리, iOS XCFramework |

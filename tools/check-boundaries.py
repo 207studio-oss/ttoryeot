@@ -7,7 +7,17 @@ import subprocess
 import sys
 from pathlib import Path
 
-ENGINE = {"ttoryeot-hwp-core", "ttoryeot"}
+ENGINE_DEPS = {
+    "hwp-model": set(),
+    "hwp-hwp5": {"hwp-model"},
+    "hwp-hwpx": {"hwp-model"},
+    "hwp-hwpml": {"hwp-model"},
+    "ttoryeot-hwp-core": {"hwp-model", "hwp-hwp5", "hwp-hwpx", "hwp-hwpml"},
+    "ttoryeot-equation": {"hwp-model"},
+    "ttoryeot-layout": {"hwp-model", "ttoryeot-equation"},
+    "ttoryeot": {"ttoryeot-hwp-core", "ttoryeot-layout"},
+}
+ENGINE = set(ENGINE_DEPS)
 SHARED = {"ttoryeot-alloc"}
 FORBIDDEN_ENGINE_DEPS = {
     "libc", "windows", "windows-sys", "winapi", "objc", "objc2", "cocoa",
@@ -80,10 +90,12 @@ def check_engine(package, root, errors):
             errors.append(f"{name}: 대상별 의존을 두지 않는다. {dep_name} ({dep['target']})")
         if dep_name in FORBIDDEN_ENGINE_DEPS:
             errors.append(f"{name}: 플랫폼 크레이트에 직접 의존하지 않는다. {dep_name}")
+        if dep_name in ENGINE:
+            if dep_name not in ENGINE_DEPS[name]:
+                errors.append(f"{name}: 허용되지 않은 엔진 의존. {dep_name}")
+            continue
         path = dep.get("path")
         if not path:
-            continue
-        if dep_name in ENGINE:
             continue
         if Path(path).resolve().is_relative_to(root / "vendor"):
             continue

@@ -54,6 +54,14 @@ P
 expect_clean
 
 fresh
+toml_after_dependencies "$work/tree/hwp-hwpx/Cargo.toml" 'hwp-hwp5.workspace = true'
+expect_violation '형식별 파서끼리 의존' '허용되지 않은 엔진 의존.*hwp-hwp5'
+
+fresh
+toml_after_dependencies "$work/tree/ttoryeot-equation/Cargo.toml" 'hwp-core.workspace = true'
+expect_violation '수식 엔진이 파서에 의존' '허용되지 않은 엔진 의존.*ttoryeot-hwp-core'
+
+fresh
 fake_module ttoryeot-fake-a
 toml_after_dependencies "$work/tree/hwp-core/Cargo.toml" 'ttoryeot-fake-a = { path = "../ttoryeot-fake-a" }'
 expect_violation '엔진이 플랫폼 모듈에 의존' '플랫폼 모듈에 의존'
@@ -100,7 +108,7 @@ printf '\npub fn read() -> Option<String> { std::env::var("X").ok() }\n' >> "$wo
 expect_violation '엔진의 환경 변수' '환경 변수'
 
 fresh
-printf '\npub const FONTS: &str = "/System/Library/Fonts";\n' >> "$work/tree/ttoryeot/src/fonts.rs"
+printf '\npub const FONTS: &str = "/System/Library/Fonts";\n' >> "$work/tree/ttoryeot-layout/src/fonts.rs"
 expect_violation '엔진의 운영체제 경로' '운영체제 경로'
 
 fresh

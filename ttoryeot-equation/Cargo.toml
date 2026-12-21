@@ -1,0 +1,13 @@
+[package]
+name = "ttoryeot-equation"
+version.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "또렷: 한글 수식 스크립트 해석 및 배치"
+readme = "../README.md"
+
+[dependencies]
+hwp-model.workspace = true

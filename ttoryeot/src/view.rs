@@ -1,16 +1,13 @@
-//! 보기 전용 조회: 문서 정보, 쪽 범위, 텍스트 추출.
-
 use std::collections::{BTreeSet, HashMap};
 
 use hwp_core::{Document, Fatal, Format, Metadata, ParseOptions, Parsed, Warning};
 use serde::Serialize;
 
 use crate::fonts::FontBook;
-use crate::layout::Renderer;
 use crate::scene;
 use crate::{Error, markdown, pdf};
+use ttoryeot_layout::Renderer;
 
-/// 사람이 쓰는 쪽 범위. `1-3,5,7-`처럼 1부터 세고, 끝을 비우면 마지막 쪽까지다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageSet(Vec<(usize, Option<usize>)>);
 
@@ -38,7 +35,6 @@ impl PageSet {
         Ok(Self(ranges))
     }
 
-    /// 전체 `total`쪽에서 고른 쪽 번호(0부터). 정렬되어 있고 겹치지 않으며 문서 밖 쪽은 뺀다.
     pub fn select(&self, total: usize) -> Vec<usize> {
         let mut pages = BTreeSet::new();
         for (first, last) in &self.0 {
@@ -63,7 +59,6 @@ fn parse(bytes: &[u8], password: Option<&str>) -> Result<Parsed, Fatal> {
     )
 }
 
-/// 본문 글자가 쓰는 글꼴 이름(글자마다 그 언어 칸이 가리키는 글꼴).
 pub fn used_fonts(document: &Document) -> BTreeSet<String> {
     hwp_core::text::text_summary(document)
         .char_prs
@@ -100,7 +95,6 @@ pub struct DocumentReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     pub encrypted: bool,
-    /// 암호를 몰라 본문을 열지 못했으면 false다. 이때 쪽 수와 글꼴은 비어 있다.
     pub opened: bool,
     pub distribution: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,7 +104,6 @@ pub struct DocumentReport {
     pub warnings: Vec<Warning>,
 }
 
-/// 문서 정보를 모은다. 암호 때문에 열 수 없는 문서도 오류가 아니라 `opened: false`로 알린다.
 pub fn inspect(
     bytes: &[u8],
     password: Option<&str>,
@@ -167,11 +160,9 @@ pub fn inspect(
     })
 }
 
-/// 고른 쪽만 담은 PDF.
 pub struct SelectedPdf {
     pub pdf: Vec<u8>,
     pub page_count: usize,
-    /// PDF에 담긴 쪽의 원래 번호(1부터). 비어 있으면 PDF도 비어 있다.
     pub pages: Vec<usize>,
     pub warnings: Vec<Warning>,
 }
@@ -211,16 +202,13 @@ pub fn selected_pdf(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextFormat {
-    /// 쪽에 그려진 줄 그대로. 본문 다음에 각주, 머리말, 꼬리말, 쪽 번호가 오고, 쪽은 폼 피드로 나눈다.
     Plain,
-    /// 문서 구조를 따른다. 머리말, 꼬리말은 빼고, 고른 쪽에 걸친 문단과 표는 통째로 넣는다.
     Markdown,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TextOutput {
     pub page_count: usize,
-    /// 고른 쪽 번호(1부터). 비어 있으면 범위 안에 쪽이 없다는 뜻이다.
     pub pages: Vec<usize>,
     pub text: String,
     pub warnings: Vec<Warning>,
@@ -249,7 +237,6 @@ pub fn extract_text(
     let Parsed {
         document, warnings, ..
     } = parse(bytes, password)?;
-    fonts.attach_document(&document);
     let layout = Renderer::new(&document, fonts).recording_text().layout();
     let page_count = layout.pages.len();
     let chosen = selected(pages, page_count);

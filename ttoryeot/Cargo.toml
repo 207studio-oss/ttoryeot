@@ -13,13 +13,11 @@ categories = ["rendering", "text-processing"]
 
 [dependencies]
 hwp-core.workspace = true
-krilla = { package = "ttoryeot-krilla", path = "../vendor/krilla", version = "=0.8.2" }
-skrifa = "0.42"
-unicode-normalization = "0.1"
-imagesize = "0.14"
-image = { version = "0.25", default-features = false, features = ["bmp"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+ttoryeot-layout.workspace = true
+image.workspace = true
+krilla.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
-flate2 = "1"
+flate2.workspace = true

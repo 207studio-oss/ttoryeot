@@ -1,0 +1,13 @@
+[package]
+name = "hwp-hwpml"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "또렷: HWPML 형식 감지"
+readme = "../README.md"
+
+[dependencies]
+hwp-model.workspace = true

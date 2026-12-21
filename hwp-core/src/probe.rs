@@ -183,12 +183,6 @@ pub fn probe(document: &Document) -> Vec<ProbeLine> {
     lines
 }
 
-impl LineSeg {
-    fn is_page_first_line(&self) -> bool {
-        self.flags & 1 != 0
-    }
-}
-
 fn line_ranges(stream: &[Atom], segments: &[LineSeg]) -> Vec<std::ops::Range<usize>> {
     segments
         .iter()
