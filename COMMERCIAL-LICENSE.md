@@ -1,30 +1,32 @@
 # 또렷 상용 라이선스 및 요금표 (Ttoryeot Commercial License v2)
 
-> **기준일:** 2026-12-29 · **문의:** support@207studio.dev · **안내:** https://207studio.dev/ttoryeot/
-> 상용 도입에는 207studio와의 주문서(Order Form) 또는 구독 결제 확인이 필요합니다. 대괄호 `[ ]` 항목은 계약 체결 시 최종 확정합니다.
+> **기준일:** 2026-12-30 · **문의:** support@207studio.dev · **안내:** https://207studio.dev/ko/ttoryeot/engine/
+> 상용 도입에는 207studio와의 주문서(Order Form) 또는 구독 결제 확인이 필요합니다.
 
-## 1. 핵심 원칙 (매출 연동·감사권 없음)
+## 1. 핵심 원칙 (매출 연동·감사권 없음 · 오픈코어 지속성)
 - **매출 연동 로열티 0%**: 이용자 제품이나 회사의 매출에 비례하는 로열티를 요구하지 않습니다.
 - **회계 감사권 없음**: 매출 장부 열람이나 현장 감사 대신 연 1회 배포 단위 서면 자가 확인서만 받습니다.
 - **전 구성요소 상용화**: 엔진 라이브러리뿐 아니라 CLI·MCP·FFI·구조화 추출(`ttoryeot-extract`)·Docker 서버(`ttoryeot-server`)·Python/Node SDK·C ABI v1(`ttoryeot-capi`)·HWP 5·HWPX·HWPML 치환 API 전체에 AGPL-3.0 의무 없는 상용 사용권을 제공합니다.
 - **외부 통신 0 (폐쇄망 지원)**: 상용 엔진과 오프라인 서명 라이선스 키는 외부 서버와 통신하지 않습니다.
+- **벤더 락인 없음 (오픈코어 지속성)**: 핵심 파서·레이아웃·렌더러 코어(`hwp-*`, `ttoryeot`, `ttoryeot-raster`)는 AGPL-3.0으로 공개 저장소(`207studio-oss/ttoryeot`)에 공개되어 있어, 장기 운용 시에도 문서 포맷 락인 위험이 없습니다.
 
 ## 2. 요금표 (부가세 별도)
 
 | 등급 (SKU) | 가격 (부가세 별도) | 제공 범위 및 배포 단위 | 지원 수준 |
 |---|---:|---|---|
 | **Community** | **무료** | 공개 AGPL-3.0 코어, 기본 CLI(PDF·PNG·평문), 읽기 MCP, C ABI v0·iOS(`ttoryeot-ffi`), 채점기 | 커뮤니티 |
-| **Evaluation** | **무료 (30일)** | 상용 바이너리·Docker 서버·SDK 전 기능 평가 (비운영 환경, `--eval-unlicensed` 또는 30일 평가 키) | 문서 |
-| **Starter** | **월 19,000원** *(연 19만 원)* | 프로덕션 배포 1개 (8 vCPU 이하), 개발·스테이징 포함, RAG 구조화 JSON/Markdown 추출·Docker 서버·Python/Node SDK·C ABI v1·AGPL 면제, 재배포 불가 | 이메일 3영업일 |
-| **Business** | **월 99,000원** *(연 99만 원)* | 프로덕션 배포 4개 (32 vCPU 이하), Starter 전 기능 + HWP 5·HWPX·HWPML 서식 유지 치환 API(`/v1/fill`) | 이메일 익영업일, 우선 수정 |
-| **Enterprise / SI / OEM** | **별도 문의** | 단일 법인 무제한 배포, 폐쇄망 오프라인 설치팩, SI 발주처 납품, 자사 제품 내장·재배포(OEM), 소스 에스크로(SW 임치), LTS, 고객 문서 정확도 PoC | 전담 지원 |
+| **Evaluation** | **무료 (30일)** | 상용 Docker 서버·SDK·구조화 추출 전 기능 평가 (비운영 환경, `--eval-unlicensed` 또는 30일 평가 키) | 문서 |
+| **Starter** | **월 19,000원** *(카드 전용)*<br>**연 190,000원** *(2개월 할인)* | 프로덕션 배포 1개 (8 vCPU 이하), 개발·스테이징 포함, RAG 구조화 JSON/Markdown 추출·Docker 서버·Python/Node SDK·C ABI v1·AGPL 면제, 재배포 불가 | 이메일 3영업일 이내 답변 |
+| **Business** | **월 99,000원** *(카드 전용)*<br>**연 990,000원** *(2개월 할인)* | 프로덕션 배포 4개 (32 vCPU 이하), Starter 전 기능 + HWP 5·HWPX·HWPML 서식 유지 치환 API(`/v1/fill`) | 이메일 익영업일 답변, 재현 문서 우선 검토 |
+| **Enterprise / SI / OEM** | **별도 문의** | 단일 법인 무제한 배포, 폐쇄망 오프라인 설치팩, SI 발주처 납품, 자사 제품 내장·재배포(OEM), 소스 에스크로(SW 임치), LTS, 고객 문서 정확도 PoC | 전담 협의 |
 
 - **처리량 무제한**: 온프레미스 배포의 문서/쪽 처리량에는 별도 종량 과금을 두지 않습니다.
-- **연간 할인**: 연간 선납 시 2개월 할인(Starter 연 19만 원, Business 연 99만 원)을 적용합니다.
-- **결제**: 국내 사업자는 전자세금계산서 발행 및 계좌이체 또는 구독 결제를 지원합니다.
+- **결제 및 증빙 정책**:
+  - **월간 플랜 (Starter 월 19,000원 · Business 월 99,000원)**: 카드 자동결제 전용으로 제공하며, 월 단위 수동 세금계산서 발행은 지원하지 않습니다.
+  - **연간 선납 (Starter 연 19만 원 · Business 연 99만 원) 및 Enterprise/SI/OEM**: 카드 결제 또는 계좌이체·세금계산서(공급자 과세유형에 따른 적격 증빙)를 지원합니다. 연간 선납 시 2개월 할인이 적용됩니다.
 
 ## 3. 당사자와 대상
-- 라이선스 제공자: 207studio — 이하 "제공자"
+- 라이선스 제공자: 207studio (207스튜디오) — 이하 "제공자"
 - 라이선스 이용자: 주문서 또는 구독 결제를 통해 대금을 지급한 개인 또는 법인 — 이하 "이용자"
 - 대상 소프트웨어: 주문서에 명시된 또렷 상용 구성요소(`ttoryeot-hwp-core`, `ttoryeot`, `ttoryeot-raster`, `ttoryeot-extract`, `ttoryeot-ffi`, `ttoryeot-capi`, `ttoryeot-license`, `ttoryeot-server`, `ttoryeot-cli`, `ttoryeot-mcp`, 공식 SDK 및 문서)
 
@@ -44,4 +46,4 @@
 - 제3자 허용 라이선스 고지는 `THIRD_PARTY_NOTICES.md`에 따르며, 이용자 제품에도 해당 고지를 유지합니다.
 
 ## 7. 준거법 및 관할
-- 대한민국 법을 준거법으로 하며, 분쟁은 `[서울중앙지방법원]`을 제1심 전속 관할로 합니다.
+- 대한민국 법을 준거법으로 하며, 분쟁은 서울중앙지방법원을 제1심 전속 관할로 합니다.
