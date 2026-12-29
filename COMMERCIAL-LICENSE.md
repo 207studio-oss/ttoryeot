@@ -6,7 +6,7 @@
 ## 1. 핵심 원칙 (매출 연동·감사권 없음)
 - **매출 연동 로열티 0%**: 이용자 제품이나 회사의 매출에 비례하는 로열티를 요구하지 않습니다.
 - **회계 감사권 없음**: 매출 장부 열람이나 현장 감사 대신 연 1회 배포 단위 서면 자가 확인서만 받습니다.
-- **전 구성요소 상용화**: 엔진 라이브러리뿐 아니라 CLI·MCP·FFI·구조화 추출(`ttoryeot-extract`)·Docker 서버(`ttoryeot-server`)·Python/Node SDK·C ABI v1(`ttoryeot-capi`)·HWPX 치환 API 전체에 AGPL-3.0 의무 없는 상용 사용권을 제공합니다.
+- **전 구성요소 상용화**: 엔진 라이브러리뿐 아니라 CLI·MCP·FFI·구조화 추출(`ttoryeot-extract`)·Docker 서버(`ttoryeot-server`)·Python/Node SDK·C ABI v1(`ttoryeot-capi`)·HWP 5·HWPX·HWPML 치환 API 전체에 AGPL-3.0 의무 없는 상용 사용권을 제공합니다.
 - **외부 통신 0 (폐쇄망 지원)**: 상용 엔진과 오프라인 서명 라이선스 키는 외부 서버와 통신하지 않습니다.
 
 ## 2. 요금표 (부가세 별도)
@@ -16,7 +16,7 @@
 | **Community** | **무료** | 공개 AGPL-3.0 코어, 기본 CLI(PDF·PNG·평문), 읽기 MCP, C ABI v0·iOS(`ttoryeot-ffi`), 채점기 | 커뮤니티 |
 | **Evaluation** | **무료 (30일)** | 상용 바이너리·Docker 서버·SDK 전 기능 평가 (비운영 환경, `--eval-unlicensed` 또는 30일 평가 키) | 문서 |
 | **Starter** | **월 19,000원** *(연 19만 원)* | 프로덕션 배포 1개 (8 vCPU 이하), 개발·스테이징 포함, RAG 구조화 JSON/Markdown 추출·Docker 서버·Python/Node SDK·C ABI v1·AGPL 면제, 재배포 불가 | 이메일 3영업일 |
-| **Business** | **월 99,000원** *(연 99만 원)* | 프로덕션 배포 4개 (32 vCPU 이하), Starter 전 기능 + HWPX 서식 유지 치환 API(`/v1/fill`) | 이메일 익영업일, 우선 수정 |
+| **Business** | **월 99,000원** *(연 99만 원)* | 프로덕션 배포 4개 (32 vCPU 이하), Starter 전 기능 + HWP 5·HWPX·HWPML 서식 유지 치환 API(`/v1/fill`) | 이메일 익영업일, 우선 수정 |
 | **Enterprise / SI / OEM** | **별도 문의** | 단일 법인 무제한 배포, 폐쇄망 오프라인 설치팩, SI 발주처 납품, 자사 제품 내장·재배포(OEM), 소스 에스크로(SW 임치), LTS, 고객 문서 정확도 PoC | 전담 지원 |
 
 - **처리량 무제한**: 온프레미스 배포의 문서/쪽 처리량에는 별도 종량 과금을 두지 않습니다.
