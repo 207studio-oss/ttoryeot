@@ -1,35 +1,21 @@
-# 라이선스 구성
+# 라이선스 구성 (Community vs Commercial)
 
-또렷의 코드는 207studio가 저작권을 가집니다. 엔진 라이브러리(`ttoryeot-hwp-core`, `ttoryeot`,
-`ttoryeot-ffi`)는 **AGPL-3.0-only** 또는 **또렷 상용 라이선스**([COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md))
-가운데 하나를 골라 쓸 수 있습니다. 명령줄 도구와 MCP 서버는 **AGPL-3.0-only** 하나뿐입니다.
+또렷의 저작권은 207studio에 있습니다. 제3자 의존 크레이트는 전원 허용 라이선스(Apache-2.0, MIT, BSD 등)로 구성되어 있습니다([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
-| 크레이트 | 하는 일 | 라이선스 | 공개 |
-|---|---|---|---|
-| `ttoryeot-hwp-core` | 엔진: HWP/HWPX 해석 | AGPL-3.0-only 또는 상용 (선택) | 공개 |
-| `ttoryeot` | 엔진: 배치·글꼴·PDF | AGPL-3.0-only 또는 상용 (선택) | 공개 |
-| `ttoryeot-ffi` | 엔진 C ABI·Swift 묶음 | AGPL-3.0-only 또는 상용 (선택) | 공개 |
-| `ttoryeot-cli` | 명령줄 도구 | AGPL-3.0-only | 공개 |
-| `ttoryeot-mcp` | MCP 서버 | AGPL-3.0-only | 공개 |
-| `ttoryeot-alloc` | 전역 할당자(엔진에 의존하지 않음) | MIT OR Apache-2.0 | 공개 |
-| `vendor/krilla` | 고친 PDF 라이브러리(제3자) | MIT OR Apache-2.0 (원 라이선스 그대로) | 공개 |
-| `ttoryeot-score` | 기준 PDF와 비교하는 채점기(말뭉치는 비공개) | AGPL-3.0-only | 공개 |
+## 에디션 경계
 
-`ttoryeot-ffi`와 `ttoryeot-score`는 `publish = false`라서 crates.io에 올리지 않습니다. 소스는 이 저장소에 있습니다.
-각 크레이트 폴더에는 해당 라이선스 전문이 들어 있습니다. 엔진 라이브러리의 상용 라이선스 제안은 이 문서와
-[COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)에 있고, 크레이트 메타데이터의 `license` 값은 `AGPL-3.0-only`입니다.
+| 구분 | Community Edition (공개 저장소) | Commercial Edition (기업·OEM용) |
+|---|---|---|
+| 라이선스 | **AGPL-3.0-only** | **또렷 상용 라이선스** ([COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)) |
+| 포함 구성요소 | 코어 파서·레이아웃·PDF 렌더(`hwp-*`, `ttoryeot`), PDF→PNG 변환(`ttoryeot-raster`), 기본 CLI(PDF·PNG·평문), 읽기 MCP, C ABI v0와 iOS XCFramework(`ttoryeot-ffi`), 채점기 | Community 전 구성요소의 AGPL 면제 + **RAG 구조화 JSON/Markdown 추출(`ttoryeot-extract`)**, **폐쇄망 Linux Docker 서버(`ttoryeot-server`)**, **상용 라이선스 오프라인 검증(`ttoryeot-license`)**, **Python/Node SDK**, **C ABI v1(`ttoryeot-capi`)**, **HWPX 치환 API**, **LTS·에스크로·기술지원** |
+| 제3자/공용 크레이트 | `ttoryeot-alloc`, `vendor/krilla` (MIT OR Apache-2.0) | 동일 (원 라이선스 고지 유지) |
 
-## 누가 무엇을 내야 하나
+키 생성과 발급은 사내 전용 `ttoryeot-license-issuer`에서 수행합니다. 고객 이미지에는 발급기를 포함하지 않습니다.
 
-- **CLI·MCP를 도구로 쓰는 사람(개인·회사 모두)**: 무료입니다. 고치지 않고 쓰면 AGPL에서 지킬 것은
-  저작권·라이선스 고지를 지우지 않는 것뿐입니다. MCP 서버를 고쳐 네트워크로 남에게 제공하면 고친 소스를
-  그 사용자에게 공개해야 합니다(AGPL 13조). CLI·MCP 소스를 가져다 고치거나 자기 제품에 묶어 배포하는 경우에도
-  AGPL-3.0-only 조건을 따릅니다. 이 둘에는 상용 라이선스를 제공하지 않습니다.
-- **엔진 라이브러리를 자기 프로그램·서비스에 넣는 사람**: 둘 중 하나를 고릅니다.
-  - **AGPL-3.0-only**: 그 프로그램 전체를 AGPL로 공개하면 무료입니다.
-  - **상용 라이선스**: 소스를 공개하지 않으려면 상용 라이선스를 삽니다. 개발자 계정당 1회 30,000원이고,
-    이용자 제품 매출이 1억 원을 넘으면 넘는 금액의 3%를 냅니다. 매출 정의 같은 일부 조항은 아직 확정 전이며
-    COMMERCIAL-LICENSE.md에 `확정 필요`로 표시해 두었습니다. 구매 창구는 아직 열리지 않았습니다.
-- **기여하는 사람**: 기여물은 AGPL-3.0과 상용 라이선스로 함께 배포됩니다. [CLA.md](CLA.md)를 보세요.
-- **할당자와 krilla**: 각자의 MIT OR Apache-2.0 조건을 따릅니다. 제3자 고지는
-  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에 있습니다.
+## 선택 기준
+
+- **Community Edition (AGPL-3.0-only)**: 공개 저장소의 코드는 AGPL-3.0-only 조건 그대로 제공됩니다. 자사 제품·서비스에 결합, 재배포 또는 네트워크로 제공하는 경우의 AGPL-3.0 의무 해당 여부는 이용자 측 법무의 판단 사항입니다.
+- **Commercial Edition (상용 라이선스)**: AGPL-3.0 의무 없이 사내 운영·SaaS·온프레미스 서버·OEM 제품에 또렷을 도입하거나, 구조화 추출·Docker 서버·SDK·기술지원·에스크로가 필요한 조직은 상용 라이선스를 이용하세요. 모든 구성요소(CLI·MCP 포함)를 상용 라이선스로 계약할 수 있습니다.
+- **기여(Contribution)**: 공개 저장소에 제출된 기여물은 [CLA.md](CLA.md)에 따라 AGPL-3.0과 상용 라이선스로 함께 배포될 수 있습니다.
+
+**상용 평가판(30일 무료) 및 도입 문의:** https://207studio.dev/ttoryeot/ · support@207studio.dev

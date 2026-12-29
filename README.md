@@ -13,11 +13,13 @@ files with all formatting untouched. The MCP server works with the free Ttoryeot
 agent opens a document there, reads the comments a person leaves, edits the document and marks
 them resolved. Agent skills for Hangul documents are in [skills](skills/).
 
+> **기업·AI/RAG·OEM 상용 도입 (Ttoryeot Commercial):** 한/글 없는 Linux Docker 서버, 병합셀 보존 RAG 구조화 JSON/Markdown 추출, Python/Node SDK, C ABI v1, HWPX·HML·비암호화 HWP 5 텍스트 치환 API, AGPL 면제 및 기술지원은 [상용 라이선스 및 요금표](COMMERCIAL-LICENSE.md)를 확인하세요. 30일 무료 평가 · Starter 월 19,000원(연 19만 원) · Business 월 99,000원(연 99만 원) · Enterprise/OEM 별도 문의 (부가세 별도, 매출 연동·감사권 없음). 문의: `support@207studio.dev` · https://207studio.dev/ttoryeot/
+
 ## 무엇을 하나요
 
 - HWP 5.x와 HWPX를 하나의 문서 모델로 읽습니다.
 - 글·표·그림·도형·수식·머리말·꼬리말·각주·단을 쪽에 배치합니다.
-- 쪽 크기·여백·쪽 번호·머리말 높이 등 한/글이 저장한 배치 값을 사용합니다. 쪽 테두리는 아직 그리지 않습니다.
+- 문서 엔진 v1.0은 쪽 크기·여백·쪽 번호·쪽 테두리·배경·머리말 높이 등 한/글이 저장한 배치 값을 사용합니다.
 - 암호를 아는 HWP5(EncryptVersion 0·4)·HWPX 문서와 배포용 문서를 엽니다.
 - 문서를 PDF, 쪽 PNG, 평문, markdown으로 내보냅니다.
 - AI 도구가 문서를 읽도록 MCP 서버를 함께 제공합니다.
@@ -63,7 +65,7 @@ SmartScreen이 "Windows의 PC 보호" 창을 띄울 수 있습니다. 받은 파
 **추가 정보**를 누른 뒤 **실행**을 누릅니다. PowerShell에서는 다음과 같이 해시를 봅니다.
 
 ```powershell
-Get-FileHash .\ttoryeot-v0.3.2-windows-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\ttoryeot-v0.3.3-windows-x64-setup.exe -Algorithm SHA256
 ```
 
 ### macOS
@@ -75,8 +77,8 @@ Mac의 칩에 맞는 파일을 받습니다. Apple 메뉴 › **이 Mac에 관�
 macOS 실행 파일은 Developer ID로 서명하고 Apple 공증을 받았습니다. 풀어서 `PATH`에 있는 폴더로 옮깁니다.
 
 ```bash
-tar -xzf ttoryeot-v0.3.2-macos-apple-silicon.tar.gz
-sudo install -m 755 ttoryeot-v0.3.2-macos-apple-silicon/ttoryeot* /usr/local/bin/
+tar -xzf ttoryeot-v0.3.3-macos-apple-silicon.tar.gz
+sudo install -m 755 ttoryeot-v0.3.3-macos-apple-silicon/ttoryeot* /usr/local/bin/
 ttoryeot --help
 ```
 
@@ -86,8 +88,8 @@ x86_64용 하나이고 glibc 2.17 이상(대부분의 배포판)에서 돕니다
 아래처럼 소스에서 설치하세요.
 
 ```bash
-tar -xzf ttoryeot-v0.3.2-linux-x64.tar.gz
-sudo install -m 755 ttoryeot-v0.3.2-linux-x64/ttoryeot* /usr/local/bin/
+tar -xzf ttoryeot-v0.3.3-linux-x64.tar.gz
+sudo install -m 755 ttoryeot-v0.3.3-linux-x64/ttoryeot* /usr/local/bin/
 ```
 
 ### 소스에서 설치
@@ -95,8 +97,8 @@ sudo install -m 755 ttoryeot-v0.3.2-linux-x64/ttoryeot* /usr/local/bin/
 `ttoryeot`(명령줄)와 `ttoryeot-mcp`(MCP 서버)는 별개 실행 파일입니다. 필요한 것만 설치하세요.
 
 ```bash
-cargo install --git https://github.com/207studio-oss/ttoryeot --tag v0.3.2 --locked ttoryeot-cli
-cargo install --git https://github.com/207studio-oss/ttoryeot --tag v0.3.2 --locked ttoryeot-mcp
+cargo install --git https://github.com/207studio-oss/ttoryeot --tag v0.3.3 --locked ttoryeot-cli
+cargo install --git https://github.com/207studio-oss/ttoryeot --tag v0.3.3 --locked ttoryeot-mcp
 ```
 
 Rust 1.99 이상이 필요합니다. 저장소에서 직접 빌드하려면 다음과 같이 합니다.
@@ -287,12 +289,13 @@ iOS 기기·시뮬레이터용 XCFramework와 Swift 호출 방법은 [iOS 문서
 | HWP 5.0.x | 지원 | 지원 | 배포용, EncryptVersion 0(DES)·4(AES) 암호 포함 |
 | HWPX | 지원 | 지원 | 암호 HWPX 포함 |
 | HWP 3.0 | 미지원 | — | 구별된 오류로 알림 |
-| HWPML(.hml) | 미지원 | — | 구별된 오류로 알림 |
+| HWPML(.hml) | 지원 | 지원 | UTF-8/UTF-16, 기본 보기·PDF·추출·편집 |
 | HWP5 EncryptVersion 1~3 | 미지원 | — | 지원하지 않는 버전과 지원 범위를 오류에 적음 |
 | 문서에 내장된 글꼴 | 지원 | 지원 | HWP5 `BinData`·HWPX `isEmbedded`, 메모리 색인, `fsType` 제한 적용 |
 
-- 읽기, 변환, 텍스트 추출, PDF·PNG 렌더가 중심입니다. 편집은 HWPX의 짧은 글 바꾸기 하나뿐이고,
-  서식·표·도형 편집과 이진 HWP 쓰기는 하지 않습니다.
+- 표의 HWPML 지원은 문서 엔진 v1.0 기준입니다. 현재 공개 소스는 HWPML 형식만 감지합니다.
+- MCP의 `replace_text`는 HWPX를 지원합니다. 문서 엔진 v1.0의 치환 API는 HWPX, HWPML(.hml),
+  암호화되지 않은 HWP 5에서 서식을 유지하며 텍스트를 바꿉니다.
 - macOS에서 주로 검증했습니다. Windows·Linux용 실행 파일은 교차 빌드로 만들며, 두 플랫폼 모두
   한/글과의 화면 일치는 아직 확인하지 않았습니다.
 - Windows에서 확인한 범위와 남은 위험은 [Windows 문서](https://github.com/207studio-oss/ttoryeot/blob/main/docs/windows.md)에 적었습니다.
@@ -305,7 +308,7 @@ iOS 기기·시뮬레이터용 XCFramework와 Swift 호출 방법은 [iOS 문서
 | `hwp-model/` | `hwp-model` | 엔진. 공통 문서 모델, 기하, 정규화, 응답 프레임 |
 | `hwp-hwp5/` | `hwp-hwp5` | 엔진. HWP5 파서 |
 | `hwp-hwpx/` | `hwp-hwpx` | 엔진. HWPX 파서와 편집기 |
-| `hwp-hwpml/` | `hwp-hwpml` | 엔진. HWPML 형식 감지 (파싱은 미지원) |
+| `hwp-hwpml/` | `hwp-hwpml` | 엔진. HWPML 형식 감지 |
 | `hwp-core/` | `ttoryeot-hwp-core` | 엔진. 형식 감지, 파서 선택, 구조 탐색과 공개 API |
 | `ttoryeot-equation/` | `ttoryeot-equation` | 엔진. 수식 스크립트 해석과 배치 |
 | `ttoryeot-layout/` | `ttoryeot-layout` | 엔진. 글꼴 색인·대체, 쪽 배치와 그리기 명령 |
@@ -349,11 +352,11 @@ pwsh -File tools\bench.ps1
 
 ## 라이선스
 
-- **엔진 라이브러리**(`ttoryeot-hwp-core`, `ttoryeot`, `ttoryeot-ffi`): [AGPL-3.0-only](https://github.com/207studio-oss/ttoryeot/blob/main/LICENSE-AGPL-3.0) 또는 [또렷 상용 라이선스](https://github.com/207studio-oss/ttoryeot/blob/main/COMMERCIAL-LICENSE.md) 중 하나를 골라 쓸 수 있습니다. 엔진을 자기 제품에 넣으면서 소스를 공개하지 않으려면 상용 라이선스가 필요합니다. 개발자 계정당 1회 30,000원이고, 제품 매출이 1억 원을 넘으면 넘는 금액의 3%를 냅니다. 일부 조항은 아직 확정 전입니다.
-- **CLI·MCP**(`ttoryeot-cli`, `ttoryeot-mcp`)와 채점기(`ttoryeot-score`): AGPL-3.0-only입니다. 도구로 쓰는 것은 무료입니다.
+- **Community Edition (공개 저장소)**: 코어 파서·레이아웃·PDF 렌더, 기본 CLI, 읽기 MCP, 채점기는 [AGPL-3.0-only](LICENSE-AGPL-3.0)입니다.
+- **Commercial Edition (기업·OEM용)**: AGPL-3.0 의무 없이 전 구성요소(CLI·MCP 포함)를 도입하거나, RAG 구조화 JSON/Markdown 추출·폐쇄망 Linux Docker 서버·Python/Node SDK·C ABI v1·에스크로·기술지원이 필요하면 [또렷 상용 라이선스 및 요금표](COMMERCIAL-LICENSE.md)를 이용하세요. 매출 연동 로열티와 감사권이 없는 배포 단위 정액제입니다.
 - **할당자**(`ttoryeot-alloc`)와 **krilla**(`vendor/krilla`): MIT OR Apache-2.0입니다.
 
-크레이트별 구성은 [LICENSING.md](https://github.com/207studio-oss/ttoryeot/blob/main/LICENSING.md)에 있습니다.
+에디션별 경계는 [LICENSING.md](LICENSING.md)에 있습니다.
 옮겨 쓴 제3자 코드와 글꼴 고지는 [THIRD_PARTY_NOTICES.md](https://github.com/207studio-oss/ttoryeot/blob/main/THIRD_PARTY_NOTICES.md)에,
 의존성 라이선스 목록은 [third-party/dependencies.md](https://github.com/207studio-oss/ttoryeot/blob/main/third-party/dependencies.md)에 있습니다.
 
