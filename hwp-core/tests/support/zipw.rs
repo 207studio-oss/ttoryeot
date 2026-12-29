@@ -1,7 +1,8 @@
 use std::io::Write;
 
-use flate2::write::DeflateEncoder;
 use flate2::Compression;
+
+use flate2::write::DeflateEncoder;
 
 pub struct Entry<'a> {
     pub name: &'a str,

@@ -1,19 +1,26 @@
-use crate::scene::PathOp;
-pub use hwp_model::geometry::Ink;
 use hwp_model::{BlobKind, Document};
+use skrifa::attribute::Style;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::{FileRef, TableProvider};
 use skrifa::string::StringId;
-use skrifa::{FontRef, GlyphId, MetadataProvider};
+use skrifa::{FontRef, MetadataProvider};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use unicode_normalization::UnicodeNormalization;
 
 pub type FaceId = usize;
 
 const EMBEDDED_ROOT: &str = "\u{1}embedded";
+
+fn next_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 pub fn key(name: &str) -> String {
     name.nfc()
@@ -76,13 +83,17 @@ impl Embedding {
     }
 }
 
+#[derive(Clone)]
 struct FaceInfo {
     path: PathBuf,
+    memory: Option<Bytes>,
     index: u32,
     weight: f32,
+    italic: bool,
     embedding: Embedding,
     name: Option<String>,
     embedded: bool,
+    korean_family: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +108,8 @@ pub struct FaceMetrics {
     pub descent: f32,
     pub x_height: f32,
 }
+
+pub use ttoryeot_equation::Ink;
 
 type Bytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
@@ -117,6 +130,7 @@ pub struct FontBook {
     coverage: HashMap<FaceId, Coverage>,
     next_face: FaceId,
     hft: crate::hft::HftIndex,
+    generation: u64,
 }
 
 const NAME_IDS: [StringId; 4] = [
@@ -140,22 +154,71 @@ impl FontBook {
             }
         }
         files.retain(|path| !is_hft_info(path));
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         files.retain(|path| seen.insert(path.clone()));
         for path in files {
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            book.index_file(&path, &bytes, false);
+            if !book.index_path_header_only(&path) {
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                book.index_file(&path, &bytes, None, false);
+            }
         }
+        book.generation = next_generation();
         book
+    }
+
+    pub fn clone_index(&self) -> Self {
+        let mut faces = BTreeMap::new();
+        for (&id, face) in &self.faces {
+            if !face.embedded {
+                faces.insert(id, face.clone());
+            }
+        }
+        let mut names: HashMap<String, Vec<FaceId>> = HashMap::new();
+        for (name, ids) in &self.names {
+            let kept: Vec<FaceId> = ids
+                .iter()
+                .copied()
+                .filter(|id| faces.contains_key(id))
+                .collect();
+            if !kept.is_empty() {
+                names.insert(name.clone(), kept);
+            }
+        }
+        let coverage = self
+            .coverage
+            .iter()
+            .filter(|(id, _)| faces.contains_key(id))
+            .map(|(&id, cov)| (id, cov.clone()))
+            .collect();
+        let generation = if faces.len() == self.faces.len() {
+            self.generation
+        } else {
+            next_generation()
+        };
+        Self {
+            generation,
+            faces,
+            names,
+            files: HashMap::new(),
+            loaded: HashMap::new(),
+            coverage,
+            next_face: self.next_face,
+            hft: self.hft.clone(),
+        }
+    }
+
+    pub fn trim_loaded(&mut self) {
+        self.loaded.clear();
+        self.files.clear();
     }
 
     pub fn add_bytes(&mut self, path: PathBuf, bytes: impl AsRef<[u8]> + Send + Sync + 'static) {
         self.detach_document();
         let bytes: Bytes = Arc::new(bytes);
-        self.index_file(&path, (*bytes).as_ref(), false);
-        self.files.insert(path, bytes);
+        self.index_file(&path, (*bytes).as_ref(), Some(&bytes), false);
+        self.generation = next_generation();
     }
 
     pub fn attach_document(&mut self, document: &Document) -> usize {
@@ -188,7 +251,8 @@ impl FontBook {
                 continue;
             }
             let path = PathBuf::from(EMBEDDED_ROOT).join(order.to_string());
-            let ids = self.index_file(&path, &blob.data, true);
+            let bytes: Bytes = blob.data.clone();
+            let ids = self.index_file(&path, &blob.data, Some(&bytes), true);
             if ids.is_empty() {
                 continue;
             }
@@ -202,10 +266,16 @@ impl FontBook {
                     }
                 }
             }
-            self.files.insert(path, blob.data.clone());
             added += ids.len();
         }
+        if added > 0 {
+            self.generation = next_generation();
+        }
         added
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn document_face_count(&self) -> usize {
@@ -226,6 +296,7 @@ impl FontBook {
         if embedded.is_empty() {
             return;
         }
+        self.generation = next_generation();
         self.faces.retain(|id, _| !embedded.contains(id));
         for ids in self.names.values_mut() {
             ids.retain(|id| !embedded.contains(id));
@@ -233,11 +304,15 @@ impl FontBook {
         self.names.retain(|_, ids| !ids.is_empty());
         self.loaded.retain(|id, _| !embedded.contains(id));
         self.coverage.retain(|id, _| !embedded.contains(id));
-        self.files
-            .retain(|path, _| !path.starts_with(Path::new(EMBEDDED_ROOT)));
     }
 
-    fn index_file(&mut self, path: &Path, bytes: &[u8], embedded: bool) -> Vec<FaceId> {
+    fn index_file(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        memory: Option<&Bytes>,
+        embedded: bool,
+    ) -> Vec<FaceId> {
         let mut added = Vec::new();
         let Ok(file) = FileRef::new(bytes) else {
             return added;
@@ -246,43 +321,96 @@ impl FontBook {
             let Ok(font) = font else {
                 continue;
             };
-            if font.charmap().mappings().next().is_none() {
-                continue;
+            if let Some(id) = self.index_font(&font, path, index as u32, memory, embedded) {
+                added.push(id);
             }
-            let embedding = font.os2().map_or(Embedding::Unknown, |os2| {
-                Embedding::from_os2(os2.version(), os2.fs_type())
-            });
-            let name = font
-                .localized_strings(StringId::FAMILY_NAME)
-                .next()
-                .map(|name| name.to_string());
-            let id = self.next_face;
-            self.next_face += 1;
-            self.faces.insert(
-                id,
-                FaceInfo {
-                    path: path.to_path_buf(),
-                    index: index as u32,
-                    weight: font.attributes().weight.value(),
-                    embedding,
-                    name,
-                    embedded,
-                },
-            );
-            let mut keys: Vec<String> = NAME_IDS
-                .iter()
-                .flat_map(|name_id| font.localized_strings(*name_id))
-                .map(|name| key(&name.to_string()))
-                .filter(|name| !name.is_empty())
-                .collect();
-            keys.sort();
-            keys.dedup();
-            for name in keys {
-                self.names.entry(name).or_default().push(id);
-            }
-            added.push(id);
         }
         added
+    }
+
+    fn index_path_header_only(&mut self, path: &Path) -> bool {
+        let Ok(mut file) = File::open(path) else {
+            return true;
+        };
+        let Some(offsets) = read_face_offsets(&mut file) else {
+            return false;
+        };
+        const META_TAGS: [[u8; 4]; 8] = [
+            *b"OS/2", *b"STAT", *b"cmap", *b"fvar", *b"head", *b"hhea", *b"maxp", *b"name",
+        ];
+        let mut built = Vec::with_capacity(offsets.len());
+        for (index, offset) in offsets.into_iter().enumerate() {
+            let Some(mini) = read_minimal_sfnt(&mut file, offset, &META_TAGS) else {
+                return false;
+            };
+            built.push((index as u32, mini));
+        }
+        for (index, mini) in built {
+            let Ok(font) = FontRef::new(&mini) else {
+                continue;
+            };
+            self.index_font(&font, path, index, None, false);
+        }
+        true
+    }
+
+    fn index_font(
+        &mut self,
+        font: &FontRef<'_>,
+        path: &Path,
+        index: u32,
+        memory: Option<&Bytes>,
+        embedded: bool,
+    ) -> Option<FaceId> {
+        font.charmap().mappings().next()?;
+        font.head().ok()?;
+        let embedding = font.os2().map_or(Embedding::Unknown, |os2| {
+            Embedding::from_os2(os2.version(), os2.fs_type())
+        });
+        let name = font
+            .localized_strings(StringId::FAMILY_NAME)
+            .next()
+            .map(|name| name.to_string());
+        let korean_family = (!embedded && embedding.can_embed())
+            .then(|| {
+                font.localized_strings(StringId::FAMILY_NAME)
+                    .find(|name| {
+                        name.language()
+                            .is_some_and(|lang| lang == "ko" || lang.starts_with("ko-"))
+                    })
+                    .map(|name| name.to_string())
+            })
+            .flatten()
+            .filter(|name| !name.trim().is_empty());
+        let attributes = font.attributes();
+        let id = self.next_face;
+        self.next_face += 1;
+        self.faces.insert(
+            id,
+            FaceInfo {
+                path: path.to_path_buf(),
+                memory: memory.cloned(),
+                index,
+                weight: attributes.weight.value(),
+                italic: attributes.style != Style::Normal,
+                embedding,
+                name,
+                embedded,
+                korean_family,
+            },
+        );
+        let mut keys: Vec<String> = NAME_IDS
+            .iter()
+            .flat_map(|name_id| font.localized_strings(*name_id))
+            .map(|name| key(&name.to_string()))
+            .filter(|name| !name.is_empty())
+            .collect();
+        keys.sort();
+        keys.dedup();
+        for name in keys {
+            self.names.entry(name).or_default().push(id);
+        }
+        Some(id)
     }
 
     pub(crate) fn hft_latin(&mut self, name: &str, bold: bool, italic: bool) -> Option<usize> {
@@ -305,7 +433,24 @@ impl FontBook {
     }
 
     pub fn any_face(&self) -> Option<FaceId> {
-        self.embeddable_faces().next()
+        self.faces
+            .iter()
+            .filter(|(_, face)| {
+                face.embedding.can_embed()
+                    && !face
+                        .name
+                        .as_deref()
+                        .is_some_and(|name| name.starts_with('.'))
+            })
+            .min_by(|(a_id, a), (b_id, b)| {
+                (a.weight - 400.0)
+                    .abs()
+                    .total_cmp(&(b.weight - 400.0).abs())
+                    .then(a.italic.cmp(&b.italic))
+                    .then(a_id.cmp(b_id))
+            })
+            .map(|(id, _)| *id)
+            .or_else(|| self.embeddable_faces().next())
     }
 
     pub fn embedding(&self, id: FaceId) -> Option<Embedding> {
@@ -332,8 +477,27 @@ impl FontBook {
         Some(format!("{name}#{}", info.index))
     }
 
+    pub fn installed_families(&self) -> Vec<String> {
+        let mut families: Vec<_> = self
+            .faces
+            .values()
+            .filter(|face| !face.embedded && face.embedding.can_embed())
+            .filter_map(|face| {
+                let name = face.korean_family.as_ref().or(face.name.as_ref())?;
+                let name_key = key(name);
+                (!name_key.is_empty()).then_some((face.korean_family.is_none(), name_key, name))
+            })
+            .collect();
+        families.sort_unstable();
+        let mut seen = HashSet::new();
+        families
+            .into_iter()
+            .filter_map(|(_, key, name)| seen.insert(key).then(|| name.clone()))
+            .collect()
+    }
+
     pub fn has(&self, name: &str) -> bool {
-        self.names.contains_key(&key(name))
+        self.find(name, false).is_some()
     }
 
     pub fn find(&self, name: &str, bold: bool) -> Option<(FaceId, bool)> {
@@ -345,7 +509,7 @@ impl FontBook {
         self.pick(name, bold, true)
     }
 
-    pub(crate) fn find_installed(&self, name: &str, bold: bool) -> Option<(FaceId, bool)> {
+    pub fn find_installed(&self, name: &str, bold: bool) -> Option<(FaceId, bool)> {
         self.pick(name, bold, false)
     }
 
@@ -362,7 +526,9 @@ impl FontBook {
             .min_by(|a, b| {
                 let da = (self.faces[*a].weight - target).abs();
                 let db = (self.faces[*b].weight - target).abs();
-                da.total_cmp(&db).then(a.cmp(b))
+                da.total_cmp(&db)
+                    .then_with(|| self.faces[*a].italic.cmp(&self.faces[*b].italic))
+                    .then(a.cmp(b))
             })?;
         Some((id, self.faces[&id].weight >= 600.0))
     }
@@ -370,7 +536,7 @@ impl FontBook {
     fn load(&mut self, id: FaceId) -> Option<&mut Loaded> {
         if !self.loaded.contains_key(&id) {
             let info = self.faces.get(&id)?;
-            let data = match self.files.get(&info.path) {
+            let data = match info.memory.as_ref().or_else(|| self.files.get(&info.path)) {
                 Some(data) => data.clone(),
                 None => {
                     let data: Bytes = Arc::new(std::fs::read(&info.path).ok()?);
@@ -411,11 +577,13 @@ impl FontBook {
         let Some(info) = self.faces.get(&id) else {
             return false;
         };
-        let coverage = match self.files.get(&info.path) {
+        let coverage = match info.memory.as_ref().or_else(|| self.files.get(&info.path)) {
             Some(data) => Coverage::of((**data).as_ref(), info.index),
-            None => std::fs::read(&info.path)
-                .ok()
-                .and_then(|data| Coverage::of(&data, info.index)),
+            None => Coverage::from_path(&info.path, info.index).or_else(|| {
+                std::fs::read(&info.path)
+                    .ok()
+                    .and_then(|data| Coverage::of(&data, info.index))
+            }),
         }
         .unwrap_or_default();
         let hit = coverage.contains(character);
@@ -478,89 +646,25 @@ impl FontBook {
         self.load(id)?.pdf.clone()
     }
 
-    pub fn glyph_outline(&mut self, id: FaceId, glyph: u32) -> Option<Vec<PathOp>> {
-        if !self.faces.get(&id)?.embedding.can_embed() {
-            return None;
-        }
+    pub fn display_font(&mut self, id: FaceId) -> Option<(Bytes, u32)> {
         let index = self.faces.get(&id)?.index;
-        let loaded = self.load(id)?;
-        let font = FontRef::from_index((*loaded.data).as_ref(), index).ok()?;
-        let metrics = font.metrics(Size::unscaled(), LocationRef::default());
-        let upem = f32::from(metrics.units_per_em.max(1));
-        let outline = font.outline_glyphs().get(GlyphId::new(glyph))?;
-        let mut pen = PathPen::default();
-        outline
-            .draw(
-                DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
-                &mut pen,
-            )
-            .ok()?;
-        if pen.ops.is_empty() {
-            return None;
-        }
-        Some(
-            pen.ops
-                .into_iter()
-                .map(|op| match op {
-                    PathOp::Move(x, y) => PathOp::Move(x / upem, -y / upem),
-                    PathOp::Line(x, y) => PathOp::Line(x / upem, -y / upem),
-                    PathOp::Cubic(x1, y1, x2, y2, x, y) => PathOp::Cubic(
-                        x1 / upem,
-                        -y1 / upem,
-                        x2 / upem,
-                        -y2 / upem,
-                        x / upem,
-                        -y / upem,
-                    ),
-                    PathOp::Close => PathOp::Close,
-                })
-                .collect(),
-        )
+        Some((self.load(id)?.data.clone(), index))
     }
 }
 
-#[derive(Default)]
-struct PathPen {
-    ops: Vec<PathOp>,
-    current: (f32, f32),
-    start: (f32, f32),
-}
-
-impl OutlinePen for PathPen {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.ops.push(PathOp::Move(x, y));
-        self.current = (x, y);
-        self.start = (x, y);
-    }
-
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.ops.push(PathOp::Line(x, y));
-        self.current = (x, y);
-    }
-
-    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
-        let (x0, y0) = self.current;
-        let c1 = (x0 + 2.0 / 3.0 * (cx - x0), y0 + 2.0 / 3.0 * (cy - y0));
-        let c2 = (x + 2.0 / 3.0 * (cx - x), y + 2.0 / 3.0 * (cy - y));
-        self.ops.push(PathOp::Cubic(c1.0, c1.1, c2.0, c2.1, x, y));
-        self.current = (x, y);
-    }
-
-    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-        self.ops.push(PathOp::Cubic(cx0, cy0, cx1, cy1, x, y));
-        self.current = (x, y);
-    }
-
-    fn close(&mut self) {
-        self.ops.push(PathOp::Close);
-        self.current = self.start;
-    }
-}
-
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Coverage(Vec<(u32, u32)>);
 
 impl Coverage {
+    fn from_path(path: &Path, index: u32) -> Option<Self> {
+        let mut file = File::open(path).ok()?;
+        let offsets = read_face_offsets(&mut file)?;
+        let &offset = offsets.get(index as usize)?;
+        const CMAP_TAGS: [[u8; 4]; 3] = [*b"cmap", *b"head", *b"maxp"];
+        let mini = read_minimal_sfnt(&mut file, offset, &CMAP_TAGS)?;
+        Self::of(&mini, 0)
+    }
+
     fn of(data: &[u8], index: u32) -> Option<Self> {
         let font = FontRef::from_index(data, index).ok()?;
         let mut codepoints: Vec<u32> = font.charmap().mappings().map(|(cp, _)| cp).collect();
@@ -784,6 +888,126 @@ fn is_hft_info(path: &Path) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("hftinfo.dat"))
 }
 
+const MAX_TTC_FACES: usize = 256;
+const MAX_SFNT_TABLES: usize = 256;
+const MAX_META_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_face_offsets(file: &mut File) -> Option<Vec<u64>> {
+    let mut head = [0u8; 12];
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_exact(&mut head).ok()?;
+    let tag = &head[0..4];
+    if tag == b"ttcf" {
+        let count = u32::from_be_bytes([head[8], head[9], head[10], head[11]]) as usize;
+        if count == 0 || count > MAX_TTC_FACES {
+            return None;
+        }
+        let mut buf = vec![0u8; count * 4];
+        file.read_exact(&mut buf).ok()?;
+        let (records, _) = buf.as_chunks::<4>();
+        let offsets = records
+            .iter()
+            .map(|&offset| u64::from(u32::from_be_bytes(offset)))
+            .collect();
+        return Some(offsets);
+    }
+    if tag == [0x00, 0x01, 0x00, 0x00] || tag == b"OTTO" || tag == b"true" {
+        return Some(vec![0]);
+    }
+    None
+}
+
+fn read_minimal_sfnt(
+    file: &mut File,
+    face_offset: u64,
+    wanted_tags: &[[u8; 4]],
+) -> Option<Vec<u8>> {
+    let mut sfnt_head = [0u8; 12];
+    file.seek(SeekFrom::Start(face_offset)).ok()?;
+    file.read_exact(&mut sfnt_head).ok()?;
+    let num_tables = u16::from_be_bytes([sfnt_head[4], sfnt_head[5]]) as usize;
+    if num_tables == 0 || num_tables > MAX_SFNT_TABLES {
+        return None;
+    }
+    let mut records_buf = vec![0u8; num_tables * 16];
+    file.read_exact(&mut records_buf).ok()?;
+
+    struct Entry {
+        tag: [u8; 4],
+        checksum: u32,
+        offset: u32,
+        length: u32,
+    }
+    let mut selected = Vec::new();
+    let mut total_payload = 0usize;
+    let (records, _) = records_buf.as_chunks::<16>();
+    for chunk in records {
+        let tag = [chunk[0], chunk[1], chunk[2], chunk[3]];
+        if !wanted_tags.contains(&tag) {
+            continue;
+        }
+        let checksum = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let offset = u32::from_be_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+        let length = u32::from_be_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+        let padded = (length as usize).checked_add(3)? & !3;
+        total_payload = total_payload.checked_add(padded)?;
+        if total_payload > MAX_META_BYTES {
+            return None;
+        }
+        selected.push(Entry {
+            tag,
+            checksum,
+            offset,
+            length,
+        });
+    }
+    if selected.is_empty() {
+        return None;
+    }
+    selected.sort_by_key(|entry| entry.offset);
+    let mut payloads: Vec<([u8; 4], u32, Vec<u8>)> = Vec::with_capacity(selected.len());
+    for entry in selected {
+        file.seek(SeekFrom::Start(u64::from(entry.offset))).ok()?;
+        let mut data = vec![0u8; entry.length as usize];
+        file.read_exact(&mut data).ok()?;
+        payloads.push((entry.tag, entry.checksum, data));
+    }
+    payloads.sort_by_key(|(tag, _, _)| *tag);
+
+    let count = payloads.len() as u16;
+    let header_len = 12 + payloads.len() * 16;
+    let mut out = Vec::with_capacity(header_len + total_payload);
+    out.extend_from_slice(&sfnt_head[0..4]);
+    out.extend_from_slice(&count.to_be_bytes());
+    let mut entry_selector = 0u16;
+    let mut search_range = 16u16;
+    while search_range * 2 <= count.saturating_mul(16) {
+        search_range *= 2;
+        entry_selector += 1;
+    }
+    let range_shift = count.saturating_mul(16).saturating_sub(search_range);
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_selector.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+
+    let mut cur_offset = header_len as u32;
+    for (tag, checksum, data) in &payloads {
+        let len = data.len() as u32;
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&checksum.to_be_bytes());
+        out.extend_from_slice(&cur_offset.to_be_bytes());
+        out.extend_from_slice(&len.to_be_bytes());
+        let padded = (data.len() + 3) & !3;
+        cur_offset = cur_offset.checked_add(padded as u32)?;
+    }
+    for (_, _, data) in payloads {
+        let pad = (4 - (data.len() & 3)) & 3;
+        out.extend_from_slice(&data);
+        out.resize(out.len() + pad, 0);
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{EMBEDDED_ROOT, Embedding, FaceInfo, FontBook, key};
@@ -793,10 +1017,7 @@ mod tests {
 
     #[test]
     fn coverage_answers_without_loading_the_face() {
-        let path = PathBuf::from(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/fonts/LiberationSans-Regular.ttf"
-        ));
+        let path = PathBuf::from("../assets/fonts/LiberationSans-Regular.ttf");
         let mut book = FontBook::scan(std::slice::from_ref(&path));
         let id = book.any_face().expect("Liberation Sans");
         assert!(book.covers(id, 'A'));
@@ -817,12 +1038,89 @@ mod tests {
     fn face(path: &str, weight: f32, embedded: bool) -> FaceInfo {
         FaceInfo {
             path: PathBuf::from(path),
+            memory: None,
             index: 0,
             weight,
+            italic: false,
             embedding: Embedding::Installable,
             name: Some(path.to_string()),
             embedded,
+            korean_family: None,
         }
+    }
+
+    fn sfnt_record(bytes: &[u8], tag: &[u8; 4]) -> usize {
+        let tables = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+        (0..tables)
+            .map(|table| 12 + 16 * table)
+            .find(|at| &bytes[*at..*at + 4] == tag)
+            .expect("table")
+    }
+
+    #[test]
+    fn virtual_faces_keep_their_own_bytes_after_clone_and_trim() {
+        let original = std::fs::read("../assets/fonts/LiberationSans-Regular.ttf").unwrap();
+        let mut other = original.clone();
+        other.extend_from_slice(b"second registration");
+        let mut book = FontBook::default();
+        for bytes in [&original, &other] {
+            book.add_bytes("virtual/font.ttf".into(), bytes.clone());
+        }
+        let ids: Vec<_> = book.embeddable_faces().collect();
+        assert_eq!(ids.len(), 2);
+        let mut cloned = book.clone_index();
+        for book in [&mut book, &mut cloned] {
+            assert!(book.covers(ids[0], 'A'));
+            assert!(book.glyph(ids[1], 'B').is_some());
+            book.trim_loaded();
+            for (&id, expected) in ids.iter().zip([&original, &other]) {
+                let (data, _) = book.display_font(id).unwrap();
+                assert!((*data).as_ref() == expected);
+            }
+        }
+    }
+
+    #[test]
+    fn upright_faces_win_weight_ties_over_italic_and_oblique() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = std::fs::read("../assets/fonts/LiberationSans-Regular.ttf").unwrap();
+        std::fs::write(dir.path().join("Regular.ttf"), &bytes).unwrap();
+        let offset = sfnt_record(&bytes, b"OS/2") + 8;
+        let selection =
+            u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize + 62;
+        for flag in [1u16, 1 << 9] {
+            bytes[selection..selection + 2].copy_from_slice(&flag.to_be_bytes());
+            std::fs::write(dir.path().join("Italic.ttf"), &bytes).unwrap();
+            let book = FontBook::scan(&[dir.path().to_owned()]);
+            assert_eq!(book.face_count(), 2);
+            let (id, _) = book.find("Liberation Sans", false).unwrap();
+            assert_eq!(book.file_name(id).as_deref(), Some("Regular.ttf#0"));
+            assert_eq!(book.any_face(), Some(id));
+        }
+    }
+
+    #[test]
+    fn a_restricted_or_headless_face_is_not_available() {
+        let original =
+            std::fs::read("../assets/fonts/LiberationSans-Regular.ttf").expect("Liberation Sans");
+        let available = |bytes: Vec<u8>| {
+            let mut book = FontBook::default();
+            book.add_bytes("face.ttf".into(), bytes);
+            (book.has("Liberation Sans"), book.face_count())
+        };
+        assert_eq!(available(original.clone()), (true, 1));
+        let mut restricted = original.clone();
+        let record = sfnt_record(&restricted, b"OS/2");
+        let offset: [u8; 4] = restricted[record + 8..record + 12]
+            .try_into()
+            .expect("offset");
+        let fs_type = u32::from_be_bytes(offset) as usize + 8;
+        restricted[fs_type..fs_type + 2].copy_from_slice(&2u16.to_be_bytes());
+        assert_eq!(available(restricted), (false, 1));
+        let mut headless = original;
+        let record = sfnt_record(&headless, b"head");
+        headless[record + 3] = b'D';
+        assert_eq!(available(headless), (false, 0));
     }
 
     #[test]
@@ -869,11 +1167,7 @@ mod tests {
 
     #[test]
     fn embedded_path_keys_ignore_document_controlled_ids() {
-        let bytes = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../assets/fonts/LiberationSans-Regular.ttf"
-        ))
-        .expect("test font");
+        let bytes = std::fs::read("../assets/fonts/LiberationSans-Regular.ttf").expect("test font");
         let id = r"C:\Windows\evil.ttf";
         let mut document = Document::default();
         let mut face = FontFace::new("Liberation Sans");
@@ -889,11 +1183,45 @@ mod tests {
         let mut book = FontBook::default();
         assert_eq!(book.attach_document(&document), 1);
         assert!(
-            book.files
-                .keys()
-                .all(|path| path.starts_with(Path::new(EMBEDDED_ROOT)))
+            book.faces
+                .values()
+                .all(|face| face.path.starts_with(Path::new(EMBEDDED_ROOT)))
         );
+        let id = book.any_face().unwrap();
+        book.trim_loaded();
+        assert!(book.glyph(id, 'A').is_some());
+        assert_eq!(book.clone_index().face_count(), 0);
         book.detach_document();
-        assert!(book.files.is_empty());
+        assert!(book.display_font(id).is_none());
+    }
+
+    #[test]
+    fn header_only_scan_matches_full_file_and_trims_loaded_bytes() {
+        let path = PathBuf::from("../assets/fonts/LiberationSans-Regular.ttf");
+        let mut scanned = FontBook::scan(std::slice::from_ref(&path));
+        let mut full = FontBook::default();
+        full.add_bytes(path.clone(), std::fs::read(&path).expect("test font"));
+
+        assert_eq!(scanned.face_count(), full.face_count());
+        assert_eq!(
+            scanned.find("Liberation Sans", false),
+            full.find("Liberation Sans", false)
+        );
+        assert!(scanned.files.is_empty());
+
+        let (id, _) = scanned.find("Liberation Sans", false).expect("face");
+        assert!(scanned.glyph(id, 'A').is_some());
+        assert!(!scanned.loaded.is_empty());
+        assert!(!scanned.files.is_empty());
+
+        let cloned = scanned.clone_index();
+        assert_eq!(cloned.face_count(), scanned.face_count());
+        assert!(cloned.loaded.is_empty());
+        assert!(cloned.files.is_empty());
+
+        scanned.trim_loaded();
+        assert!(scanned.loaded.is_empty());
+        assert!(scanned.files.is_empty());
+        assert!(scanned.glyph(id, 'A').is_some());
     }
 }

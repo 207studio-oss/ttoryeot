@@ -14,7 +14,6 @@ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$root/target"}
 export CARGO_TARGET_DIR
 IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET:-15.0}
 export IPHONEOS_DEPLOYMENT_TARGET
-# Xcode 도구와 LLVM 버전이 달라 프로젝트 크레이트의 LTO 비트코드는 빼고 만든다.
 CARGO_PROFILE_RELEASE_LTO=false
 export CARGO_PROFILE_RELEASE_LTO
 jobs=${CARGO_BUILD_JOBS:-2}
@@ -24,8 +23,13 @@ cp "$root/ttoryeot-ffi/include/ttoryeot.h" "$headers/"
 cp "$root/ttoryeot-ffi/include/module.modulemap" "$headers/"
 cp "$root/ttoryeot-ffi/include/hwp_core.h" "$headers/"
 cd "$root"
-cargo build --release --locked -p ttoryeot-ffi --target aarch64-apple-ios -j "$jobs"
-cargo build --release --locked -p ttoryeot-ffi --target aarch64-apple-ios-sim -j "$jobs"
+if [ -n "${HSTN_SYSROOT:-}" ] && command -v hstn >/dev/null 2>&1; then
+    hstn cargo build --release --locked -p ttoryeot-ffi --target aarch64-apple-ios -j "$jobs"
+    hstn cargo build --release --locked -p ttoryeot-ffi --target aarch64-apple-ios-sim -j "$jobs"
+else
+    cargo build --release --locked -p ttoryeot-ffi --target aarch64-apple-ios -j "$jobs"
+    cargo build --release --locked -p ttoryeot-ffi --target aarch64-apple-ios-sim -j "$jobs"
+fi
 
 xcodebuild -create-xcframework \
     -library "$CARGO_TARGET_DIR/aarch64-apple-ios/release/libttoryeot_ffi.a" \

@@ -1,5 +1,3 @@
-//! 수식: 스크립트를 글자 조각·가로줄·선으로 그린다.
-
 use hwp_core::{CharPr, Document, Equation, FontFace, Paragraph, Run, RunItem, Section, Shape};
 use std::collections::BTreeMap;
 use ttoryeot::fonts::FontBook;
@@ -21,7 +19,6 @@ fn equation(script: &str) -> RunItem {
     })
 }
 
-/// 수식 하나만 담은 문서의 첫 쪽 그림 요소.
 fn first_page(item: RunItem) -> Vec<Item> {
     let doc = Document {
         font_faces: BTreeMap::from([("latin".to_string(), vec![FontFace::new("Liberation Sans")])]),
@@ -68,7 +65,6 @@ fn filled(items: &[Item]) -> usize {
         .count()
 }
 
-/// 네모 경로의 (왼쪽, 위, 오른쪽, 아래).
 fn bounds(path: &[PathOp]) -> (f32, f32, f32, f32) {
     let mut area = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for op in path {
@@ -157,9 +153,6 @@ fn empty_script_draws_nothing() {
     assert!(items.is_empty());
 }
 
-/// 작은 스택에서 첫 쪽을 그린다. 스택이 넘치면 프로세스가 죽는다.
-/// 1MB는 최적화하지 않은 시험 빌드가 상한까지 겹친 수식을 그리는 데 넉넉한 크기다. 릴리스 빌드는
-/// 같은 수식을 256KB 안에서 그리므로 iOS·macOS 보조 스레드(512KB)에서도 넘치지 않는다.
 fn first_page_on_small_stack(script: String) -> Vec<Item> {
     let stack = 1 << 20;
     std::thread::Builder::new()
@@ -191,7 +184,6 @@ fn deeply_nested_scripts_draw_nothing_instead_of_overflowing_the_stack() {
 
 #[test]
 fn nesting_up_to_the_limit_still_draws_on_a_small_stack() {
-    // 겹침마다 나무 깊이 상한(64) 바로 아래까지 쌓는다.
     let x = "x".to_string();
     for script in [
         "{".repeat(63) + &x,

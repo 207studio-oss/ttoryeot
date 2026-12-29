@@ -608,6 +608,13 @@ impl ContentBuilder {
         self.scratch.clear();
         let encoded = &mut self.scratch;
 
+        // Account for nominal character spacing in TJ so the painted glyphs stay
+        // at the supplied positions. PDF readers can distinguish this from word gaps.
+        let character_spacing = glyphs[0].pdf_character_spacing();
+        if character_spacing != 0.0 {
+            self.content.set_char_spacing(character_spacing);
+        }
+        let spacing_in_font_units = character_spacing / size * pdf_font.units_per_em();
         let mut adjustment = 0.0;
         let mut positioned = self.content.show_positioned();
         let mut items = positioned.items();
@@ -646,7 +653,7 @@ impl ContentBuilder {
                 adjustment += x_advance - font_advance;
             }
 
-            adjustment -= x_offset;
+            adjustment -= x_offset + spacing_in_font_units;
             // cur_x/cur_y and glyph metrics are in user space units.
             *cur_x += glyph.x_advance(size);
         }
@@ -657,6 +664,9 @@ impl ContentBuilder {
 
         items.finish();
         positioned.finish();
+        if character_spacing != 0.0 {
+            self.content.set_char_spacing(0.0);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -769,11 +779,17 @@ impl ContentBuilder {
         font_size: f32,
         reversed: bool,
     ) {
-        if let Some(text) = fragment.actual_text() {
-            let mut actual_text = self
+        let actual_text = fragment.actual_text().or_else(|| match fragment.glyphs() {
+            [first, .., last] if first.pdf_character_spacing() != 0.0 => text
+                .get(first.text_range().start..last.text_range().end)
+                .filter(|s| !s.is_empty()),
+            _ => None,
+        });
+        if let Some(text) = actual_text {
+            let mut span = self
                 .content
                 .begin_marked_content_with_properties(Name(b"Span"));
-            actual_text.properties().actual_text(TextStr(text));
+            span.properties().actual_text(TextStr(text));
         }
 
         if reversed {
@@ -802,7 +818,7 @@ impl ContentBuilder {
             self.content.end_marked_content();
         }
 
-        if fragment.actual_text().is_some() {
+        if actual_text.is_some() {
             self.content.end_marked_content();
         }
     }

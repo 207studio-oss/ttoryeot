@@ -19,6 +19,8 @@ pub struct Cell {
     pub border_fill_id: i32,
     pub margins: Margins,
     pub vert_align: String,
+    #[serde(skip)]
+    pub line_wrap: String,
     pub paragraphs: Vec<Paragraph>,
     pub has_margin: bool,
     pub header: bool,
@@ -36,6 +38,7 @@ impl Default for Cell {
             border_fill_id: 0,
             margins: Margins::default(),
             vert_align: "TOP".to_string(),
+            line_wrap: "BREAK".to_string(),
             paragraphs: Vec::new(),
             has_margin: false,
             header: false,
@@ -88,6 +91,17 @@ impl Caption {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CellZone {
+    pub start_row: i32,
+    pub start_col: i32,
+    pub end_row: i32,
+    pub end_col: i32,
+    #[serde(rename = "borderFillID")]
+    pub border_fill_id: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Table {
     pub rows: i32,
     pub cols: i32,
@@ -98,6 +112,8 @@ pub struct Table {
     pub in_margins: Margins,
     #[serde(rename = "borderFillID")]
     pub border_fill_id: i32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cell_zones: Vec<CellZone>,
     pub cells: Vec<Cell>,
     pub cell_spacing: HwpUnit,
     pub z_order: i32,
@@ -117,6 +133,7 @@ impl Default for Table {
             out_margins: Margins::default(),
             in_margins: Margins::default(),
             border_fill_id: 0,
+            cell_zones: Vec::new(),
             cells: Vec::new(),
             cell_spacing: 0.0,
             z_order: 0,
@@ -214,6 +231,9 @@ impl Picture {
         }
         self.pos.fix_non_finite();
         self.out_margins.fix_non_finite();
+        if let Some(outline) = self.outline.as_mut() {
+            outline.fix_non_finite();
+        }
         if let Some(clip) = self.clip.as_ref() {
             if !rect_is_finite(clip) {
                 self.clip = None;
@@ -479,6 +499,62 @@ impl RunItem {
     }
 }
 
+fn any_item(paragraphs: &[Paragraph], test: fn(&RunItem) -> bool) -> bool {
+    paragraphs.iter().any(|paragraph| {
+        paragraph
+            .runs
+            .iter()
+            .flat_map(|run| &run.items)
+            .any(|item| item.any(test))
+            || paragraph
+                .memos
+                .iter()
+                .any(|memo| any_item(&memo.paragraphs, test))
+    })
+}
+
+impl RunItem {
+    fn any(&self, test: fn(&RunItem) -> bool) -> bool {
+        let in_caption = |caption: &Option<Caption>| {
+            caption
+                .as_ref()
+                .is_some_and(|caption| any_item(&caption.paragraphs, test))
+        };
+        test(self)
+            || match self {
+                RunItem::Table(table) => {
+                    in_caption(&table.caption)
+                        || table
+                            .cells
+                            .iter()
+                            .any(|cell| any_item(&cell.paragraphs, test))
+                }
+                RunItem::Picture(picture) => in_caption(&picture.caption),
+                RunItem::Shape(shape) => {
+                    in_caption(&shape.caption)
+                        || any_item(&shape.paragraphs, test)
+                        || shape.children.iter().any(|child| child.item.any(test))
+                }
+                RunItem::Note(note) => any_item(&note.paragraphs, test),
+                RunItem::Header { paragraphs, .. } | RunItem::Footer { paragraphs, .. } => {
+                    any_item(paragraphs, test)
+                }
+                RunItem::Text(_)
+                | RunItem::Tab
+                | RunItem::SizedTab(_)
+                | RunItem::FormattedTab(_)
+                | RunItem::LineBreak
+                | RunItem::AutoNum(_)
+                | RunItem::Control(_)
+                | RunItem::Compose(_)
+                | RunItem::Skip(_)
+                | RunItem::PageHiding { .. }
+                | RunItem::NewNum(_)
+                | RunItem::PageNum { .. } => false,
+            }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Run {
@@ -585,19 +661,36 @@ impl Default for Section {
 }
 
 impl Section {
-    pub(crate) fn fix_non_finite(&mut self) {
-        self.page.fix_non_finite();
-        for paragraph in self
-            .paragraphs
-            .iter_mut()
-            .chain(&mut self.header)
-            .chain(&mut self.footer)
+    pub fn paragraph_lists(&self) -> impl Iterator<Item = &Vec<Paragraph>> {
+        let header = (!any_item(
+            &self.paragraphs,
+            |item| matches!(item, RunItem::Header { paragraphs, .. } if !paragraphs.is_empty()),
+        ))
+        .then_some(&self.header);
+        let footer = (!any_item(
+            &self.paragraphs,
+            |item| matches!(item, RunItem::Footer { paragraphs, .. } if !paragraphs.is_empty()),
+        ))
+        .then_some(&self.footer);
+        std::iter::once(&self.paragraphs)
+            .chain(header)
+            .chain(footer)
+            .chain(self.master_pages.iter().map(|master| &master.paragraphs))
+    }
+
+    pub fn paragraph_lists_mut(&mut self) -> impl Iterator<Item = &mut Vec<Paragraph>> {
+        [&mut self.paragraphs, &mut self.header, &mut self.footer]
+            .into_iter()
             .chain(
                 self.master_pages
                     .iter_mut()
-                    .flat_map(|master| &mut master.paragraphs),
+                    .map(|master| &mut master.paragraphs),
             )
-        {
+    }
+
+    pub(crate) fn fix_non_finite(&mut self) {
+        self.page.fix_non_finite();
+        for paragraph in self.paragraph_lists_mut().flatten() {
             paragraph.fix_non_finite();
         }
         fix(&mut self.column_gap, 1134.0);
@@ -606,5 +699,81 @@ impl Section {
         for fill in &mut self.page_border_fills {
             fill.offsets.fix_non_finite();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cell, Paragraph, Run, RunItem, Section, Shape, Table};
+    use crate::model::Document;
+    use crate::num::resolve_heads;
+
+    fn holding(item: RunItem) -> Paragraph {
+        Paragraph {
+            runs: vec![Run {
+                items: vec![item],
+                ..Run::default()
+            }],
+            ..Paragraph::default()
+        }
+    }
+
+    fn listed_shapes(section: &Section) -> usize {
+        section
+            .paragraph_lists()
+            .flatten()
+            .flat_map(|paragraph| &paragraph.runs)
+            .flat_map(|run| &run.items)
+            .map(count)
+            .sum()
+    }
+
+    fn count(item: &RunItem) -> usize {
+        match item {
+            RunItem::Shape(_) => 1,
+            RunItem::Header { paragraphs, .. } | RunItem::Footer { paragraphs, .. } => paragraphs
+                .iter()
+                .flat_map(|paragraph| &paragraph.runs)
+                .flat_map(|run| &run.items)
+                .map(count)
+                .sum(),
+            RunItem::Table(table) => table
+                .cells
+                .iter()
+                .flat_map(|cell| &cell.paragraphs)
+                .flat_map(|paragraph| &paragraph.runs)
+                .flat_map(|run| &run.items)
+                .map(count)
+                .sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn derived_header_and_footer_are_listed_once() {
+        let rectangle = || vec![holding(RunItem::Shape(Shape::default()))];
+        let header = RunItem::Header {
+            paragraphs: rectangle(),
+            applies: "BOTH".into(),
+        };
+        let nested = RunItem::Table(Table {
+            cells: vec![Cell {
+                paragraphs: vec![holding(header)],
+                ..Cell::default()
+            }],
+            ..Table::default()
+        });
+        let mut document = Document {
+            sections: vec![Section {
+                paragraphs: vec![holding(nested)],
+                footer: rectangle(),
+                ..Section::default()
+            }],
+            ..Document::default()
+        };
+        resolve_heads(&mut document);
+        let section = &document.sections[0];
+        assert_eq!(section.header, rectangle());
+        assert_eq!(listed_shapes(section), 2);
     }
 }

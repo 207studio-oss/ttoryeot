@@ -1,5 +1,3 @@
-//! 문서에 내장된 글꼴을 디스크에 쓰지 않고 문서별 메모리 색인으로 그리는지 확인한다.
-
 use hwp_core::{Blob, BlobKind, CharPr, Document, FontFace, Paragraph, Run, RunItem, Section};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
@@ -66,7 +64,6 @@ fn glyphs(pages: &[ttoryeot::scene::Page]) -> usize {
         .sum()
 }
 
-/// OS/2 표의 위치.
 fn os2_offset(bytes: &[u8]) -> usize {
     let tables = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
     for index in 0..tables {
@@ -82,7 +79,6 @@ fn os2_offset(bytes: &[u8]) -> usize {
     panic!("test font has no OS/2 table");
 }
 
-/// OS/2 표의 `fsType`만 바꾼 글꼴 사본.
 fn with_fs_type(data: &[u8], fs_type: u16) -> Vec<u8> {
     let mut bytes = data.to_vec();
     let offset = os2_offset(&bytes);
@@ -90,7 +86,6 @@ fn with_fs_type(data: &[u8], fs_type: u16) -> Vec<u8> {
     bytes
 }
 
-/// OS/2 표의 `version`과 `fsType`을 바꾼 글꼴 사본.
 fn with_os2(data: &[u8], version: u16, fs_type: u16) -> Vec<u8> {
     let mut bytes = with_fs_type(data, fs_type);
     let offset = os2_offset(&bytes);
@@ -98,7 +93,6 @@ fn with_os2(data: &[u8], version: u16, fs_type: u16) -> Vec<u8> {
     bytes
 }
 
-/// OS/2 표가 없는 글꼴 사본. 표 이름표만 바꾸므로 표 자체는 읽히지 않는다.
 fn without_os2(data: &[u8]) -> Vec<u8> {
     let mut bytes = data.to_vec();
     let mut offset = os2_offset(&bytes);
@@ -114,7 +108,6 @@ fn without_os2(data: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// OS/2 표의 `usWeightClass`만 바꾼 글꼴 사본.
 fn with_weight(data: &[u8], weight: u16) -> Vec<u8> {
     let mut bytes = data.to_vec();
     let offset = os2_offset(&bytes);
@@ -122,14 +115,12 @@ fn with_weight(data: &[u8], weight: u16) -> Vec<u8> {
     bytes
 }
 
-/// 정책 시험에 쓰는 원본 글꼴. 이름을 `Policy Sans`로 바꿔 대체 사슬의 HCR Dotum과 구별한다.
 fn policy_font(fs_type: u16) -> Vec<u8> {
     let family = rename_font(&font_bytes(), "Liberation Sans", "Policy Sans");
     let family = rename_font(&family, "LiberationSans", "PolicySans");
     with_fs_type(&family, fs_type)
 }
 
-/// 시험용 HCR Dotum. 실제 운영체제 글꼴이 없어도 대체 사슬을 재현한다.
 fn fallback_font(bold: bool) -> Vec<u8> {
     let family = rename_font(&font_bytes(), "Liberation Sans", "HCR Dotum");
     let postscript = if bold { "HCRDotum-Bold" } else { "HCRDotum" };
@@ -142,7 +133,6 @@ fn fallback_font(bold: bool) -> Vec<u8> {
     with_fs_type(&family, 0x0008)
 }
 
-/// 대체 사슬{HCR Dotum 보통, HCR Dotum 굵게}이 들어 있는 색인.
 fn policy_fonts() -> FontBook {
     let mut fonts = FontBook::scan(&[]);
     fonts.add_bytes("hcr-dotum.ttf".into(), fallback_font(false));
@@ -152,7 +142,6 @@ fn policy_fonts() -> FontBook {
 
 const POLICY_TEXT: &str = "Policy-fsType-012";
 
-/// `Policy Sans` 한 줄짜리 문서. `embedded`면 글꼴을 문서에 넣는다.
 fn policy_document(embedded: bool, bold: bool, data: Vec<u8>) -> Document {
     let mut face = FontFace::new("Policy Sans");
     let mut document = Document {
@@ -188,7 +177,6 @@ fn policy_document(embedded: bool, bold: bool, data: Vec<u8>) -> Document {
     document
 }
 
-/// 이 얼굴로 글자 하나짜리 줄을 만든다. 배치를 거치지 않고 PDF 쓰기만 시험할 때 쓴다.
 fn text_page(fonts: &mut FontBook, face: usize, text: &str) -> Page {
     let size = 12.0;
     let mut glyphs = Vec::new();
@@ -211,6 +199,7 @@ fn text_page(fonts: &mut FontBook, face: usize, text: &str) -> Page {
             size,
             origin: (20.0, 50.0),
             scale_x: 1.0,
+            pdf_character_spacing: None,
             italic: false,
             bold_stroke: None,
             color: 0,
@@ -223,9 +212,7 @@ fn text_page(fonts: &mut FontBook, face: usize, text: &str) -> Page {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome {
-    /// 글꼴 프로그램을 부분 집합으로 넣는다.
     Embed,
-    /// 글꼴 자료를 넣지 않고 글꼴이 없을 때와 같은 사슬로 대체한다.
     Fallback,
 }
 
@@ -240,7 +227,6 @@ fn run_faces(pages: &[Page]) -> Vec<usize> {
         .collect()
 }
 
-/// 한 `fsType` 값의 설치 글꼴과 문서 내장 글꼴을 모두 확인한다.
 fn assert_policy(fs_type: u16, outcome: Outcome) {
     for embedded in [false, true] {
         let tag = format!(
@@ -333,7 +319,6 @@ fn assert_policy_case(
     }
 }
 
-/// PDF의 스트림을 풀어 ASCII인 것만 모은다. 글꼴 프로그램 같은 이진 스트림은 뺀다.
 fn page_content(pdf: &[u8]) -> String {
     let mut content = String::new();
     let mut search = 0;
@@ -379,7 +364,6 @@ fn find_from(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .map(|position| position + from)
 }
 
-/// `/Length` 뒤의 숫자. 스트림 사전이 512바이트 안에 있다고 본다.
 fn stream_length(dictionary: &[u8]) -> Option<usize> {
     let position = dictionary
         .windows(b"/Length".len())
@@ -416,7 +400,6 @@ fn path_operators(content: &str) -> usize {
         + token_count(content, "f")
 }
 
-/// PDF의 모든 스트림을 풀어 놓는다.
 fn decoded_streams(pdf: &[u8]) -> Vec<Vec<u8>> {
     let mut streams = Vec::new();
     let mut search = 0;
@@ -452,7 +435,6 @@ fn decoded_streams(pdf: &[u8]) -> Vec<Vec<u8>> {
     streams
 }
 
-/// PDF의 `/BaseFont` 이름들(부분 집합 접두사 포함).
 fn base_font_names(pdf: &[u8]) -> Vec<String> {
     let mut names = Vec::new();
     let mut search = 0;
@@ -479,7 +461,6 @@ fn base_font_names(pdf: &[u8]) -> Vec<String> {
     names
 }
 
-/// 이 이름의 글꼴이 부분 집합 접두사(`ABCDEF+`)를 달고 PDF에 들어갔는지.
 fn has_subset_font(pdf: &[u8], name: &str) -> bool {
     let needle = format!("+{name}");
     base_font_names(pdf)
@@ -507,7 +488,6 @@ fn hex_text(token: &str) -> Option<String> {
     Some(text)
 }
 
-/// ToUnicode CMap의 글리프 → 글자 표를 읽는다.
 fn parse_cmap(stream: &str, map: &mut HashMap<u16, String>) {
     let mut mode = "";
     for line in stream.lines() {
@@ -558,7 +538,6 @@ fn parse_cmap(stream: &str, map: &mut HashMap<u16, String>) {
     }
 }
 
-/// PDF 내용 스트림의 문자열 하나를 PDF 이스케이프까지 풀어 읽는다.
 fn pdf_literal_strings(bytes: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut cursor = 0;
@@ -622,7 +601,6 @@ fn pdf_literal_strings(bytes: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-/// PDF에서 글자를 뽑는다. ToUnicode CMap과 내용 스트림의 글리프 번호를 잇는다.
 fn extract_text(pdf: &[u8]) -> String {
     let streams = decoded_streams(pdf);
     let mut map = HashMap::new();
@@ -770,6 +748,18 @@ fn fs_type_0100_no_subsetting_is_never_subset() {
 #[test]
 fn fs_type_0200_bitmap_only_has_no_outlines_and_uses_the_fallback() {
     assert_policy(0x0200, Outcome::Fallback);
+}
+
+#[test]
+fn text_with_no_loadable_face_or_substitute_is_an_error() {
+    let mut fonts = FontBook::scan(&[]);
+    fonts.add_bytes("policy.ttf".into(), policy_font(0x0002));
+    let mut page = text_page(&mut fonts, 0, POLICY_TEXT);
+    page.items
+        .insert(0, Item::Transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+    page.items.push(Item::Pop);
+    let error = ttoryeot::pdf::write(vec![page], &mut fonts).unwrap_err();
+    assert!(error.contains("no substitute"), "{error}");
 }
 
 #[test]
@@ -933,7 +923,6 @@ fn hwpx_non_embedded_font_ref_is_not_indexed() {
     assert_eq!(fonts.face_count(), 0);
 }
 
-/// HWPX 한 부를 메모리에 만든다. 글꼴은 `BinData/font.ttf`에 넣고 `isEmbedded`로 가리킨다.
 fn embedded_hwpx(font: &[u8]) -> Vec<u8> {
     hwpx_with_font(font, true)
 }
@@ -967,7 +956,6 @@ fn hwpx_with_font(font: &[u8], embedded: bool) -> Vec<u8> {
     ])
 }
 
-/// 압축하지 않는 ZIP. `MiniZip`은 CRC를 보지 않으므로 0으로 둔다.
 fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut output = Vec::new();
     let mut directory = Vec::new();

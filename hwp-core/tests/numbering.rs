@@ -317,6 +317,28 @@ fn hwpx(format: &str, text: &str) -> Parsed {
 }
 
 #[test]
+fn declared_level_eight_resolves_and_undeclared_level_nine_has_no_head() {
+    let header = br#"<head><numbering id="1" start="1"><paraHead level="8" numFormat="DIGIT" start="1">^8)</paraHead></numbering><paraPr id="0"><heading type="NUMBER" idRef="1" level="7"/></paraPr><paraPr id="1"><heading type="NUMBER" idRef="1" level="8"/></paraPr></head>"#;
+    let section = br#"<sec><p paraPrIDRef="0"><run><t>eighth</t></run></p><p paraPrIDRef="1"><run><t>ninth</t></run></p></sec>"#;
+    let bytes = zipw::build(&[
+        zipw::Entry {
+            name: "Contents/header.xml",
+            data: header,
+            deflate: false,
+        },
+        zipw::Entry {
+            name: "Contents/section0.xml",
+            data: section,
+            deflate: false,
+        },
+    ]);
+    let document = parse(&bytes, &ParseOptions::default())
+        .expect("parse synthetic level 8 HWPX")
+        .document;
+    assert_eq!(heads(&document), vec![Some("1)"), None]);
+}
+
+#[test]
 fn symbol_has_no_counter_glyph() {
     let parsed = hwpx("SYMBOL", "★^1.");
     assert_eq!(heads(&parsed.document), vec![Some("★."), Some("★.")]);
@@ -373,6 +395,7 @@ fn missing_definitions_and_invalid_levels_have_no_head() {
 fn numbering_fmt_bytes() -> Vec<u8> {
     let mut file_header = vec![0; 256];
     file_header[..17].copy_from_slice(b"HWP Document File");
+    file_header[32..36].copy_from_slice(&[0, 5, 0, 5]);
     let mut doc_info = Vec::new();
     let mut body = Vec::new();
     for (index, code) in [0u32, 1, 2, 6, 8, 10, 16].into_iter().enumerate() {

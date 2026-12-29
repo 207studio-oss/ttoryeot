@@ -1,4 +1,3 @@
-/// 이름표(`name`) 표의 (표 시작, 이름 개수, 문자열 시작) 위치.
 fn name_table(bytes: &[u8]) -> (usize, usize, usize) {
     let tables = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
     for index in 0..tables {
@@ -18,7 +17,6 @@ fn name_table(bytes: &[u8]) -> (usize, usize, usize) {
     panic!("test font has no name table");
 }
 
-/// 이름표의 문자열 하나를 더 짧은 이름으로 바꾼다. 글꼴 파일의 다른 위치는 그대로 둔다.
 pub fn rename_font(data: &[u8], old: &str, new: &str) -> Vec<u8> {
     assert!(new.len() <= old.len(), "{new:?} is longer than {old:?}");
     let mut bytes = data.to_vec();

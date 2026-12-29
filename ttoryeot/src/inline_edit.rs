@@ -1,13 +1,9 @@
-//! 데스크톱과 다른 플랫폼에서 공유하는 HWPX 문단 편집 규칙과 문단 선택.
-
 use crate::components::{Component, Kind, PageComponents};
 use hwp_core::ParagraphOrigin;
-use hwp_core::hwpx::edit::{Check, EditError, Editor, TextMatch};
+use hwp_core::hwpx::edit::{Check, EditError, Editor, PreviewChange, TextIndex};
 
-/// 비교할 문단 머리의 길이. 엔진이 알려 주는 문단 머리와 같은 길이다.
-const HEAD_CHARS: usize = 40;
+const NO_ORIGIN: &str = "이 문단은 아직 고칠 수 없어요";
 
-/// 고치기 전 글과 고친 글에서 실제로 바뀐 곳. 값은 바이트 위치다.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Change {
     pub start: usize,
@@ -15,7 +11,6 @@ pub struct Change {
     pub new_end: usize,
 }
 
-/// 앞뒤로 같은 글을 빼고 바뀐 가운데만 남긴다. 같으면 `None`이다.
 pub fn diff(old: &str, new: &str) -> Option<Change> {
     if old == new {
         return None;
@@ -41,7 +36,6 @@ pub fn diff(old: &str, new: &str) -> Option<Change> {
     })
 }
 
-/// 엔진에 보낼 바꾸기 하나: `old[start..end]`를 `replacement`로.
 #[derive(Debug, PartialEq, Eq)]
 struct Attempt {
     start: usize,
@@ -49,7 +43,6 @@ struct Attempt {
     replacement: String,
 }
 
-/// 바뀐 곳을 엔진의 바꾸기로 옮긴다. 글자를 넣기만 했으면 찾을 글이 비므로 앞이나 뒤 한 글자를 붙인다.
 fn attempts(old: &str, new: &str, change: &Change) -> Vec<Attempt> {
     let inserted = &new[change.start..change.new_end];
     if change.old_end > change.start {
@@ -77,25 +70,6 @@ fn attempts(old: &str, new: &str, change: &Change) -> Vec<Attempt> {
     out
 }
 
-/// 문단을 견줄 때 쓰는 머리. 공백과 제어 문자는 엔진과 배치가 다르게 셀 수 있어 뺀다.
-fn head(text: &str) -> String {
-    text.chars()
-        .take(HEAD_CHARS)
-        .filter(|ch| !ch.is_whitespace() && !ch.is_control())
-        .collect()
-}
-
-/// 이 문단의 이 자리에 해당하는 찾은 글인가.
-fn same_place(found: &TextMatch, old: &str, attempt: &Attempt) -> bool {
-    let (left, right) = (&old[..attempt.start], &old[attempt.end..]);
-    let (ours, theirs) = (head(old), head(&found.paragraph));
-    left.ends_with(&found.before)
-        && right.starts_with(&found.after)
-        && (ours.starts_with(&theirs) || theirs.starts_with(&ours))
-}
-
-/// 고친 글을 반영한다. 고치기 전 글이 비어 있으면 `origin`의 문단에 글을 넣는다.
-/// `check`가 [`Check::Skip`]이면 고친 바이트를 다시 읽어 확인하지 않는다(미리 보기용, 저장하지 않는다).
 pub fn apply_at(
     bytes: &[u8],
     origin: Option<ParagraphOrigin>,
@@ -103,74 +77,77 @@ pub fn apply_at(
     new: &str,
     check: Check,
 ) -> Result<Vec<u8>, String> {
-    if old == new {
-        return Ok(bytes.to_vec());
-    }
-    let editor = Editor::open(bytes).map_err(|error| message(&error))?;
-    if !old.is_empty() {
-        return apply_with(&editor, old, new, check);
-    }
-    let origin = origin.ok_or("이 문단에는 아직 글을 넣을 수 없어요")?;
-    editor
-        .fill_empty_paragraph(origin.section, origin.ordinal, new, check)
-        .map_err(|error| message(&error))
-}
-
-/// 고친 문단을 HWPX에 반영한 새 바이트를 돌려준다. `old`는 문단의 지금 글 전체, `new`는 고친 글이다.
-/// 같은 글이 문서 다른 곳에 있어도 이 문단의 이 자리만 바꾼다.
-#[cfg(test)]
-pub fn apply(bytes: &[u8], old: &str, new: &str) -> Result<Vec<u8>, String> {
-    if old == new {
-        return Ok(bytes.to_vec());
-    }
-    let editor = Editor::open(bytes).map_err(|error| message(&error))?;
-    apply_with(&editor, old, new, Check::Full)
-}
-
-/// 한 번 읽은 문서로 [`apply`]를 한다.
-fn apply_with(editor: &Editor, old: &str, new: &str, check: Check) -> Result<Vec<u8>, String> {
     let Some(change) = diff(old, new) else {
-        return Err("바뀐 것이 없어요".into());
+        return Ok(bytes.to_vec());
     };
-    let tries = attempts(old, new, &change);
-    if tries.is_empty() {
-        return Err("빈 문단은 아직 고칠 수 없어요".into());
+    let origin = origin.ok_or(NO_ORIGIN)?;
+    let editor = Editor::open_native(bytes).map_err(|error| edit_error_message(&error))?;
+    if old.is_empty() {
+        return editor
+            .fill_empty_paragraph(origin.section, origin.ordinal, new, check)
+            .map_err(|error| edit_error_message(&error));
     }
-    let mut last = String::new();
-    for attempt in &tries {
-        let needle = &old[attempt.start..attempt.end];
-        let found = match editor.find(needle) {
-            Ok(found) => found,
-            Err(error) => {
-                last = message(&error);
-                continue;
-            }
-        };
-        let places: Vec<&TextMatch> = found
-            .iter()
-            .filter(|found| same_place(found, old, attempt))
-            .collect();
-        let occurrence = match places[..] {
-            [only] => only.occurrence,
-            [] => {
-                last = "이 문단을 문서에서 찾지 못했어요. 문서를 다시 열어 보세요".into();
-                continue;
-            }
-            _ => {
-                last = "같은 글의 문단이 여러 군데 있어 이 자리만 고칠 수 없어요".into();
-                continue;
-            }
-        };
-        match editor.replace(needle, &attempt.replacement, Some(occurrence), check) {
-            Ok(edited) => return Ok(edited),
-            Err(EditError::SpansRuns) => last = message(&EditError::SpansRuns),
-            Err(error) => return Err(message(&error)),
+    let edited = first_fit(&attempts(old, new, &change), |range, replacement| {
+        editor.replace_at(origin, old, range, replacement, check)
+    })?;
+    match edited {
+        Some(edited) => Ok(edited),
+        None => {
+            let index =
+                TextIndex::open_native(bytes).map_err(|error| edit_error_message(&error))?;
+            Err(refusal(&index, origin, old))
         }
     }
-    Err(last)
 }
 
-fn message(error: &EditError) -> String {
+pub fn preview_change<'a>(
+    index: &'a TextIndex,
+    origin: Option<ParagraphOrigin>,
+    old: &str,
+    new: &str,
+) -> Result<PreviewChange<'a>, String> {
+    let origin = origin.ok_or(NO_ORIGIN)?;
+    if old.is_empty() {
+        return index
+            .preview_empty(origin, new)
+            .map_err(|error| edit_error_message(&error));
+    }
+    let change = diff(old, new).ok_or("바뀐 것이 없어요")?;
+    first_fit(&attempts(old, new, &change), |range, replacement| {
+        index.preview_at(origin, old, range, replacement)
+    })?
+    .ok_or_else(|| refusal(index, origin, old))
+}
+
+fn first_fit<T>(
+    attempts: &[Attempt],
+    patch: impl Fn(std::ops::Range<usize>, &str) -> Result<Option<T>, EditError>,
+) -> Result<Option<T>, String> {
+    for attempt in attempts {
+        if let Some(value) = patch(attempt.start..attempt.end, &attempt.replacement)
+            .map_err(|error| edit_error_message(&error))?
+        {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
+fn refusal(index: &TextIndex, origin: ParagraphOrigin, old: &str) -> String {
+    let current = old.chars().next().is_some_and(|first| {
+        matches!(
+            index.preview_at(origin, old, 0..first.len_utf8(), ""),
+            Ok(Some(_))
+        )
+    });
+    edit_error_message(&if current {
+        EditError::SpansRuns
+    } else {
+        EditError::NotFound
+    })
+}
+
+pub fn edit_error_message(error: &EditError) -> String {
     match error {
         EditError::SpansRuns => {
             "서식이 다른 글에 걸쳐 있어 한 번에 고칠 수 없어요. 서식이 같은 부분만 고쳐 주세요"
@@ -184,9 +161,6 @@ fn message(error: &EditError) -> String {
     }
 }
 
-/// 한 점(쪽 위 pt)에 놓인 가장 안쪽 문단. 보이지 않는 문단은 고르지 않는다.
-/// 점을 바로 품은 문단을 먼저 고르고, 없을 때만 `slop`만큼 넓혀 찾는다. 좁은 칸이 나란히 있으면
-/// 넓힌 범위가 옆 칸 문단까지 닿기 때문이다.
 pub fn paragraph_at(page: &PageComponents, x: f32, y: f32, slop: f32) -> Option<&Component> {
     let innermost = |slop: f32| {
         page.components
@@ -203,8 +177,13 @@ pub fn paragraph_at(page: &PageComponents, x: f32, y: f32, slop: f32) -> Option<
 }
 
 #[cfg(test)]
+#[path = "../../hwp-core/tests/support/zipw.rs"]
+mod zipw;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inline_edit::zipw;
     use hwp_core::hwpx::edit;
     use std::path::PathBuf;
 
@@ -250,42 +229,110 @@ mod tests {
         assert!(attempts("", "가", &diff("", "가").unwrap()).is_empty());
     }
 
+    fn origin(bytes: &[u8], text: &str) -> ParagraphOrigin {
+        let index = TextIndex::open_native(bytes).unwrap();
+        let first = text.chars().next().unwrap().len_utf8();
+        (0..11)
+            .flat_map(|section| (0..8).map(move |ordinal| ParagraphOrigin { section, ordinal }))
+            .find(|&origin| matches!(index.preview_at(origin, text, 0..first, ""), Ok(Some(_))))
+            .unwrap()
+    }
+
+    fn apply(bytes: &[u8], old: &str, new: &str) -> Result<Vec<u8>, String> {
+        apply_at(bytes, Some(origin(bytes, old)), old, new, Check::Full)
+    }
+
+    fn split_and_whole() -> Vec<u8> {
+        let section = r#"<hp:sec xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph"><hp:p><hp:run charPrIDRef="0"><hp:t>AB</hp:t></hp:run><hp:run charPrIDRef="1"><hp:t>CD</hp:t></hp:run></hp:p><hp:p><hp:run charPrIDRef="0"><hp:t>ABCD</hp:t></hp:run></hp:p></hp:sec>"#;
+        zipw::build(&[
+            zipw::Entry {
+                name: "mimetype",
+                data: b"application/hwp+zip",
+                deflate: false,
+            },
+            zipw::Entry {
+                name: "Contents/section0.xml",
+                data: section.as_bytes(),
+                deflate: true,
+            },
+        ])
+    }
+
+    fn paragraph(ordinal: u32) -> Option<ParagraphOrigin> {
+        Some(ParagraphOrigin {
+            section: 0,
+            ordinal,
+        })
+    }
+
+    #[test]
+    fn an_edit_across_runs_never_lands_on_the_same_text_elsewhere() {
+        let bytes = split_and_whole();
+        let index = TextIndex::open_native(&bytes).unwrap();
+        for result in [
+            apply_at(&bytes, paragraph(0), "ABCD", "AXYD", Check::Full),
+            preview_change(&index, paragraph(0), "ABCD", "AXYD").map(|_| Vec::new()),
+        ] {
+            assert!(result.unwrap_err().contains("서식이 다른"));
+        }
+        let edited = apply_at(&bytes, paragraph(1), "ABCD", "AXYD", Check::Full).unwrap();
+        assert_eq!(edit::find_text(&edited, "AXYD", 9).unwrap().total, 1);
+        assert_eq!(edit::find_text(&edited, "AB", 9).unwrap().total, 1);
+    }
+
+    #[test]
+    fn missing_and_stale_origins_are_errors_without_a_search() {
+        let bytes = split_and_whole();
+        let index = TextIndex::open_native(&bytes).unwrap();
+        for old in ["ABCD", ""] {
+            assert_eq!(
+                apply_at(&bytes, None, old, "새 글", Check::Full).unwrap_err(),
+                NO_ORIGIN
+            );
+            assert_eq!(
+                preview_change(&index, None, old, "새 글").err().unwrap(),
+                NO_ORIGIN
+            );
+        }
+        for stale in [paragraph(1), paragraph(9)] {
+            let error = apply_at(&bytes, stale, "XBCD", "XBCE", Check::Full).unwrap_err();
+            assert!(error.contains("찾지 못했어요"), "{error}");
+        }
+    }
+
     #[test]
     fn changes_only_the_edited_paragraph_when_the_same_text_is_elsewhere() {
         let bytes = fixture();
-        assert_eq!(edit::find_text(&bytes, "A").unwrap().len(), 3);
+        assert_eq!(edit::find_text(&bytes, "A", 9).unwrap().total, 3);
         let edited = apply(&bytes, "BETA", "BETX").unwrap();
-        let left: Vec<_> = edit::find_text(&edited, "A")
+        let left: Vec<_> = edit::find_text(&edited, "A", 9)
             .unwrap()
+            .matches
             .into_iter()
             .map(|found| found.paragraph)
             .collect();
         assert_eq!(left.len(), 2);
         assert!(left.iter().all(|paragraph| paragraph.starts_with("ALP")));
-        assert_eq!(edit::find_text(&edited, "BETX").unwrap().len(), 1);
+        assert_eq!(edit::find_text(&edited, "BETX", 9).unwrap().total, 1);
     }
 
     #[test]
     fn picks_the_right_letter_inside_one_paragraph() {
         let bytes = fixture();
         let edited = apply(&bytes, "ALPHA", "ALPHO").unwrap();
-        assert_eq!(edit::find_text(&edited, "ALPHO").unwrap().len(), 1);
-        assert_eq!(edit::find_text(&edited, "BETA").unwrap().len(), 1);
+        assert_eq!(edit::find_text(&edited, "ALPHO", 9).unwrap().total, 1);
+        assert_eq!(edit::find_text(&edited, "BETA", 9).unwrap().total, 1);
     }
 
     #[test]
     fn unchanged_text_returns_the_same_bytes_and_errors_change_nothing() {
         let bytes = fixture();
-        assert_eq!(apply(&bytes, "BETA", "BETA").unwrap(), bytes);
+        let beta = Some(origin(&bytes, "BETA"));
+        let apply_beta = |bytes: &[u8], new: &str| apply_at(bytes, beta, "BETA", new, Check::Full);
+        assert_eq!(apply_beta(&bytes, "BETA").unwrap(), bytes);
+        assert!(apply_beta(&bytes, "BE\tTA").unwrap_err().contains("탭"));
         assert!(
-            apply(&bytes, "없는 문단", "고침")
-                .unwrap_err()
-                .contains("찾지 못했어요")
-        );
-        assert!(apply(&bytes, "BETA", "BE\tTA").unwrap_err().contains("탭"));
-        assert!(apply(&bytes, "", "새 글").unwrap_err().contains("빈 문단"));
-        assert!(
-            apply(b"not a zip", "BETA", "BETX")
+            apply_beta(b"not a zip", "BETX")
                 .unwrap_err()
                 .contains("HWP")
         );

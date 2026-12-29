@@ -3,6 +3,7 @@ use std::alloc::{GlobalAlloc, Layout};
 use ttoryeot_alloc::Allocator;
 
 const SMALL: usize = 1024;
+const DIRECT_FROM: usize = 256 * 1024;
 const LARGE: usize = 1024 * 1024;
 
 fn fill(ptr: *mut u8, size: usize) {
@@ -17,24 +18,61 @@ fn assert_filled(ptr: *mut u8, size: usize) {
     }
 }
 
+fn filled(size: usize) -> (*mut u8, Layout) {
+    let layout = Layout::from_size_align(size, 16).unwrap();
+    let ptr = unsafe { Allocator.alloc(layout) };
+    assert!(!ptr.is_null());
+    fill(ptr, size);
+    (ptr, layout)
+}
+
+fn resize(ptr: *mut u8, layout: Layout, size: usize) -> (*mut u8, Layout) {
+    let resized = unsafe { Allocator.realloc(ptr, layout, size) };
+    assert!(!resized.is_null());
+    assert_filled(resized, layout.size().min(size));
+    fill(resized, size);
+    (
+        resized,
+        Layout::from_size_align(size, layout.align()).unwrap(),
+    )
+}
+
 #[test]
-fn realloc_keeps_bytes_across_the_size_boundary() {
-    let sizes = [
-        (SMALL, LARGE),
-        (LARGE, 4 * LARGE),
-        (4 * LARGE, LARGE),
-        (LARGE, SMALL),
-    ];
-    for (from, to) in sizes {
-        let layout = Layout::from_size_align(from, 16).unwrap();
-        let ptr = unsafe { Allocator.alloc(layout) };
-        assert!(!ptr.is_null());
-        fill(ptr, from);
-        let moved = unsafe { Allocator.realloc(ptr, layout, to) };
-        assert!(!moved.is_null());
-        assert_filled(moved, from.min(to));
-        unsafe { Allocator.dealloc(moved, Layout::from_size_align(to, 16).unwrap()) };
+fn resizing_a_large_block_keeps_its_bytes() {
+    let (mut ptr, mut layout) = filled(LARGE);
+    for size in [LARGE - 1, LARGE, LARGE / 2] {
+        let (resized, resized_layout) = resize(ptr, layout, size);
+        if cfg!(target_os = "macos") {
+            assert_eq!(resized, ptr, "{size}");
+        }
+        (ptr, layout) = (resized, resized_layout);
     }
+    for size in [2 * LARGE, 4 * LARGE] {
+        (ptr, layout) = resize(ptr, layout, size);
+    }
+    unsafe { Allocator.dealloc(ptr, layout) };
+}
+
+#[test]
+fn realloc_round_trips_around_the_direct_mapping_threshold() {
+    let edges = [DIRECT_FROM - 1, DIRECT_FROM, DIRECT_FROM + 1];
+    for from in edges {
+        for to in edges.into_iter().chain([SMALL, LARGE]) {
+            let (ptr, layout) = filled(from);
+            let (ptr, layout) = resize(ptr, layout, to);
+            let (ptr, layout) = resize(ptr, layout, from);
+            unsafe { Allocator.dealloc(ptr, layout) };
+        }
+    }
+}
+
+#[test]
+fn realloc_to_an_unmappable_size_fails_and_keeps_the_block() {
+    let (ptr, layout) = filled(LARGE);
+    let unmappable = isize::MAX as usize - (layout.align() - 1);
+    assert!(unsafe { Allocator.realloc(ptr, layout, unmappable) }.is_null());
+    assert_filled(ptr, LARGE);
+    unsafe { Allocator.dealloc(ptr, layout) };
 }
 
 #[test]

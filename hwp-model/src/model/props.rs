@@ -1,5 +1,6 @@
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use super::{fix, fix_map, Gradient, HwpUnit};
 
@@ -275,6 +276,26 @@ impl Border {
     }
 }
 
+fn gradient_stops<S: Serializer>(
+    gradation: &Option<Gradient>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    gradation
+        .as_ref()
+        .map(|gradation| {
+            gradation
+                .colors
+                .iter()
+                .enumerate()
+                .map(|(index, color)| {
+                    let position = gradation.positions.get(index).copied().unwrap_or(0.0);
+                    (*color, position)
+                })
+                .collect::<Vec<_>>()
+        })
+        .serialize(serializer)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BorderFill {
@@ -287,8 +308,7 @@ pub struct BorderFill {
     pub slash: String,
     pub back_slash: String,
     pub fill_color: Option<u32>,
-    pub gradient: Option<Vec<(u32, HwpUnit)>>,
-    #[serde(skip)]
+    #[serde(rename = "gradient", serialize_with = "gradient_stops")]
     pub gradation: Option<Gradient>,
 }
 
@@ -304,7 +324,6 @@ impl Default for BorderFill {
             slash: "NONE".to_string(),
             back_slash: "NONE".to_string(),
             fill_color: None,
-            gradient: None,
             gradation: None,
         }
     }
@@ -320,11 +339,6 @@ impl BorderFill {
             &mut self.diagonal,
         ] {
             border.fix_non_finite();
-        }
-        if let Some(gradient) = self.gradient.as_mut() {
-            for stop in gradient {
-                fix(&mut stop.1, 0.0);
-            }
         }
         if let Some(gradation) = self.gradation.as_mut() {
             gradation.fix_non_finite();
@@ -397,11 +411,28 @@ pub struct LineSeg {
     pub flags: u32,
 }
 
+pub fn line_ranges(segments: &[LineSeg], len: usize) -> Vec<Range<usize>> {
+    let mut cursor = 0;
+    let mut starts = segments
+        .iter()
+        .map(|segment| {
+            cursor = usize::try_from(segment.textpos)
+                .unwrap_or(0)
+                .clamp(cursor, len);
+            cursor
+        })
+        .peekable();
+    std::iter::from_fn(|| {
+        let start = starts.next()?;
+        Some(start..starts.peek().copied().unwrap_or(len))
+    })
+    .collect()
+}
+
 impl LineSeg {
     pub fn is_page_first_line(&self) -> bool {
         self.flags & 1 != 0
     }
-
     pub(crate) fn fix_non_finite(&mut self) {
         for value in [
             &mut self.vertpos,
@@ -554,7 +585,25 @@ pub struct Numbering {
     pub heads: Vec<NumberingHead>,
 }
 
+pub const NUMBERING_LEVELS: usize = 10;
+
 impl Numbering {
+    pub fn add_head(&mut self, head: NumberingHead) {
+        if (1..=NUMBERING_LEVELS as i32).contains(&head.level)
+            && !self.heads.iter().any(|known| known.level == head.level)
+        {
+            self.heads.push(head);
+        }
+    }
+
+    pub(crate) fn levels(&self) -> [Option<&NumberingHead>; NUMBERING_LEVELS] {
+        std::array::from_fn(|index| {
+            self.heads
+                .iter()
+                .find(|head| head.level == index as i32 + 1)
+        })
+    }
+
     pub(crate) fn fix_non_finite(&mut self) {
         for head in &mut self.heads {
             head.fix_non_finite();
@@ -628,4 +677,41 @@ pub struct Style {
     pub char_pr_id: i32,
     #[serde(skip)]
     pub eng_name: String,
+}
+
+#[cfg(test)]
+mod line_range_tests {
+    use super::{line_ranges, LineSeg};
+
+    fn segments(positions: &[i32]) -> Vec<LineSeg> {
+        positions
+            .iter()
+            .map(|&textpos| LineSeg {
+                textpos,
+                ..LineSeg::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn monotonic_positions_split_the_text_at_each_line() {
+        assert_eq!(
+            line_ranges(&segments(&[0, 4, 4, 9, 40]), 10),
+            [0..4, 4..4, 4..9, 9..10, 10..10]
+        );
+        assert_eq!(
+            line_ranges(&segments(&[3]), 10),
+            std::slice::from_ref(&(3..10))
+        );
+    }
+
+    #[test]
+    fn hostile_positions_never_cover_more_than_the_text() {
+        for pattern in [[0, i32::MAX], [i32::MIN, -1], [i32::MAX, 0], [5, -5]] {
+            let ranges = line_ranges(&segments(&pattern.repeat(1_000)), 100);
+            assert_eq!(ranges.len(), 2_000);
+            assert!(ranges.iter().map(|range| range.len()).sum::<usize>() <= 100);
+            assert!(ranges.windows(2).all(|pair| pair[0].end == pair[1].start));
+        }
+    }
 }

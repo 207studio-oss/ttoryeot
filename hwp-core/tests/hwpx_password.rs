@@ -10,8 +10,7 @@ use support::zipw::{self, Entry};
 const PASSWORD: &str = "봄학기-2026!";
 const HEADER: &str = r#"<?xml version="1.0" encoding="UTF-8"?><hh:head xmlns:hh="urn:hh" secCnt="1"><hh:charProperties><hh:charPr id="0" height="1000"/></hh:charProperties></hh:head>"#;
 
-/// 압축해도 1KiB를 넘도록 문자를 섞은 본문 — 검사합이 앞 1KiB만 보는 경로를 탄다.
-fn long_text() -> String {
+fn text_longer_than_the_checksum_prefix() -> String {
     let mut state = 0x2545_f491_u32;
     (0..3000)
         .map(|_| {
@@ -82,7 +81,7 @@ fn build(header: &Sealed, section: &Sealed) -> Vec<u8> {
 
 #[test]
 fn password_opens_hwpx_without_a_padding_block() {
-    let text = long_text();
+    let text = text_longer_than_the_checksum_prefix();
     let (text, body) = (1..1000)
         .find_map(|len| {
             let text: String = text.chars().take(len).collect();
@@ -120,7 +119,7 @@ fn password_opens_hwpx_without_a_padding_block() {
 
 #[test]
 fn password_opens_hwpx_with_hancom_plaintext_checksum() {
-    let text = long_text();
+    let text = text_longer_than_the_checksum_prefix();
     let header = odfcrypt::seal_hancom(
         "Contents/header.xml",
         HEADER.as_bytes(),
@@ -166,7 +165,7 @@ fn first_text(document: &hwp_core::model::Document) -> String {
 
 #[test]
 fn password_opens_encrypted_hwpx() {
-    let text = long_text();
+    let text = text_longer_than_the_checksum_prefix();
     let bytes = encrypted_hwpx(&text, PASSWORD);
     let parsed = parse(&bytes, &with_password(PASSWORD)).expect("right password opens");
     assert_eq!(first_text(&parsed.document), text);
@@ -188,7 +187,7 @@ fn missing_password_is_password_protected() {
 
 #[test]
 fn wrong_password_is_distinct_from_missing() {
-    let bytes = encrypted_hwpx(&long_text(), PASSWORD);
+    let bytes = encrypted_hwpx(&text_longer_than_the_checksum_prefix(), PASSWORD);
     assert_eq!(
         parse(&bytes, &with_password("봄학기-2027!")),
         Err(Fatal::WrongPassword)
@@ -264,12 +263,12 @@ fn unsupported_cipher_is_reported_with_or_without_a_password() {
     ]);
     assert!(matches!(
         parse(&bytes, &ParseOptions::default()),
-        Err(Fatal::UnsupportedEncryptionDetail(detail))
+        Err(Fatal::UnsupportedEncryption(detail))
             if detail.contains("HWPX manifest uses an unsupported encryption scheme")
     ));
     assert!(matches!(
         parse(&bytes, &with_password(PASSWORD)),
-        Err(Fatal::UnsupportedEncryptionDetail(detail))
+        Err(Fatal::UnsupportedEncryption(detail))
             if detail.contains("HWPX manifest uses an unsupported encryption scheme")
     ));
 }

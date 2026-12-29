@@ -1,7 +1,14 @@
 use std::collections::BTreeMap;
 
-use crate::model::{Bullet, Caption, Document, Numbering, ParaPr, Paragraph, RunItem};
+use crate::model::{
+    Bullet, Caption, Document, NumberingHead, ParaPr, Paragraph, RunItem, NUMBERING_LEVELS,
+};
 use crate::report::{Warning, WarningKind};
+
+const HEAD_TEXT_BUDGET: usize = 16 << 20;
+const ALWAYS_RESOLVED_LEVELS: usize = 7;
+
+type Levels<'a> = [Option<&'a NumberingHead>; NUMBERING_LEVELS];
 
 pub const FORMAT_NAMES: [&str; 17] = [
     "DIGIT",
@@ -175,73 +182,94 @@ fn positional(number: i64, digits: &str, units: &str) -> Option<String> {
     Some(text)
 }
 
-pub fn resolve_heads(document: &mut Document) {
+pub fn resolve_heads(document: &mut Document) -> Vec<Warning> {
     let mut resolver = HeadResolver {
         para_prs: document.para_prs.iter().map(|p| (p.id, p)).collect(),
-        numberings: document.numberings.iter().map(|n| (n.id, n)).collect(),
+        numberings: document
+            .numberings
+            .iter()
+            .map(|n| (n.id, n.levels()))
+            .collect(),
         bullets: document.bullets.iter().map(|b| (b.id, b)).collect(),
         counters: BTreeMap::new(),
         outline_numbering_id: None,
         header: None,
         footer: None,
+        budget: Some(HEAD_TEXT_BUDGET),
+        section: 0,
+        warnings: Vec::new(),
     };
-    for section in &mut document.sections {
+    for (index, section) in (0..).zip(&mut document.sections) {
+        resolver.section = index;
         resolver.outline_numbering_id = section.outline_numbering_id;
         resolver.header = None;
         resolver.footer = None;
         resolver.paragraphs(&mut section.paragraphs);
-        if let Some(header) = resolver.header.take() {
-            section.header = header;
-        } else {
-            resolver.paragraphs(&mut section.header);
+        let header = resolver.header.take();
+        let footer = resolver.footer.take();
+        match header {
+            Some(header) => section.header = header,
+            None => resolver.paragraphs(&mut section.header),
         }
-        if let Some(footer) = resolver.footer.take() {
-            section.footer = footer;
-        } else {
-            resolver.paragraphs(&mut section.footer);
+        match footer {
+            Some(footer) => section.footer = footer,
+            None => resolver.paragraphs(&mut section.footer),
         }
+        let body_counters = std::mem::take(&mut resolver.counters);
+        for master in &mut section.master_pages {
+            resolver.counters.clear();
+            resolver.paragraphs(&mut master.paragraphs);
+        }
+        resolver.counters = body_counters;
     }
+    resolver.warnings
 }
 
 struct HeadResolver<'a> {
     para_prs: BTreeMap<i32, &'a ParaPr>,
-    numberings: BTreeMap<i32, &'a Numbering>,
+    numberings: BTreeMap<i32, Levels<'a>>,
     bullets: BTreeMap<i32, &'a Bullet>,
-    counters: BTreeMap<i32, [i64; 7]>,
+    counters: BTreeMap<i32, [i64; NUMBERING_LEVELS]>,
     outline_numbering_id: Option<i32>,
     header: Option<Vec<Paragraph>>,
     footer: Option<Vec<Paragraph>>,
+    budget: Option<usize>,
+    section: u32,
+    warnings: Vec<Warning>,
 }
 
 impl HeadResolver<'_> {
+    fn charge(&mut self, cost: usize) -> bool {
+        let left = self.budget.and_then(|left| left.checked_sub(cost));
+        if left.is_none() && self.budget.is_some() {
+            self.warnings.push(Warning::new(
+                WarningKind::UnsupportedObject,
+                Some(self.section),
+                "paragraph head text exceeds the document budget",
+            ));
+        }
+        self.budget = left;
+        left.is_some()
+    }
+
     fn head(&mut self, paragraph: &Paragraph) -> Option<String> {
+        let budget = self.budget?;
         let para_pr = self.para_prs.get(&paragraph.para_pr_id)?;
         if para_pr.heading_type == "BULLET" {
-            let bullet = self.bullets.get(&para_pr.heading_id_ref)?;
-            return Some(bullet.char.replace('\u{00AD}', "-"));
+            let bullet = *self.bullets.get(&para_pr.heading_id_ref)?;
+            return self
+                .charge(bullet.char.len())
+                .then(|| bullet.char.replace('\u{00AD}', "-"));
         }
         if !matches!(para_pr.heading_type.as_str(), "NUMBER" | "OUTLINE") {
             return None;
         }
-        let level = usize::try_from(para_pr.heading_level)
-            .ok()
-            .filter(|n| *n < 7)?;
-        let numbering = self
-            .numberings
-            .get(&para_pr.numbering_id(self.outline_numbering_id))?;
-        let head = numbering
-            .heads
-            .iter()
-            .find(|h| h.level == level as i32 + 1)?;
-        let starts = std::array::from_fn(|index| {
-            numbering
-                .heads
-                .iter()
-                .find(|h| h.level == index as i32 + 1)
-                .map(|h| i64::from(h.start) - 1)
-                .unwrap_or(0)
-        });
-        let counters = self.counters.entry(numbering.id).or_insert(starts);
+        let level = usize::try_from(para_pr.heading_level).ok()?;
+        let id = para_pr.numbering_id(self.outline_numbering_id);
+        let levels = *self.numberings.get(&id)?;
+        let head = (*levels.get(level)?)?;
+        let starts = levels.map(|head| head.map_or(0, |head| i64::from(head.start) - 1));
+        let counters = self.counters.entry(id).or_insert(starts);
         if let Some(counter) = counters.get_mut(level) {
             *counter = counter.saturating_add(1);
         }
@@ -249,29 +277,28 @@ impl HeadResolver<'_> {
             *counter = start;
         }
         let mut text = String::new();
-        let mut chars = head.text.chars().peekable();
+        let mut chars = head.text.chars();
         while let Some(ch) = chars.next() {
+            if text.len() > budget {
+                break;
+            }
             if ch == '^' {
-                if let Some(index) = chars
-                    .peek()
-                    .and_then(|c| c.to_digit(10))
-                    .filter(|n| (1..=7).contains(n))
-                {
-                    chars.next();
-                    let value = counters.get(index as usize - 1).copied().unwrap_or(0);
-                    let format = numbering
-                        .heads
-                        .iter()
-                        .find(|h| h.level == index as i32)
-                        .map(|h| h.format.as_str())
-                        .unwrap_or("DIGIT");
-                    text.push_str(&format_number(value, format));
+                let referenced = match chars.as_str().as_bytes() {
+                    [b'1', b'0', ..] => Some((9, 2)),
+                    [digit @ b'1'..=b'9', ..] => Some((usize::from(digit - b'1'), 1)),
+                    _ => None,
+                }
+                .filter(|&(n, _)| n < ALWAYS_RESOLVED_LEVELS || levels[n].is_some());
+                if let Some((index, digits)) = referenced {
+                    chars.nth(digits - 1);
+                    let format = levels[index].map_or("DIGIT", |head| head.format.as_str());
+                    text.push_str(&format_number(counters[index], format));
                     continue;
                 }
             }
             text.push(ch);
         }
-        Some(text)
+        self.charge(text.len().max(head.text.len())).then_some(text)
     }
 
     fn paragraphs(&mut self, paragraphs: &mut [Paragraph]) {
@@ -336,5 +363,241 @@ impl HeadResolver<'_> {
             | RunItem::NewNum(_)
             | RunItem::PageNum { .. } => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_heads, HEAD_TEXT_BUDGET};
+    use crate::model::{
+        Bullet, Document, MasterPage, Numbering, NumberingHead, ParaPr, Paragraph, Run, RunItem,
+        Section,
+    };
+    use crate::{DocumentInfo, Parsed};
+
+    fn paragraph(para_pr_id: i32) -> Paragraph {
+        Paragraph {
+            para_pr_id,
+            ..Paragraph::default()
+        }
+    }
+
+    fn head_texts(paragraphs: &[Paragraph]) -> Vec<&str> {
+        paragraphs
+            .iter()
+            .filter_map(|paragraph| paragraph.head_text.as_deref())
+            .collect()
+    }
+
+    #[test]
+    fn master_pages_resolve_heads_without_shifting_body_numbering() {
+        let section = Section {
+            paragraphs: vec![paragraph(1)],
+            master_pages: vec![
+                MasterPage {
+                    applies: "BOTH".into(),
+                    paragraphs: vec![paragraph(2), paragraph(1), paragraph(1)],
+                },
+                MasterPage {
+                    applies: "ODD".into(),
+                    paragraphs: vec![paragraph(1)],
+                },
+            ],
+            ..Section::default()
+        };
+        let mut document = Document {
+            para_prs: vec![
+                ParaPr {
+                    id: 1,
+                    heading_type: "NUMBER".into(),
+                    heading_id_ref: 1,
+                    ..ParaPr::default()
+                },
+                ParaPr {
+                    id: 2,
+                    heading_type: "BULLET".into(),
+                    heading_id_ref: 1,
+                    ..ParaPr::default()
+                },
+            ],
+            numberings: vec![Numbering {
+                id: 1,
+                heads: vec![NumberingHead {
+                    level: 1,
+                    start: 1,
+                    text: "^1.".into(),
+                    format: "DIGIT".into(),
+                    ..NumberingHead::default()
+                }],
+                ..Numbering::default()
+            }],
+            bullets: vec![Bullet {
+                id: 1,
+                ..Bullet::default()
+            }],
+            sections: vec![section.clone(), section],
+            ..Document::default()
+        };
+        resolve_heads(&mut document);
+        for (section, body) in document.sections.iter().zip(["1.", "2."]) {
+            assert_eq!(head_texts(&section.paragraphs), [body]);
+            assert_eq!(
+                head_texts(&section.master_pages[0].paragraphs),
+                ["•", "1.", "2."]
+            );
+            assert_eq!(head_texts(&section.master_pages[1].paragraphs), ["1."]);
+        }
+    }
+
+    fn numbered(heads: Vec<NumberingHead>, levels: &[i32]) -> Document {
+        Document {
+            para_prs: levels
+                .iter()
+                .map(|&level| ParaPr {
+                    id: level,
+                    heading_type: "NUMBER".into(),
+                    heading_id_ref: 1,
+                    heading_level: level,
+                    ..ParaPr::default()
+                })
+                .collect(),
+            numberings: vec![Numbering {
+                id: 1,
+                heads,
+                ..Numbering::default()
+            }],
+            sections: vec![Section {
+                paragraphs: levels.iter().map(|&level| paragraph(level)).collect(),
+                ..Section::default()
+            }],
+            ..Document::default()
+        }
+    }
+
+    fn head(level: i32, text: &str) -> NumberingHead {
+        NumberingHead {
+            level,
+            text: text.into(),
+            ..NumberingHead::default()
+        }
+    }
+
+    #[test]
+    fn head_text_stops_at_the_document_budget_with_one_warning() {
+        let mut document = numbered(vec![head(1, &"x".repeat(1 << 20))], &[0]);
+        document.sections[0].paragraphs = vec![paragraph(0); 100_000];
+        let warnings = resolve_heads(&mut document);
+        let total: usize = head_texts(&document.sections[0].paragraphs)
+            .iter()
+            .map(|text| text.len())
+            .sum();
+        assert!(total > 0 && total <= HEAD_TEXT_BUDGET);
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn templates_that_print_nothing_still_spend_the_budget() {
+        let mut symbol = head(1, &"^1".repeat(1 << 19));
+        symbol.format = "SYMBOL".into();
+        let mut document = numbered(vec![symbol], &[0]);
+        document.sections[0].paragraphs = vec![paragraph(0); 1_000];
+        assert_eq!(resolve_heads(&mut document).len(), 1);
+    }
+
+    #[test]
+    fn bullets_spend_the_budget_and_parsed_keeps_the_warning() {
+        let document = Document {
+            para_prs: vec![ParaPr {
+                id: 1,
+                heading_type: "BULLET".into(),
+                heading_id_ref: 1,
+                ..ParaPr::default()
+            }],
+            bullets: vec![Bullet {
+                id: 1,
+                char: "x".repeat(HEAD_TEXT_BUDGET / 2 + 1),
+                ..Bullet::default()
+            }],
+            sections: vec![Section {
+                paragraphs: vec![paragraph(1); 3],
+                ..Section::default()
+            }],
+            ..Document::default()
+        };
+        let parsed = Parsed {
+            document,
+            warnings: Vec::new(),
+            info: DocumentInfo::default(),
+        }
+        .with_resolved_heads();
+        assert_eq!(head_texts(&parsed.document.sections[0].paragraphs).len(), 1);
+        assert_eq!(parsed.warnings.len(), 1);
+    }
+
+    #[test]
+    fn tenth_level_reference_uses_the_tenth_counter() {
+        let mut document = numbered(vec![head(1, "^1."), head(10, "^10.")], &[0, 9, 9]);
+        resolve_heads(&mut document);
+        assert_eq!(
+            head_texts(&document.sections[0].paragraphs),
+            ["1.", "1.", "2."]
+        );
+    }
+
+    #[test]
+    fn declared_levels_past_seven_resolve_and_undeclared_references_stay_literal() {
+        let mut document = numbered(
+            vec![head(1, "^1 ^7 ^8 ^9 ^10 ^0"), head(8, "^8.")],
+            &[0, 7, 8],
+        );
+        resolve_heads(&mut document);
+        assert_eq!(
+            head_texts(&document.sections[0].paragraphs),
+            ["1 0 0 ^9 ^10 ^0", "1."]
+        );
+        let mut document = numbered(vec![head(1, "^8"), head(10, "열")], &[0, 9]);
+        resolve_heads(&mut document);
+        assert_eq!(head_texts(&document.sections[0].paragraphs), ["^8", "열"]);
+    }
+
+    #[test]
+    fn added_heads_keep_the_first_of_each_valid_level() {
+        let mut numbering = Numbering::default();
+        for (level, text) in [(0, "a"), (11, "b"), (10, "c"), (10, "d")] {
+            numbering.add_head(head(level, text));
+        }
+        assert_eq!(numbering.heads, [head(10, "c")]);
+    }
+
+    #[test]
+    fn resolving_twice_derives_the_same_header_and_footer_from_the_body() {
+        let inline = |items| Paragraph {
+            runs: vec![Run {
+                items,
+                ..Run::default()
+            }],
+            ..paragraph(0)
+        };
+        let footer = RunItem::Footer {
+            paragraphs: vec![paragraph(0)],
+            applies: "BOTH".into(),
+        };
+        let mut document = numbered(vec![head(1, "^1.")], &[0]);
+        document.sections[0]
+            .paragraphs
+            .push(inline(vec![RunItem::Header {
+                paragraphs: vec![paragraph(0)],
+                applies: "BOTH".into(),
+            }]));
+        document.sections[0].footer = vec![inline(vec![footer])];
+        resolve_heads(&mut document);
+        let once = document.clone();
+        resolve_heads(&mut document);
+        assert_eq!(document, once);
+        assert_eq!(head_texts(&document.sections[0].header), ["3."]);
+        assert!(matches!(
+            document.sections[0].footer[0].runs[0].items[0],
+            RunItem::Footer { .. }
+        ));
     }
 }

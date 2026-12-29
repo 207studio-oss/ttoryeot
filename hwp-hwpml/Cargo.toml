@@ -3,11 +3,13 @@ name = "hwp-hwpml"
 version.workspace = true
 edition = "2021"
 rust-version.workspace = true
-license.workspace = true
+license = "AGPL-3.0-only"
 repository.workspace = true
 homepage.workspace = true
-description = "또렷: HWPML 형식 감지"
+description = "HWPML document reader for Ttoryeot"
 readme = "../README.md"
 
 [dependencies]
 hwp-model.workspace = true
+flate2 = "1"
+quick-xml = "0.42"

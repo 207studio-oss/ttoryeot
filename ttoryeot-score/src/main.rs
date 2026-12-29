@@ -1,18 +1,17 @@
-//! 또렷 채점기. 골든셋 문서를 열어 보고, 한/글 기준 PDF와 비교한 수치만 쓴다.
-//! 문서 이름·내용·그림은 어디에도 쓰지 않는다(`need-refs`가 쓰는 목록 파일만 예외로 상대경로를 적는다).
-//! `bench`는 저장소 안 문서의 작업 트리 상대 경로만 JSON에 적고, 저장소 밖 문서는 거부한다.
-
 mod bench;
 mod golden;
 mod metric;
 mod opens;
+mod options;
 mod scan;
 mod score;
 mod structure;
 
 use golden::Kind;
+use options::{Command, Source};
+use score::Candidate;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
@@ -22,7 +21,7 @@ ttoryeot-score score --documents <dir> --manifest <lists> --candidate <self|blan
     [--fonts <font dirs or files, path-list separated>] [--source-fonts <manifest source text>=<paths>]
     [--password-env <VAR>] [--drop glyphs,fill,stroke,image]
     [--detail <document indexes, comma separated, or all>] [--dump-structure <dir outside repo>]
-ttoryeot-score text-baseline --documents <dir> --manifest <lists> --out <json>
+ttoryeot-score text-baseline --documents <dir> --manifest <lists> --out <json> [--password-env <VAR>]
 ttoryeot-score bench --document <hwp/hwpx> --fonts <font dirs or files> [--runs <n>] [--warmup <n>]
     [--password-env <env>]
 <lists>: path-list separated [<set name>=]<manifest .json or tab-separated list>; later lists replace earlier PDFs";
@@ -38,90 +37,45 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let mut args = std::env::args().skip(1);
-    let command = args.next().ok_or("no command")?;
-    let options = Options::parse(args)?;
-    match command.as_str() {
-        "opens" => opens_command(&options),
-        "need-refs" => need_refs_command(&options),
-        "score" => score_command(&options),
-        "text-baseline" => text_baseline_command(&options),
-        "bench" => bench_command(&options),
-        other => Err(format!("unknown command {other}")),
+    match Command::parse(std::env::args().skip(1))? {
+        Command::Opens(options) => opens_command(&options),
+        Command::NeedRefs(options) => need_refs_command(&options),
+        Command::Score(options) => score_command(&options),
+        Command::TextBaseline(options) => text_baseline_command(&options),
+        Command::Bench(options) => bench::run(
+            &options.document,
+            &options.fonts,
+            options.runs,
+            options.warmup,
+            options.password.as_deref(),
+        ),
     }
 }
 
-struct Options(BTreeMap<String, String>);
-
-impl Options {
-    fn parse(args: impl Iterator<Item = String>) -> Result<Self, String> {
-        let mut values = BTreeMap::new();
-        let mut args = args.peekable();
-        while let Some(flag) = args.next() {
-            let name = flag
-                .strip_prefix("--")
-                .ok_or(format!("expected --flag, got {flag}"))?;
-            let value = args.next().ok_or(format!("--{name} needs a value"))?;
-            values.insert(name.to_string(), value);
-        }
-        Ok(Self(values))
-    }
-
-    fn path(&self, name: &str) -> Result<PathBuf, String> {
-        self.0
-            .get(name)
-            .map(PathBuf::from)
-            .ok_or(format!("--{name} is required"))
-    }
-
-    fn text(&self, name: &str) -> Result<String, String> {
-        self.0
-            .get(name)
-            .cloned()
-            .ok_or(format!("--{name} is required"))
-    }
-
-    fn number(&self, name: &str) -> Result<Option<usize>, String> {
-        self.0
-            .get(name)
-            .map(|value| {
-                value
-                    .parse()
-                    .map_err(|_| format!("--{name} needs a number"))
-            })
-            .transpose()
-    }
-
-    /// 암호는 인자로 받지 않는다(셸 기록에 남는다). 이름을 받은 환경 변수에서 읽는다.
-    fn password(&self) -> Result<Option<String>, String> {
-        match self.0.get("password-env") {
-            None => Ok(None),
-            Some(variable) => std::env::var(variable)
-                .map(Some)
-                .map_err(|_| format!("environment variable {variable} is not set")),
-        }
-    }
-}
-
-fn opens_command(options: &Options) -> Result<(), String> {
-    let documents = golden::documents(&options.path("documents")?).map_err(|e| e.to_string())?;
-    let password = options.password()?;
+fn opens_command(options: &options::Opens) -> Result<(), String> {
+    let documents = golden::documents(&options.documents).map_err(|e| e.to_string())?;
     let mut report = opens::Report::default();
-    for path in &documents {
-        let kind = Kind::of(path).ok_or("not hwp/hwpx")?;
-        report.add(&opens::open(path, kind, password.as_deref()));
+    for (path, &kind) in &documents {
+        report.add(&opens::open(path, kind, options.password.as_deref()));
     }
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-    write_outside_repo(&options.path("out")?, json.as_bytes())?;
+    write_outside_repo(&options.out, json.as_bytes())?;
     println!("{json}");
     Ok(())
 }
 
-fn need_refs_command(options: &Options) -> Result<(), String> {
-    let documents_dir = options.path("documents")?;
-    let root = options.path("root")?;
-    let documents = golden::documents(&documents_dir).map_err(|e| e.to_string())?;
-    let references = references(options, &documents_dir)?;
+fn need_refs_command(options: &options::NeedRefs) -> Result<(), String> {
+    let root = options
+        .root
+        .canonicalize()
+        .map_err(|e| format!("--root: {e}"))?;
+    let documents = golden::documents(&options.documents).map_err(|e| e.to_string())?;
+    let references = references(&options.manifest, &options.documents)?;
+    let scaled = options
+        .scores
+        .as_deref()
+        .map(|scores| scaled_references(scores, &golden::digest(&references)?))
+        .transpose()?;
     let referenced: BTreeSet<&PathBuf> = references
         .iter()
         .map(|reference| &reference.document)
@@ -137,8 +91,10 @@ fn need_refs_command(options: &Options) -> Result<(), String> {
             .join("/"))
     };
     let mut needed: Vec<(Kind, String, String)> = Vec::new();
-    for path in documents.iter().filter(|path| !referenced.contains(path)) {
-        let kind = Kind::of(path).ok_or("not hwp/hwpx")?;
+    for (path, &kind) in documents
+        .iter()
+        .filter(|(path, _)| !referenced.contains(path))
+    {
         let relative = relative_to_root(path)?;
         let opened = opens::open(path, kind, None);
         let note = match (&opened.protection, &opened.result) {
@@ -150,7 +106,6 @@ fn need_refs_command(options: &Options) -> Result<(), String> {
         };
         needed.push((kind, relative, note));
     }
-    // 기준 PDF가 적은 HWPX를 먼저 적는다.
     needed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let hwpx = needed.iter().filter(|item| item.0 == Kind::Hwpx).count();
     let mut text = format!(
@@ -159,15 +114,14 @@ fn need_refs_command(options: &Options) -> Result<(), String> {
          # HWPX를 먼저 적었다. 줄 끝 '#' 뒤는 설명이다.\n",
         needed.len(),
         needed.len() - hwpx,
-        root.display(),
+        options.root.display(),
     );
     for (_, relative, note) in &needed {
         text.push_str(relative);
         text.push_str(note);
         text.push('\n');
     }
-    if let Some(scores) = options.0.get("scores") {
-        let scaled = scaled_references(Path::new(scores))?;
+    if let Some(scaled) = scaled {
         text.push_str(
             "\n# 기준 PDF가 줄여 찍힌 것으로 보이는 문서(채점기가 첫 쪽 배율로 찾았다). \
              인쇄 배율 100%, 모아 찍기·메모 함께 인쇄 없이 'PDF로 저장하기'로 다시 만들어 기존 기준 PDF를 바꾼다.\n",
@@ -182,7 +136,7 @@ fn need_refs_command(options: &Options) -> Result<(), String> {
             ));
         }
     }
-    write_outside_repo(&options.path("out")?, text.as_bytes())?;
+    write_outside_repo(&options.out, text.as_bytes())?;
     println!(
         "need-refs: {} documents (hwpx {hwpx}, hwp {})",
         needed.len(),
@@ -191,10 +145,10 @@ fn need_refs_command(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// `score`가 쓴 JSON에서 기준 PDF가 줄여 찍힌 것으로 보이는 문서: (manifest 순번, 배율 %).
-fn scaled_references(scores: &Path) -> Result<Vec<(usize, u32)>, String> {
+fn scaled_references(scores: &Path, digest: &str) -> Result<Vec<(usize, u32)>, String> {
     #[derive(serde::Deserialize)]
     struct Scores {
+        references_digest: Option<String>,
         documents: Vec<Scored>,
     }
     #[derive(serde::Deserialize)]
@@ -205,6 +159,9 @@ fn scaled_references(scores: &Path) -> Result<Vec<(usize, u32)>, String> {
     }
     let json = std::fs::read(scores).map_err(|e| format!("--scores: {e}"))?;
     let scores: Scores = serde_json::from_slice(&json).map_err(|e| format!("--scores: {e}"))?;
+    if scores.references_digest.as_deref() != Some(digest) {
+        return Err("--scores was not scored from this --manifest; run score again".to_string());
+    }
     Ok(scores
         .documents
         .into_iter()
@@ -219,21 +176,22 @@ struct Settings {
     ink_below: u8,
     ink_radius_px: usize,
     text_normalization: &'static str,
-    candidate: String,
+    candidate: &'static str,
+    drop: BTreeSet<&'static str>,
+    source_fonts: Option<options::SourceFonts>,
 }
 
 #[derive(serde::Serialize)]
 struct ScoreReport {
     settings: Settings,
-    /// 후보를 만들지 못한 문서 수(단계:종류별). 그 문서는 빈 쪽으로 채점했다.
+    references_digest: String,
     failures: BTreeMap<String, usize>,
     groups: BTreeMap<String, score::Group>,
     documents: Vec<score::DocRow>,
 }
 
-/// `--manifest`의 목록들을 합치고 목록마다 더한 수와 앞 목록의 기준 PDF를 바꾼 수만 찍는다.
-fn references(options: &Options, documents_dir: &Path) -> Result<Vec<golden::Reference>, String> {
-    let (references, counts) = golden::references(&options.text("manifest")?, documents_dir)?;
+fn references(manifest: &str, documents_dir: &Path) -> Result<Vec<golden::Reference>, String> {
+    let (references, counts) = golden::references(manifest, documents_dir)?;
     for count in &counts {
         println!(
             "references {}: added {}, replaced earlier pdf {}",
@@ -243,41 +201,28 @@ fn references(options: &Options, documents_dir: &Path) -> Result<Vec<golden::Ref
     Ok(references)
 }
 
-fn score_command(options: &Options) -> Result<(), String> {
-    let references = references(options, &options.path("documents")?)?;
-    let candidate = options.text("candidate")?;
-    let password = options.password()?;
-    // 기준 PDF를 만든 컴퓨터의 글꼴이 다르면 결과도 다르다(없는 글꼴은 한/글이 대신한다).
-    // 그래서 manifest의 출처 글에 이 글이 든 기준과 견줄 때는 --source-fonts의 글꼴만 쓴다.
-    let mut books: Vec<(Option<String>, ttoryeot::fonts::FontBook)> = match candidate.as_str() {
-        "ttoryeot" => {
-            let mut books = vec![(None, font_book(&options.text("fonts")?, "fonts")?)];
-            if let Some(spec) = options.0.get("source-fonts") {
-                let (source, paths) = spec
-                    .split_once('=')
-                    .ok_or("--source-fonts needs <source text>=<paths>")?;
-                books.push((Some(source.to_string()), font_book(paths, "source-fonts")?));
-            }
-            books
+fn score_command(options: &options::Score) -> Result<(), String> {
+    let references = references(&options.manifest, &options.documents)?;
+    let references_digest = golden::digest(&references)?;
+    let mut books: Vec<(Option<&str>, ttoryeot::fonts::FontBook)> = Vec::new();
+    let mut drop = BTreeSet::new();
+    let mut source_fonts = None;
+    if let Source::Ttoryeot {
+        fonts,
+        source_fonts: overrides,
+        drop: dropped,
+    } = &options.candidate
+    {
+        books.push((None, font_book(fonts, "fonts")?));
+        if let Some(extra) = overrides {
+            books.push((
+                Some(extra.source.as_str()),
+                font_book(&extra.paths, "source-fonts")?,
+            ));
         }
-        "self" | "blank" => Vec::new(),
-        other => return Err(format!("unknown candidate {other}")),
-    };
-    // 진단용: 또렷이 그린 것 중 이 종류(glyphs, fill, stroke, image)를 빼고 채점한다.
-    let drop: BTreeSet<String> = options
-        .0
-        .get("drop")
-        .map(|list| list.split(',').map(str::to_string).collect())
-        .unwrap_or_default();
-    let detail: BTreeSet<usize> = match options.0.get("detail").map(String::as_str) {
-        Some("all") => (0..references.len()).collect(),
-        Some(list) => list
-            .split(',')
-            .map(|index| index.parse().map_err(|_| "--detail needs numbers or all"))
-            .collect::<Result<_, _>>()?,
-        None => BTreeSet::new(),
-    };
-    // 패닉 메시지에는 문서 글이 섞일 수 있다. 위치만 남긴다.
+        drop.clone_from(dropped);
+        source_fonts.clone_from(overrides);
+    }
     std::panic::set_hook(Box::new(|info| {
         let location = info
             .location()
@@ -290,71 +235,65 @@ fn score_command(options: &Options) -> Result<(), String> {
     let mut gaps = BTreeMap::new();
     let mut fonts_used = FontsUsed::default();
     for (index, reference) in references.iter().enumerate() {
-        if detail.contains(&index) {
+        let detail = options.detail.includes(index);
+        if detail {
             println!("doc {index}");
         }
         let expected = read_pdf(&reference.pdf)?;
-        let blank = || {
-            expected
-                .iter()
-                .map(|page| scan::Page::blank(page.width, page.height))
-                .collect()
-        };
-        let book = books
-            .iter()
-            .position(|(source, _)| {
-                source
-                    .as_ref()
-                    .is_some_and(|text| reference.source.contains(text.as_str()))
-            })
-            .or((!books.is_empty()).then_some(0));
-        let actual = match (candidate.as_str(), book) {
-            ("self", _) => read_pdf(&reference.pdf)?,
-            (_, Some(book)) => {
+        let actual = match &options.candidate {
+            Source::Reference => Candidate::Rendered(read_pdf(&reference.pdf)?),
+            Source::Blank => Candidate::Rendered(
+                expected
+                    .iter()
+                    .map(|page| scan::Page::blank(page.width, page.height))
+                    .collect(),
+            ),
+            Source::Ttoryeot { .. } => {
+                let book = books
+                    .iter()
+                    .position(|(source, _)| {
+                        source.is_some_and(|text| reference.source.contains(text))
+                    })
+                    .unwrap_or(0);
                 match render(
                     &reference.document,
-                    password.as_deref(),
+                    options.password.as_deref(),
                     &mut books[book].1,
                     &drop,
-                    detail.contains(&index),
+                    detail,
                     &mut fonts_used,
                 ) {
-                    Ok(pages) => pages,
+                    Ok(pages) => Candidate::Rendered(pages),
                     Err(kind) => {
-                        *failures.entry(kind).or_default() += 1;
-                        blank()
+                        *failures.entry(kind.clone()).or_default() += 1;
+                        Candidate::Failed(kind)
                     }
                 }
             }
-            _ => blank(),
         };
-        if detail.contains(&index) {
-            for (side, pages) in [("reference", &expected), ("candidate", &actual)] {
-                for (number, page) in pages.iter().enumerate() {
+        let rendered = match &actual {
+            Candidate::Rendered(pages) => pages.as_slice(),
+            Candidate::Failed(_) => &[],
+        };
+        for (side, pages) in [("reference", &expected[..]), ("candidate", rendered)] {
+            for (number, page) in pages.iter().enumerate() {
+                if detail {
                     println!("  {side} page {number}: {}", page_profile(page));
                 }
-            }
-        }
-        for (side, pages) in [("reference", &expected), ("candidate", &actual)] {
-            for page in pages {
                 *sizes.entry((side, page.width, page.height)).or_default() += 1;
             }
         }
-        let score = score::score(
+        let (score, comparison) = score::score(
             reference.kind,
             &reference.source,
             &reference.set,
             &expected,
             &actual,
         );
-        if let Some(dir) = options.0.get("dump-structure") {
-            fn side(pages: &[scan::Page]) -> Vec<&structure::Structure> {
-                pages.iter().map(|page| &page.structure).collect()
-            }
-            let text = structure::report(&side(&expected), &side(&actual));
+        if let Some(dir) = &options.dump_structure {
             write_outside_repo(
-                &Path::new(dir).join(format!("{index}.txt")),
-                text.as_bytes(),
+                &dir.join(format!("{index}.txt")),
+                comparison.report().as_bytes(),
             )?;
         }
         add_gaps(&mut gaps, &score.text_gaps);
@@ -366,8 +305,11 @@ fn score_command(options: &Options) -> Result<(), String> {
             ink_below: metric::INK_BELOW,
             ink_radius_px: metric::INK_RADIUS,
             text_normalization: "NFKC, drop whitespace/control/U+FFFD, character multiset",
-            candidate,
+            candidate: options.candidate.name(),
+            drop,
+            source_fonts,
         },
+        references_digest,
         failures,
         groups: score::groups(&scores),
         documents: scores
@@ -377,7 +319,7 @@ fn score_command(options: &Options) -> Result<(), String> {
             .collect(),
     };
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-    write_outside_repo(&options.path("out")?, json.as_bytes())?;
+    write_outside_repo(&options.out, json.as_bytes())?;
     println!("failures {:?}", report.failures);
     println!("page sizes (side, width, height): count {sizes:?}");
     println!("text gaps by class [missing, extra]: {gaps:?}");
@@ -409,7 +351,8 @@ fn score_command(options: &Options) -> Result<(), String> {
             row.format,
             row.set,
             row.reference_pages,
-            row.candidate_pages,
+            row.candidate_pages
+                .map_or("-".to_string(), |pages| pages.to_string()),
             row.pixel_difference_percent,
             row.blank_pixel_difference_percent,
             row.ink_f1,
@@ -449,13 +392,11 @@ fn score_command(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// 또렷으로 문서를 PDF로 그려 메모리에서 바로 읽는다(그린 PDF는 디스크에 쓰지 않는다).
-/// 실패하면 단계와 종류만 돌려준다.
 fn render(
     document: &Path,
     password: Option<&str>,
     fonts: &mut ttoryeot::fonts::FontBook,
-    drop: &BTreeSet<String>,
+    drop: &BTreeSet<&str>,
     detail: bool,
     fonts_used: &mut FontsUsed,
 ) -> Result<Vec<scan::Page>, String> {
@@ -481,27 +422,27 @@ fn render(
             }
         }
     }
-    for face in parsed
-        .document
-        .font_faces
-        .get("hangul")
-        .into_iter()
-        .flatten()
-    {
-        let resolved = ttoryeot::subst::Rules::builtin()
-            .resolve(fonts, face, "hangul", false)
-            .and_then(|(id, _)| fonts.file_name(id))
-            .unwrap_or_default();
-        if detail {
-            println!("  hangul face {} -> {resolved}", face.name);
-        }
-        *fonts_used
-            .hangul_faces
-            .entry(format!("{} -> {resolved}", face.name))
-            .or_default() += 1;
-    }
     let pdf = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut pages = ttoryeot::render(&parsed.document, fonts);
+        for face in parsed
+            .document
+            .font_faces
+            .get("hangul")
+            .into_iter()
+            .flatten()
+        {
+            let resolved = ttoryeot::subst::Rules::builtin()
+                .resolve(fonts, face, "hangul", false)
+                .and_then(|(id, _)| fonts.file_name(id))
+                .unwrap_or_default();
+            if detail {
+                println!("  hangul face {} -> {resolved}", face.name);
+            }
+            *fonts_used
+                .hangul_faces
+                .entry(format!("{} -> {resolved}", face.name))
+                .or_default() += 1;
+        }
         if detail {
             scene_detail(&pages);
             let mut runs: BTreeMap<(String, String, bool, String), usize> = BTreeMap::new();
@@ -534,7 +475,6 @@ fn render(
     scan::scan(pdf).map_err(|_| "scan:error".to_string())
 }
 
-/// `--drop`에 쓰는 그릴 것 종류 이름. 잘라 그리기·변환은 짝이 맞아야 하므로 빼지 않는다.
 fn item_kind(item: &ttoryeot::scene::Item) -> &'static str {
     use ttoryeot::scene::Item;
     match item {
@@ -554,21 +494,48 @@ struct TextGroup {
     text_precision: f64,
 }
 
-/// 렌더러 없이 hwp-core 모델 글과 기준 PDF 글을 비교한다. 글자 추출기를 검증하는 기준선이다.
-fn text_baseline_command(options: &Options) -> Result<(), String> {
-    let references = references(options, &options.path("documents")?)?;
+#[derive(serde::Serialize)]
+struct TextReport {
+    failures: BTreeMap<&'static str, usize>,
+    groups: BTreeMap<String, TextGroup>,
+}
+
+fn text_baseline_command(options: &options::TextBaseline) -> Result<(), String> {
+    let references = references(&options.manifest, &options.documents)?;
+    let (report, gaps) = text_baseline(&references, options.password.as_deref())?;
+    let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    write_outside_repo(&options.out, json.as_bytes())?;
+    println!("{json}");
+    println!("text gaps by class [missing, extra]: {gaps:?}");
+    Ok(())
+}
+
+type Gaps = BTreeMap<&'static str, [usize; 2]>;
+
+fn text_baseline(
+    references: &[golden::Reference],
+    password: Option<&str>,
+) -> Result<(TextReport, Gaps), String> {
+    let mut failures = BTreeMap::new();
     let mut groups: BTreeMap<String, Vec<metric::Overlap>> = BTreeMap::new();
-    let mut gaps = BTreeMap::new();
-    for reference in &references {
-        let pdf_text = joined_text(&read_pdf(&reference.pdf)?);
+    let mut gaps = Gaps::new();
+    let options = hwp_core::ParseOptions {
+        password: password.map(str::to_string),
+        ..hwp_core::ParseOptions::default()
+    };
+    for reference in references {
         let bytes =
             std::fs::read(&reference.document).map_err(|e| format!("read: {}", e.kind()))?;
-        let model_text = match hwp_core::parse(&bytes, &hwp_core::ParseOptions::default()) {
+        let model_text = match hwp_core::parse(&bytes, &options) {
             Ok(parsed) => hwp_core::text::text_summary(&parsed.document)
                 .paragraphs
                 .concat(),
-            Err(_) => String::new(),
+            Err(fatal) => {
+                *failures.entry(fatal.kind()).or_default() += 1;
+                continue;
+            }
         };
+        let pdf_text = joined_text(&read_pdf(&reference.pdf)?);
         let overlap = metric::text_overlap(&pdf_text, &model_text);
         add_gaps(&mut gaps, &metric::text_gaps(&pdf_text, &model_text));
         for key in [
@@ -580,7 +547,7 @@ fn text_baseline_command(options: &Options) -> Result<(), String> {
             groups.entry(key).or_default().push(overlap);
         }
     }
-    let summary: BTreeMap<String, TextGroup> = groups
+    let groups = groups
         .into_iter()
         .map(|(key, overlaps)| {
             let n = overlaps.len() as f64;
@@ -597,31 +564,13 @@ fn text_baseline_command(options: &Options) -> Result<(), String> {
             (key, group)
         })
         .collect();
-    let json = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
-    write_outside_repo(&options.path("out")?, json.as_bytes())?;
-    println!("{json}");
-    println!("text gaps by class [missing, extra]: {gaps:?}");
-    Ok(())
-}
-
-fn bench_command(options: &Options) -> Result<(), String> {
-    let runs = options.number("runs")?.unwrap_or(20);
-    let warmup = options.number("warmup")?.unwrap_or(3);
-    let password = options.password()?;
-    bench::run(
-        &options.path("document")?,
-        &options.text("fonts")?,
-        runs,
-        warmup,
-        password.as_deref(),
-    )
+    Ok((TextReport { failures, groups }, gaps))
 }
 
 fn joined_text(pages: &[scan::Page]) -> String {
     pages.iter().map(|page| page.text.as_str()).collect()
 }
 
-/// 진단용: 글 차이를 글자 종류별 [빠짐, 남음] 개수로만 모은다(글자 자체는 남기지 않는다).
 fn add_gaps(
     total: &mut BTreeMap<&'static str, [usize; 2]>,
     gaps: &BTreeMap<&'static str, [usize; 2]>,
@@ -638,21 +587,35 @@ fn read_pdf(path: &Path) -> Result<Vec<scan::Page>, String> {
     scan::scan(bytes)
 }
 
-/// 결과를 git 작업 트리 밖에만 쓴다. 실제 문서에서 나온 결과가 커밋되지 않게 한다.
 fn write_outside_repo(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent).map_err(|e| format!("out dir: {e}"))?;
-    let parent = parent.canonicalize().map_err(|e| format!("out dir: {e}"))?;
-    if parent.ancestors().any(|dir| dir.join(".git").exists()) {
+    let path = std::path::absolute(path).map_err(|e| format!("out: {e}"))?;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err("out needs a file name".to_string());
+    };
+    let existing = parent
+        .ancestors()
+        .find(|dir| dir.symlink_metadata().is_ok())
+        .ok_or("out dir: nothing exists on this path")?;
+    let missing = parent
+        .strip_prefix(existing)
+        .map_err(|e| format!("out dir: {e}"))?;
+    if missing
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err("out dir: cannot use .. after a folder that does not exist".to_string());
+    }
+    let existing = existing
+        .canonicalize()
+        .map_err(|e| format!("out dir: {e}"))?;
+    if existing.ancestors().any(|dir| dir.join(".git").exists()) {
         return Err("refusing to write inside a git work tree".to_string());
     }
-    std::fs::write(path, bytes).map_err(|e| format!("write: {e}"))
+    let folder = existing.join(missing);
+    std::fs::create_dir_all(&folder).map_err(|e| format!("out dir: {e}"))?;
+    ttoryeot::files::replace_file(&folder.join(name), bytes).map_err(|e| format!("write: {e}"))
 }
 
-/// `--detail <문서 번호>` 진단: 그 문서의 쪽마다 그릴 것의 수와 크기만 적는다(글·그림은 적지 않는다).
 fn scene_detail(pages: &[ttoryeot::scene::Page]) {
     use ttoryeot::scene::{Item, PathOp};
     for (number, page) in pages.iter().enumerate() {
@@ -752,7 +715,6 @@ fn font_book(paths: &str, flag: &str) -> Result<ttoryeot::fonts::FontBook, Strin
     Ok(book)
 }
 
-/// 진단용 글꼴 집계: 문서가 적은 한글 글꼴 이름이 어느 파일로 풀렸는지(문서 수)와 파일별로 그린 글자 수.
 #[derive(Default)]
 struct FontsUsed {
     hangul_faces: BTreeMap<String, usize>,
@@ -775,7 +737,6 @@ fn ranked(counts: &BTreeMap<String, usize>) -> Vec<(&String, &usize)> {
     ranked
 }
 
-/// `--detail` 진단: 래스터 한 쪽의 잉크 양·범위·줄 띠(잉크가 있는 가로줄이 이어진 묶음) 수와 높이·잉크 평균 밝기.
 fn page_profile(page: &scan::Page) -> String {
     let inked = |x: usize, y: usize| page.gray[y * page.width + x] < metric::INK_BELOW;
     let (mut count, mut darkness) = (0usize, 0u64);
@@ -815,4 +776,202 @@ fn page_profile(page: &scan::Page) -> String {
         bands.len(),
         bands.get(bands.len() / 2).copied().unwrap_or(0),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("ttoryeot-score-main-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_refused_output_path_creates_no_folder() {
+        let scratch = Scratch::new("refused");
+        let repo = scratch.0.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        for out in [
+            repo.join("new/deeper/out.json"),
+            scratch.0.join("missing/../repo/out.json"),
+        ] {
+            write_outside_repo(&out, b"{}").unwrap_err();
+        }
+        assert_eq!(fs::read_dir(&repo).unwrap().count(), 1);
+        assert!(!scratch.0.join("missing").exists());
+        write_outside_repo(&scratch.0.join("new/out.json"), b"{}").unwrap();
+        assert_eq!(fs::read(scratch.0.join("new/out.json")).unwrap(), b"{}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_into_the_repository_are_not_followed() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new("symlink");
+        let repo = scratch.0.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join("tracked"), b"kept").unwrap();
+        symlink(&repo, scratch.0.join("folder")).unwrap();
+        write_outside_repo(&scratch.0.join("folder/new/out.json"), b"{}").unwrap_err();
+        assert!(!repo.join("new").exists());
+        let out = scratch.0.join("out.json");
+        symlink(repo.join("tracked"), &out).unwrap();
+        write_outside_repo(&out, b"{}").unwrap();
+        assert_eq!(fs::read(repo.join("tracked")).unwrap(), b"kept");
+        assert!(!out.symlink_metadata().unwrap().is_symlink());
+    }
+
+    #[test]
+    fn scores_join_only_to_the_manifest_they_were_scored_from() {
+        let scratch = Scratch::new("digest");
+        let reference = |name: &str| golden::Reference {
+            document: scratch.0.join(format!("{name}.hwp")),
+            pdf: scratch.0.join(format!("{name}.pdf")),
+            kind: Kind::Hwp,
+            source: golden::DEFAULT_SOURCE.to_string(),
+            set: golden::DEFAULT_SET.to_string(),
+        };
+        let mut references = [reference("a"), reference("b")];
+        for reference in &references {
+            fs::write(&reference.pdf, b"first").unwrap();
+        }
+        let digest = golden::digest(&references).unwrap();
+        let scores = scratch.0.join("scores.json");
+        let write = |digest: &str| {
+            fs::write(
+                &scores,
+                format!(
+                    "{{{digest}\"documents\":[{{\"index\":1,\"print_scale_percent\":71,\"reference_scaled\":true}}]}}"
+                ),
+            )
+            .unwrap();
+        };
+        write(&format!("\"references_digest\":\"{digest}\","));
+        assert_eq!(scaled_references(&scores, &digest).unwrap(), [(1, 71)]);
+        references.reverse();
+        scaled_references(&scores, &golden::digest(&references).unwrap()).unwrap_err();
+        write("");
+        scaled_references(&scores, &digest).unwrap_err();
+    }
+
+    #[test]
+    fn replacing_or_losing_a_reference_pdf_under_the_same_name_changes_the_digest() {
+        let scratch = Scratch::new("pdf-content");
+        let references = [golden::Reference {
+            document: scratch.0.join("a.hwp"),
+            pdf: scratch.0.join("a.pdf"),
+            kind: Kind::Hwp,
+            source: golden::DEFAULT_SOURCE.to_string(),
+            set: golden::DEFAULT_SET.to_string(),
+        }];
+        let digest = |contents: &[u8]| {
+            fs::write(&references[0].pdf, contents).unwrap();
+            golden::digest(&references).unwrap()
+        };
+        let first = digest(b"first");
+        assert_eq!(digest(b"first"), first);
+        assert_ne!(digest(b"other"), first);
+        assert_ne!(digest(b"first and more"), first);
+        fs::remove_file(&references[0].pdf).unwrap();
+        golden::digest(&references).unwrap_err();
+    }
+
+    #[test]
+    fn an_unreadable_document_is_reported_and_not_averaged() {
+        let scratch = Scratch::new("baseline");
+        let document = scratch.0.join("broken.hwp");
+        fs::write(&document, b"not a document").unwrap();
+        let (report, _) = text_baseline(
+            &[golden::Reference {
+                document,
+                pdf: scratch.0.join("broken.pdf"),
+                kind: Kind::Hwp,
+                source: golden::DEFAULT_SOURCE.to_string(),
+                set: golden::DEFAULT_SET.to_string(),
+            }],
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.failures.get("NotHwp"), Some(&1));
+        assert!(report.groups.is_empty());
+    }
+
+    fn hwpml(face: &str, embedded_font: Option<&[u8]>) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let base64: String = embedded_font
+            .unwrap_or_default()
+            .chunks(3)
+            .flat_map(|chunk| {
+                let word = (0..3).fold(0u32, |word, at| {
+                    word << 8 | u32::from(chunk.get(at).copied().unwrap_or(0))
+                });
+                (0..4).map(move |at| {
+                    if at > chunk.len() {
+                        '='
+                    } else {
+                        char::from(ALPHABET[(word >> (18 - 6 * at) & 63) as usize])
+                    }
+                })
+            })
+            .collect();
+        let (item, tail) = if embedded_font.is_some() {
+            (
+                r#"<BINDATALIST><BINITEM BinData="1" Format="ttf"/></BINDATALIST>"#,
+                format!(
+                    r#"<TAIL><BINDATASTORAGE><BINDATA Id="1" Encoding="Base64" Compress="false">{base64}</BINDATA></BINDATASTORAGE></TAIL>"#
+                ),
+            )
+        } else {
+            ("", String::new())
+        };
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><HWPML Version="2.8"><HEAD><MAPPINGTABLE>{item}<FONTFACELIST><FONTFACE Lang="Hangul"><FONT Id="0" Name="{face}"/></FONTFACE></FONTFACELIST><CHARSHAPELIST><CHARSHAPE Id="0" Height="1000"><FONTID Hangul="0"/></CHARSHAPE></CHARSHAPELIST></MAPPINGTABLE></HEAD><BODY><SECTION Id="0"><P><TEXT CharShape="0"><CHAR>A</CHAR></TEXT></P></SECTION></BODY>{tail}</HWPML>"#
+        )
+    }
+
+    #[test]
+    fn hangul_face_names_come_from_the_document_being_rendered() {
+        let fonts = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/fonts"));
+        let font = fs::read(fonts.join("LiberationSans-Regular.ttf")).unwrap();
+        let mut book = font_book(fonts.to_str().unwrap(), "fonts").unwrap();
+        let scratch = Scratch::new("faces");
+        let mut faces = |name: &str, embedded: Option<&[u8]>| {
+            let document = scratch.0.join(name);
+            fs::write(&document, hwpml("Liberation Sans", embedded)).unwrap();
+            let mut used = FontsUsed::default();
+            render(
+                &document,
+                None,
+                &mut book,
+                &BTreeSet::new(),
+                false,
+                &mut used,
+            )
+            .unwrap();
+            used.hangul_faces.into_keys().collect::<Vec<_>>()
+        };
+        assert_eq!(
+            faces("embedded.hwp", Some(&font)),
+            ["Liberation Sans -> 0#0"]
+        );
+        assert_eq!(
+            faces("installed.hwp", None),
+            ["Liberation Sans -> LiberationSans-Regular.ttf#0"]
+        );
+    }
 }

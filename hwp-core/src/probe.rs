@@ -3,7 +3,7 @@ use serde::Serialize;
 mod shapes;
 pub use shapes::{shape_fill_distribution, ShapeFillDistribution};
 
-use crate::model::{ColumnDef, Document, HwpUnit, LineSeg, Paragraph, RunItem, Section};
+use crate::model::{line_ranges, ColumnDef, Document, HwpUnit, Paragraph, RunItem, Section};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProbeLine {
@@ -122,7 +122,7 @@ pub fn probe(document: &Document) -> Vec<ProbeLine> {
     let wchar = document.wchar_positions;
     let mut page = 0i32;
     for (sec_index, section) in document.sections.iter().enumerate() {
-        page += 1;
+        page = page.saturating_add(1);
         let mut geometry = SectionGeometry::new(section);
         let mut last_vert = -1.0;
         let mut column = 0i32;
@@ -134,7 +134,7 @@ pub fn probe(document: &Document) -> Vec<ProbeLine> {
                 geometry.set_columns(columns);
             }
             let stream = atoms(paragraph, wchar);
-            let ranges = line_ranges(&stream, &paragraph.line_segs);
+            let ranges = line_ranges(&paragraph.line_segs, stream.len());
             for (line_index, (segment, range)) in
                 paragraph.line_segs.iter().zip(ranges.iter()).enumerate()
             {
@@ -148,7 +148,7 @@ pub fn probe(document: &Document) -> Vec<ProbeLine> {
                     {
                         column += 1;
                     } else {
-                        page += 1;
+                        page = page.saturating_add(1);
                         column = 0;
                     }
                 }
@@ -173,7 +173,7 @@ pub fn probe(document: &Document) -> Vec<ProbeLine> {
                     },
                 });
                 if let Some(overflow) = table_overflow(&stream, range, segment.vertpos, &geometry) {
-                    page += overflow;
+                    page = page.saturating_add(overflow);
                     column = 0;
                     last_vert = -1.0;
                 }
@@ -181,24 +181,6 @@ pub fn probe(document: &Document) -> Vec<ProbeLine> {
         }
     }
     lines
-}
-
-fn line_ranges(stream: &[Atom], segments: &[LineSeg]) -> Vec<std::ops::Range<usize>> {
-    segments
-        .iter()
-        .enumerate()
-        .map(|(index, segment)| {
-            let start = usize::try_from(segment.textpos)
-                .unwrap_or(0)
-                .min(stream.len());
-            let end = segments
-                .get(index + 1)
-                .and_then(|next| usize::try_from(next.textpos).ok())
-                .unwrap_or(stream.len())
-                .min(stream.len());
-            start..end.max(start)
-        })
-        .collect()
 }
 
 fn line_text(stream: &[Atom], range: &std::ops::Range<usize>) -> String {
@@ -321,7 +303,7 @@ fn pad(stream: &mut Vec<Atom>, start: usize, width: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Page, Paragraph, Run, Section, Table};
+    use crate::model::{LineSeg, Page, Paragraph, Run, Section, Table};
 
     fn paragraph(segments: Vec<LineSeg>) -> Paragraph {
         Paragraph {
@@ -381,6 +363,26 @@ mod tests {
                 + self.page.margin_bottom
                 + self.page.footer;
             self
+        }
+    }
+
+    #[test]
+    fn probe_text_never_exceeds_the_paragraph_for_hostile_line_positions() {
+        let text = "가".repeat(1_000);
+        for pattern in [[-1, -1], [0, -1], [i32::MAX, 0], [i32::MIN, i32::MAX]] {
+            let segments = (0..50_000)
+                .map(|index| segment(0.0, pattern[index % 2], 0))
+                .collect();
+            let mut hostile = paragraph(segments);
+            hostile.runs[0].items = vec![RunItem::Text(text.clone())];
+            let doc = Document {
+                sections: vec![section(vec![hostile], 1, 5000.0)],
+                ..Document::default()
+            };
+            let lines = probe(&doc);
+            assert_eq!(lines.len(), 50_000);
+            let total: usize = lines.iter().map(|line| line.text.chars().count()).sum();
+            assert!(total <= 1_000, "{pattern:?}: {total}");
         }
     }
 
@@ -456,5 +458,35 @@ mod tests {
         let lines = probe(&doc);
         assert_eq!(lines[0].page, 1);
         assert_eq!(lines[1].page, 3);
+    }
+
+    #[test]
+    fn page_counter_saturates_for_tables_near_the_32_bit_limit() {
+        let mut tall = paragraph(vec![segment(0.0, 0, 0), segment(0.0, 9, 0)]);
+        tall.runs[0].items.insert(
+            0,
+            RunItem::Table(Table {
+                height: f64::from(u32::MAX),
+                pos: crate::model::Pos {
+                    treat_as_char: true,
+                    ..crate::model::Pos::default()
+                },
+                ..Table::default()
+            }),
+        );
+        let broken = Paragraph {
+            page_break: true,
+            ..paragraph(vec![segment(0.0, 0, 0)])
+        };
+        let doc = Document {
+            sections: vec![
+                section(vec![tall, broken], 1, 1.0),
+                section(vec![paragraph(vec![segment(0.0, 0, 0)])], 1, 5000.0),
+            ],
+            wchar_positions: true,
+            ..Document::default()
+        };
+        let pages: Vec<i32> = probe(&doc).iter().map(|line| line.page).collect();
+        assert_eq!(pages, [1, i32::MAX, i32::MAX, i32::MAX]);
     }
 }

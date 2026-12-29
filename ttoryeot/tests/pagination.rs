@@ -1,5 +1,3 @@
-//! 쪽 나눔: 저장된 줄 배치와 한/글이 실제로 쌓는 높이가 다를 때 쪽 수가 한/글과 같아야 한다.
-
 use hwp_core::{
     Cell, CharPr, ColumnDef, Document, FontFace, LineSeg, Paragraph, Pos, Run, RunItem, Section,
     Shape, Table,
@@ -8,7 +6,6 @@ use std::collections::BTreeMap;
 use ttoryeot::fonts::FontBook;
 use ttoryeot::scene::{Item, Page, PathOp};
 
-/// 기본 쪽(A4, 위 여백 5668 + 머리말 4252)의 본문 위(pt).
 const BODY_TOP: f32 = 99.2;
 
 fn paragraph(items: Vec<RunItem>, line_segs: Vec<LineSeg>) -> Paragraph {
@@ -23,7 +20,6 @@ fn paragraph(items: Vec<RunItem>, line_segs: Vec<LineSeg>) -> Paragraph {
     }
 }
 
-/// 10pt 글자 한 줄의 저장된 줄 배치.
 fn line(vertpos: f64, vertsize: f64, spacing: f64) -> LineSeg {
     LineSeg {
         vertpos,
@@ -66,7 +62,6 @@ fn render(doc: &Document) -> Vec<Page> {
     ttoryeot::render(doc, &mut book)
 }
 
-/// `letter`로 시작하는 글자 묶음의 (쪽 번호, 기준선 y).
 fn find(pages: &[Page], letter: char) -> (usize, f32) {
     pages
         .iter()
@@ -82,7 +77,6 @@ fn find(pages: &[Page], letter: char) -> (usize, f32) {
 
 #[test]
 fn wide_inline_table_after_a_control_stays_on_the_first_flowed_line() {
-    // 줄 배치가 없는 문단: 컨트롤(8자리) 뒤에 본문(425.2pt)보다 넓은 표. 한/글은 표를 첫 줄에 둔다.
     let table = Table {
         rows: 1,
         cols: 1,
@@ -108,7 +102,6 @@ fn wide_inline_table_after_a_control_stays_on_the_first_flowed_line() {
     );
 }
 
-/// 한 칸 표: 칸 속 문단 A·B·C의 첫 줄이 모두 0에 저장됐다(한/글이 아닌 도구가 쓴 문서). 칸·표 높이는 한 줄만큼이다.
 fn overlapping_cell_table() -> Table {
     let lines = || vec![line(0.0, 1000.0, 600.0)];
     Table {
@@ -127,8 +120,6 @@ fn overlapping_cell_table() -> Table {
     }
 }
 
-/// 본문: 높이 `spacer`인 저장된 한 줄, 그 아래 `tables`를 글자처럼 놓은 저장된 한 줄(높이는 첫 표의 저장된 높이),
-/// 그 아래 `gap`만큼 띄워 저장된 "Z" 한 줄.
 fn letter_after(tables: Vec<Table>, spacer: f64, gap: f64) -> Document {
     let height = tables[0].height;
     let table_top = spacer + 600.0;
@@ -143,7 +134,6 @@ fn letter_after(tables: Vec<Table>, spacer: f64, gap: f64) -> Document {
     ])
 }
 
-/// 본문: 높이 `spacer`인 저장된 한 줄, 그 아래 겹친 칸 표 한 줄, 그 아래 `gap`만큼 띄워 저장된 "Z" 한 줄.
 fn table_then_letter(spacer: f64, gap: f64) -> Document {
     letter_after(vec![overlapping_cell_table()], spacer, gap)
 }
@@ -154,7 +144,6 @@ fn cell_paragraphs_stored_on_top_of_each_other_are_stacked() {
     let (_, a) = find(&pages, 'A');
     let (_, b) = find(&pages, 'B');
     let (_, c) = find(&pages, 'C');
-    // 한/글은 앞 문단 아래(줄 높이 10pt + 줄 간격 6pt)에 다음 문단을 놓는다.
     assert!((b - a - 16.0).abs() < 0.01, "A {a} B {b}");
     assert!((c - b - 16.0).abs() < 0.01, "B {b} C {c}");
 }
@@ -165,13 +154,11 @@ fn paragraph_after_a_table_grown_by_stacked_cells_moves_down() {
     let (_, a) = find(&pages, 'A');
     let (page, z) = find(&pages, 'Z');
     assert_eq!(page, 0);
-    // 표는 세 줄(10 + 6 + 10 + 6 + 10pt)로 커지고, Z는 그 아래 줄 간격 6pt 뒤에 온다.
     assert!((z - a - (42.0 + 6.0)).abs() < 0.01, "A {a} Z {z}");
 }
 
 #[test]
 fn column_separator_respects_a_spanning_float_and_a_grown_table() {
-    // 60pt 떠 있는 개체 뒤에 다시 쌓아 42pt로 커진 표와 다음 문단을 놓는다.
     let mut doc = table_then_letter(7400.0, 0.0);
     let section = &mut doc.sections[0];
     section.columns = 2;
@@ -224,7 +211,6 @@ fn column_separator_respects_a_spanning_float_and_a_grown_table() {
 
 #[test]
 fn paragraph_after_a_grown_table_stacks_from_its_real_bottom_not_its_stored_gap() {
-    // 저장된 Z 자리에는 표 아래로 16pt가 더 비어 있다. 한/글은 저장된 자리를 쓰지 않고 표 아래에 쌓는다.
     let pages = render(&table_then_letter(1000.0, 1600.0));
     let (_, a) = find(&pages, 'A');
     let (page, z) = find(&pages, 'Z');
@@ -234,8 +220,6 @@ fn paragraph_after_a_grown_table_stacks_from_its_real_bottom_not_its_stored_gap(
 
 #[test]
 fn paragraph_pushed_past_the_body_bottom_by_a_grown_table_starts_the_next_page() {
-    // 본문 높이 65762. 저장된 배치로는 Z가 첫 쪽 끝(63100..64100)에 들어가지만, 표가 32pt 커지면
-    // (표 아래 65700) Z는 넘친다.
     let pages = render(&table_then_letter(60900.0, 0.0));
     assert_eq!(pages.len(), 2);
     assert_eq!(find(&pages, 'C').0, 0);
@@ -246,7 +230,6 @@ fn paragraph_pushed_past_the_body_bottom_by_a_grown_table_starts_the_next_page()
 
 #[test]
 fn cell_paragraphs_that_overlap_only_by_negative_line_spacing_keep_their_stored_place() {
-    // 줄 간격이 음수인 문단은 저장된 자리(앞 줄 위 + 높이 + 줄 간격)가 앞 줄과 겹쳐도 그대로 둔다.
     let mut table = overlapping_cell_table();
     table.cells[0].paragraphs = vec![
         text("A", vec![line(0.0, 1000.0, -400.0)]),
@@ -266,7 +249,6 @@ fn cell_paragraphs_that_overlap_only_by_negative_line_spacing_keep_their_stored_
 
 #[test]
 fn stacked_cells_that_already_fit_the_stored_height_leave_later_paragraphs_in_place() {
-    // 다시 쌓은 칸(42pt)이 저장된 높이 42.81pt 안에 든다. 표가 커지지 않았으니 Z는 저장된 자리(16pt 띄움) 그대로다.
     let mut table = overlapping_cell_table();
     table.height = 4281.0;
     table.cells[0].height = 4281.0;
@@ -278,7 +260,6 @@ fn stacked_cells_that_already_fit_the_stored_height_leave_later_paragraphs_in_pl
 
 #[test]
 fn flowed_line_holding_a_stacked_table_is_not_grown_twice() {
-    // 줄 배치가 없는 문단은 다시 쌓은 표 높이(42pt)로 줄을 잡는다. 뒤 문단을 그만큼 한 번 더 내리면 안 된다.
     let doc = document(vec![
         paragraph(vec![RunItem::Table(overlapping_cell_table())], Vec::new()),
         paragraph(vec![RunItem::Text("Z".to_string())], Vec::new()),
@@ -300,7 +281,6 @@ fn two_stacked_tables_on_one_line_grow_it_by_the_taller_one() {
 
 #[test]
 fn table_line_that_no_longer_fits_after_stacking_starts_the_next_page() {
-    // 표 줄은 저장된 높이(63000..64000)로는 첫 쪽에 들지만, 42pt로 커지면 본문 아래(65762)를 넘는다.
     let pages = render(&table_then_letter(62400.0, 0.0));
     assert_eq!(pages.len(), 2);
     let (page, a) = find(&pages, 'A');
@@ -313,7 +293,6 @@ fn table_line_that_no_longer_fits_after_stacking_starts_the_next_page() {
 
 #[test]
 fn stored_page_break_after_a_moved_paragraph_does_not_leave_it_alone_on_a_page() {
-    // Z는 커진 표에 밀려 둘째 쪽으로 간다. 저장된 배치에서 다음 쪽 첫 줄인 W는 한/글처럼 Z 바로 아래에 온다.
     let mut doc = table_then_letter(60900.0, 0.0);
     doc.sections[0]
         .paragraphs

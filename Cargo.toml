@@ -4,35 +4,23 @@ members = ["hwp-*", "ttoryeot*"]
 exclude = ["vendor/krilla"]
 
 [workspace.package]
-version = "0.3.3"
+version = "0.3.4"
 rust-version = "1.99"
-license = "AGPL-3.0-only"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/207studio-oss/ttoryeot"
-homepage = "https://github.com/207studio-oss/ttoryeot"
+homepage = "https://207studio.dev/ttoryeot/"
 
 [workspace.dependencies]
-hwp-model = { path = "hwp-model", version = "0.3.3" }
-hwp-hwp5 = { path = "hwp-hwp5", version = "0.3.3" }
-hwp-hwpx = { path = "hwp-hwpx", version = "0.3.3" }
-hwp-hwpml = { path = "hwp-hwpml", version = "0.3.3" }
-hwp-core = { package = "ttoryeot-hwp-core", path = "hwp-core", version = "0.3.3" }
-ttoryeot-equation = { path = "ttoryeot-equation", version = "0.3.3" }
-ttoryeot-layout = { path = "ttoryeot-layout", version = "0.3.3" }
-ttoryeot = { path = "ttoryeot", version = "0.3.3" }
-ttoryeot-alloc = { path = "ttoryeot-alloc", version = "0.3.3" }
-
-aes = "0.9"
-cfb = "0.15"
-crc32fast = "1"
-des = { version = "0.9", default-features = false }
-flate2 = "1"
-hmac = { version = "0.13", default-features = false }
-image = { version = "0.25", default-features = false, features = ["bmp"] }
-krilla = { package = "ttoryeot-krilla", path = "vendor/krilla", version = "=0.8.2" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha1 = { version = "0.11", default-features = false }
-sha2 = { version = "0.11", default-features = false }
+hwp-model = { path = "hwp-model", version = "0.3.4" }
+hwp-hwp5 = { path = "hwp-hwp5", version = "0.3.4" }
+hwp-hwpml = { path = "hwp-hwpml", version = "0.3.4" }
+hwp-hwpx = { path = "hwp-hwpx", version = "0.3.4" }
+ttoryeot-equation = { path = "ttoryeot-equation", version = "0.3.4" }
+ttoryeot-layout = { path = "ttoryeot-layout", version = "0.3.4" }
+hwp-core = { package = "ttoryeot-hwp-core", path = "hwp-core", version = "0.3.4" }
+ttoryeot = { path = "ttoryeot", version = "0.3.4" }
+ttoryeot-raster = { path = "ttoryeot-raster", version = "0.3.4" }
+ttoryeot-alloc = { path = "ttoryeot-alloc", version = "0.3.4" }
 
 [profile.release]
 panic = "unwind"

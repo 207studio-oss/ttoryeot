@@ -3,18 +3,17 @@ name = "hwp-hwp5"
 version.workspace = true
 edition = "2021"
 rust-version.workspace = true
-license.workspace = true
+license = "AGPL-3.0-only"
 repository.workspace = true
-homepage.workspace = true
-description = "또렷: HWP5 문서 파서"
+description = "HWP5 document reader for Ttoryeot"
 readme = "../README.md"
 
 [dependencies]
 hwp-model.workspace = true
-aes.workspace = true
-cfb.workspace = true
-crc32fast.workspace = true
-des.workspace = true
-flate2.workspace = true
-serde.workspace = true
-sha1.workspace = true
+aes = "0.9"
+cfb = "0.15"
+crc32fast = "1"
+des = { version = "0.9", default-features = false }
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+sha1 = { version = "0.11", default-features = false }

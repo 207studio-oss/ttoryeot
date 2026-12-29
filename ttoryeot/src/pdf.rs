@@ -1,11 +1,16 @@
-//! 그릴 것 목록을 krilla로 PDF에 쓴다.
-
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
+use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::fonts::FontBook;
+use crate::image_header::{self, Expanded};
 use crate::scene::{GlyphRun, ImageData, Item, Page, PathOp, Rect, Stroke};
+use hwp_core::{BlobKind, Warning, WarningKind};
+use image::codecs::bmp::BmpDecoder;
+use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use krilla::Document;
 use krilla::color::rgb;
 use krilla::geom::{Path, PathBuilder, Point, Size, Transform};
@@ -19,8 +24,47 @@ use krilla::surface::Surface;
 use krilla::text::{GlyphId, KrillaGlyph};
 
 pub fn write(pages: Vec<Page>, fonts: &mut FontBook) -> Result<Vec<u8>, String> {
+    write_with_title(pages, fonts, None)
+}
+
+pub fn write_with_title(
+    pages: Vec<Page>,
+    fonts: &mut FontBook,
+    title: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    write_with_warnings(pages, fonts, title, &mut Vec::new())
+}
+
+pub(crate) fn warn_invalid_headers(document: &hwp_core::Document, warnings: &mut Vec<Warning>) {
+    for blob in &document.bins {
+        if blob.kind == BlobKind::Picture
+            && blob.data.starts_with(b"BM")
+            && BmpDecoder::new(Cursor::new(blob.data.as_slice())).is_err()
+        {
+            warnings.push(Warning::new(
+                WarningKind::UnsupportedObject,
+                None,
+                format!("{}: BMP 그림의 헤더를 읽을 수 없습니다", blob.id),
+            ));
+        }
+    }
+}
+
+pub(crate) fn write_with_warnings(
+    pages: Vec<Page>,
+    fonts: &mut FontBook,
+    title: Option<&str>,
+    warnings: &mut Vec<Warning>,
+) -> Result<Vec<u8>, String> {
     let mut document = Document::new();
-    let mut images = HashMap::new();
+    if let Some(title) = title {
+        document.set_metadata(
+            krilla::metadata::Metadata::new()
+                .title(title.to_string())
+                .producer("또렷".to_string()),
+        );
+    }
+    let mut images = Images::default();
     let last_use: HashMap<*const ImageData, usize> = pages
         .iter()
         .enumerate()
@@ -36,19 +80,26 @@ pub fn write(pages: Vec<Page>, fonts: &mut FontBook) -> Result<Vec<u8>, String> 
             PageSettings::from_wh(page.width.max(1.0), page.height.max(1.0)).ok_or("page size")?;
         let mut pdf_page = document.start_page_with(settings);
         let mut surface = pdf_page.surface();
-        let scaled = page.scale.is_finite() && page.scale > 0.0 && page.scale != 1.0;
-        if scaled {
-            surface.push_transform(&Transform::from_scale(page.scale, page.scale));
+        let scale = page.content_scale();
+        let mut pushed = 0_usize;
+        if scale != 1.0 {
+            surface.push_transform(&Transform::from_scale(scale, scale));
+            pushed += 1;
         }
-        for item in &page.items {
-            draw(&mut surface, item, fonts, &mut images)?;
-        }
-        if scaled {
-            surface.pop();
-        }
+        let drawn = page.items.iter().try_for_each(|item| {
+            draw(&mut surface, item, fonts, &mut images, warnings)?;
+            match item {
+                Item::Clip(_) | Item::Transform(_) => pushed += 1,
+                Item::Pop => pushed -= 1,
+                _ => {}
+            }
+            Ok::<(), String>(())
+        });
+        (0..pushed).for_each(|_| surface.pop());
         surface.finish();
         pdf_page.finish();
-        images.retain(|data, _| last_use[data] > index);
+        drawn?;
+        images.drawn.retain(|data, _| last_use[data] > index);
     }
     document.finish().map_err(|error| format!("pdf: {error:?}"))
 }
@@ -106,13 +157,59 @@ fn rect(rect: Rect) -> Option<Path> {
     builder.finish()
 }
 
-type Images = HashMap<*const ImageData, Option<Image>>;
+#[derive(Default)]
+struct Images {
+    drawn: HashMap<*const ImageData, Option<Image>>,
+    kept: HashMap<*const u8, BitmapCharge>,
+    budget: BitmapBudget,
+}
+
+impl Images {
+    fn admit(&mut self, source: &[u8], expanded: Option<Expanded>) -> Result<bool, String> {
+        let Some(expanded) = expanded else {
+            return Ok(false);
+        };
+        if !expanded.retained {
+            if expanded.bytes > LIVE_BITMAP_BYTES {
+                return Err(over_image_limit());
+            }
+        } else if let Entry::Vacant(entry) = self.kept.entry(source.as_ptr()) {
+            entry.insert(self.budget.charge(expanded.bytes)?);
+        }
+        Ok(true)
+    }
+
+    fn open(&mut self, data: &ImageData) -> Result<Option<Image>, String> {
+        Ok(match data {
+            ImageData::Png(bytes) => self
+                .admit(bytes, image_header::png(bytes))?
+                .then(|| Image::from_png(bytes.clone().into(), true).ok())
+                .flatten(),
+            ImageData::Jpeg(bytes) => Image::from_jpeg(bytes.clone().into(), true).ok(),
+            ImageData::Gif(bytes) => self
+                .admit(bytes, image_header::gif(bytes))?
+                .then(|| Image::from_gif(bytes.clone().into(), true).ok())
+                .flatten(),
+            ImageData::Webp(bytes) => self
+                .admit(bytes, image_header::webp(bytes))?
+                .then(|| Image::from_webp(bytes.clone().into(), true).ok())
+                .flatten(),
+            ImageData::Bmp(bytes) => Bitmap::decode(bytes, &self.budget)?
+                .and_then(|bitmap| Image::from_custom(bitmap, false).ok()),
+        })
+    }
+}
+
+fn over_image_limit() -> String {
+    "그림을 푼 크기가 한도(512 MiB)를 넘습니다".into()
+}
 
 fn draw(
     surface: &mut Surface,
     item: &Item,
     fonts: &mut FontBook,
     images: &mut Images,
+    warnings: &mut Vec<Warning>,
 ) -> Result<(), String> {
     match item {
         Item::Glyphs(run) => glyphs(surface, run, fonts)?,
@@ -139,11 +236,30 @@ fn draw(
             }
         }
         Item::Image { data, rect: area } => {
-            let Some(image) = images
-                .entry(Arc::as_ptr(data))
-                .or_insert_with(|| image(data))
-                .clone()
-            else {
+            let key = Arc::as_ptr(data);
+            let decoded = match images.drawn.get(&key) {
+                Some(decoded) => decoded.clone(),
+                None => {
+                    let decoded = images.open(data)?;
+                    if decoded.is_none() {
+                        let format = match data.as_ref() {
+                            ImageData::Png(_) => "PNG",
+                            ImageData::Jpeg(_) => "JPEG",
+                            ImageData::Gif(_) => "GIF",
+                            ImageData::Webp(_) => "WebP",
+                            ImageData::Bmp(_) => "BMP",
+                        };
+                        warnings.push(Warning::new(
+                            WarningKind::UnsupportedObject,
+                            None,
+                            format!("{format} 그림을 변환할 수 없어 PDF에서 제외했습니다"),
+                        ));
+                    }
+                    images.drawn.insert(key, decoded.clone());
+                    decoded
+                }
+            };
+            let Some(image) = decoded else {
                 return Ok(());
             };
             let Some(size) = Size::from_wh(area.width.max(0.01), area.height.max(0.01)) else {
@@ -199,17 +315,36 @@ fn draw(
     Ok(())
 }
 
-fn image(data: &ImageData) -> Option<Image> {
-    match data {
-        ImageData::Png(bytes) => Image::from_png(bytes.clone().into(), true).ok(),
-        ImageData::Jpeg(bytes) => Image::from_jpeg(bytes.clone().into(), true).ok(),
-        ImageData::Gif(bytes) => Image::from_gif(bytes.clone().into(), true).ok(),
-        ImageData::Webp(bytes) => Image::from_webp(bytes.clone().into(), true).ok(),
-        ImageData::Bmp(bytes) => Image::from_custom(Bitmap::decode(bytes)?, false).ok(),
+const LIVE_BITMAP_BYTES: u64 = 512 << 20;
+
+#[derive(Default)]
+struct BitmapBudget(Arc<AtomicU64>);
+
+impl BitmapBudget {
+    fn charge(&self, bytes: u64) -> Result<BitmapCharge, String> {
+        let live = self.0.fetch_add(bytes, Ordering::Relaxed);
+        let charge = BitmapCharge {
+            live: self.0.clone(),
+            bytes,
+        };
+        if live.saturating_add(bytes) > LIVE_BITMAP_BYTES {
+            return Err(over_image_limit());
+        }
+        Ok(charge)
     }
 }
 
-/// 푼 BMP 화소. krilla가 이 값을 해시하려고 복제하므로 화소는 Arc로 나눈다.
+struct BitmapCharge {
+    live: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl Drop for BitmapCharge {
+    fn drop(&mut self) {
+        self.live.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone)]
 struct Bitmap(Arc<BitmapPixels>);
 
@@ -218,27 +353,46 @@ struct BitmapPixels {
     size: (u32, u32),
     color: Vec<u8>,
     alpha: Option<Vec<u8>>,
+    _charge: BitmapCharge,
 }
 
 impl Bitmap {
-    fn decode(source: &Arc<Vec<u8>>) -> Option<Self> {
-        let decoded = image::load_from_memory_with_format(source, image::ImageFormat::Bmp).ok()?;
-        let size = (decoded.width(), decoded.height());
+    fn decode(source: &Arc<Vec<u8>>, budget: &BitmapBudget) -> Result<Option<Self>, String> {
+        let Ok(header) = BmpDecoder::new(Cursor::new(source.as_slice())) else {
+            return Ok(None);
+        };
+        let size = header.dimensions();
+        let bytes_per_pixel = match header.color_type() {
+            ColorType::Rgb8 => 3,
+            ColorType::L8 => 1 + 3,
+            _ => 4 + 3 + 1,
+        };
+        let charge = budget
+            .charge((u64::from(size.0) * u64::from(size.1)).saturating_mul(bytes_per_pixel))?;
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(size.0);
+        limits.max_image_height = Some(size.1);
+        limits.max_alloc = Some(LIVE_BITMAP_BYTES);
+        let mut reader = ImageReader::with_format(Cursor::new(source.as_slice()), ImageFormat::Bmp);
+        reader.limits(limits);
+        let Ok(decoded) = reader.decode() else {
+            return Ok(None);
+        };
         let (color, alpha) = match decoded {
-            image::DynamicImage::ImageRgb8(rgb) => (rgb.into_raw(), None),
-            other => {
-                let rgba = other.into_rgba8();
+            DynamicImage::ImageRgba8(rgba) => {
                 let color = rgba.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
                 let alpha: Vec<u8> = rgba.pixels().map(|p| p[3]).collect();
                 (color, alpha.iter().any(|&a| a != 255).then_some(alpha))
             }
+            other => (other.into_rgb8().into_raw(), None),
         };
-        Some(Self(Arc::new(BitmapPixels {
+        Ok(Some(Self(Arc::new(BitmapPixels {
             source: source.clone(),
             size,
             color,
             alpha,
-        })))
+            _charge: charge,
+        }))))
     }
 }
 
@@ -284,6 +438,17 @@ fn glyphs(surface: &mut Surface, run: &GlyphRun, fonts: &mut FontBook) -> Result
             run.face
         ));
     }
+    let (font, glyph_ids) = if let Some(font) = fonts.pdf_font(run.face) {
+        (font, run.glyphs.iter().map(|(glyph, _)| *glyph).collect())
+    } else {
+        let (face, font) = substitute(fonts, run).ok_or_else(|| {
+            format!(
+                "font face {} cannot be loaded and has no substitute",
+                run.face
+            )
+        })?;
+        (font, substitute_glyphs(fonts, run, face))
+    };
     let scale = run.scale_x.max(0.05);
     let skew = if run.italic { -0.22 } else { 0.0 };
     surface.push_transform(&Transform::from_row(
@@ -299,30 +464,19 @@ fn glyphs(surface: &mut Surface, run: &GlyphRun, fonts: &mut FontBook) -> Result
         width,
         ..PdfStroke::default()
     });
-    if let Some(font) = fonts.pdf_font(run.face) {
-        let glyphs: Vec<u32> = run.glyphs.iter().map(|(glyph, _)| *glyph).collect();
-        surface.set_stroke(bold);
-        draw_text(surface, run, scale, font, &glyphs, 1.0);
-    } else if let Some((face, font)) = substitute(fonts, run) {
-        // fsType이 포함을 막는 얼굴은 윤곽선도 남기지 않는다. 글꼴이 없을 때와 같은
-        // 대체 사슬에서 고른 얼굴로 글자를 그려 모양과 텍스트 층을 함께 지킨다.
-        let glyphs = substitute_glyphs(fonts, run, face);
-        surface.set_stroke(bold);
-        draw_text(surface, run, scale, font, &glyphs, 1.0);
-    }
+    surface.set_stroke(bold);
+    draw_text(surface, run, scale, font, &glyph_ids);
     surface.set_stroke(None);
     surface.pop();
     Ok(())
 }
 
-/// PDF에 넣을 수 없는 얼굴을 글꼴이 없을 때와 같은 대체 사슬로 바꾼다.
 fn substitute(fonts: &mut FontBook, run: &GlyphRun) -> Option<(usize, krilla::text::Font)> {
     let (face, _) = fonts.fallback(run.face, run.bold_stroke.is_some())?;
     let font = fonts.pdf_font(face)?;
     Some((face, font))
 }
 
-/// 대체 얼굴에서 이 글자 묶음의 글리프 번호를 찾는다. 없는 글자는 `.notdef`로 둔다.
 fn substitute_glyphs(fonts: &mut FontBook, run: &GlyphRun, face: usize) -> Vec<u32> {
     run.glyphs
         .iter()
@@ -338,14 +492,12 @@ fn substitute_glyphs(fonts: &mut FontBook, run: &GlyphRun, face: usize) -> Vec<u
         .collect()
 }
 
-/// 글자들을 PDF 텍스트로 쓴다. `opacity`가 0이면 보이지 않지만 텍스트 층에는 남는다.
 fn draw_text(
     surface: &mut Surface,
     run: &GlyphRun,
     scale: f32,
     font: krilla::text::Font,
     glyph_ids: &[u32],
-    opacity: f32,
 ) {
     let local: Vec<f32> = run.glyphs.iter().map(|(_, x)| x / scale).collect();
     if local.is_empty() {
@@ -366,9 +518,10 @@ fn draw_text(
                 range,
                 None,
             )
+            .with_pdf_character_spacing(run.pdf_character_spacing.unwrap_or(0.0))
         })
         .collect();
-    surface.set_fill(Some(fill(run.color, opacity)));
+    surface.set_fill(Some(fill(run.color, 1.0)));
     surface.draw_glyphs(
         Point::from_xy(local[0], 0.0),
         &glyphs,
@@ -377,4 +530,113 @@ fn draw_text(
         run.size,
         false,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_bmp_headers_and_pixels_warn_without_aborting_the_pdf() {
+        for data in [
+            "Qk0=",
+            "Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ] {
+            let source = format!(
+                r#"<HWPML><BODY><SECTION><P><TEXT><PICTURE>
+                <SHAPEOBJECT><SIZE Width="1000" Height="1000"/><POSITION TreatAsChar="true"/></SHAPEOBJECT>
+                <IMAGE BinItem="1"/></PICTURE></TEXT></P></SECTION></BODY>
+                <TAIL><BINDATASTORAGE><BINDATA Id="1" Compress="false">{data}</BINDATA></BINDATASTORAGE></TAIL></HWPML>"#
+            );
+            let output = crate::to_pdf(source.as_bytes(), None, &mut FontBook::default()).unwrap();
+            assert!(output.pdf.starts_with(b"%PDF-"));
+            assert_eq!(output.warnings.len(), 1, "{data}: {:?}", output.warnings);
+            assert!(output.warnings[0].detail.contains("BMP"));
+        }
+    }
+
+    #[test]
+    fn actual_text_wraps_only_multi_glyph_runs_with_character_spacing() {
+        let mut fonts = FontBook::default();
+        fonts.add_bytes(
+            "test.ttf".into(),
+            include_bytes!("../../assets/fonts/LiberationSans-Regular.ttf"),
+        );
+        let face = fonts.find("Liberation Sans", false).unwrap().0;
+        let mut document = Document::new_with(krilla::SerializeSettings {
+            compress_content_streams: false,
+            ..Default::default()
+        });
+        let mut page = document.start_page();
+        let mut surface = page.surface();
+        for (x, text, spacing) in [
+            (10.0, "SECTION_0", Some(2.0)),
+            (110.0, "0", Some(2.0)),
+            (130.0, "ABC", None),
+        ] {
+            let run = GlyphRun {
+                face,
+                size: 10.0,
+                origin: (x, 20.0),
+                scale_x: 1.0,
+                pdf_character_spacing: spacing,
+                italic: false,
+                bold_stroke: None,
+                color: 0,
+                glyphs: text
+                    .char_indices()
+                    .map(|(i, ch)| (fonts.glyph(face, ch).unwrap().glyph, i as f32 * 9.0))
+                    .collect(),
+                text: text.into(),
+                ranges: (0..text.len()).map(|i| i..i + 1).collect(),
+            };
+            glyphs(&mut surface, &run, &mut fonts).unwrap();
+        }
+        surface.finish();
+        page.finish();
+        let pdf = document.finish().unwrap();
+        let content = String::from_utf8_lossy(&pdf);
+        assert_eq!(content.matches("/ActualText").count(), 1);
+        let (_, span) = content
+            .split_once("/Span<</ActualText(SECTION_0)>>BDC")
+            .unwrap();
+        let (marked, _) = span.split_once("EMC").unwrap();
+        assert!(marked.contains("2 Tc["));
+        assert!(marked.contains("]TJ 0 Tc"));
+    }
+
+    #[test]
+    fn bitmap_charges_are_held_while_live_and_released_on_drop() {
+        let mut source = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(4, 4)
+            .write_to(&mut source, ImageFormat::Bmp)
+            .unwrap();
+        let source = Arc::new(source.into_inner());
+        let budget = BitmapBudget::default();
+        let bitmap = Bitmap::decode(&source, &budget).unwrap().unwrap();
+        let clone = bitmap.clone();
+        drop(bitmap);
+        assert_eq!(budget.0.load(Ordering::Relaxed), 4 * 4 * 3);
+        assert!(budget.charge(LIVE_BITMAP_BYTES).is_err());
+        assert_eq!(budget.0.load(Ordering::Relaxed), 4 * 4 * 3);
+        drop(clone);
+        assert!(budget.charge(LIVE_BITMAP_BYTES).is_ok());
+        assert_eq!(budget.0.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn retained_images_are_charged_once_per_source_and_temporary_ones_never() {
+        let mut images = Images::default();
+        let expanded = |retained| {
+            Some(Expanded {
+                bytes: LIVE_BITMAP_BYTES,
+                retained,
+            })
+        };
+        let (first, second) = (vec![0_u8], vec![0_u8]);
+        assert_eq!(images.admit(&second, expanded(false)), Ok(true));
+        assert_eq!(images.admit(&first, expanded(true)), Ok(true));
+        assert_eq!(images.admit(&first, expanded(true)), Ok(true));
+        assert!(images.admit(&second, expanded(true)).is_err());
+    }
 }

@@ -15,7 +15,10 @@ pub use shape::*;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-pub use crate::geometry::{HwpUnit, Point, Rect, Transform};
+pub type HwpUnit = f64;
+pub type Point = [HwpUnit; 2];
+pub type Rect = [Point; 2];
+pub type Transform = [HwpUnit; 6];
 
 fn fix(value: &mut HwpUnit, fallback: HwpUnit) {
     if !value.is_finite() {
@@ -88,6 +91,17 @@ pub struct Document {
 }
 
 impl Document {
+    pub fn font_face(&self, lang: &str, id: i32) -> Option<&FontFace> {
+        let find = |lang: &str| {
+            let faces = self.font_faces.get(lang)?;
+            faces
+                .iter()
+                .find(|face| face.id == id)
+                .or_else(|| faces.get(usize::try_from(id).ok()?))
+        };
+        find(lang).or_else(|| find("hangul"))
+    }
+
     pub fn sanitize_non_finite(&mut self) {
         for value in &mut self.char_prs {
             value.fix_non_finite();
@@ -118,7 +132,87 @@ impl Document {
 
 #[cfg(test)]
 mod tests {
-    use super::is_font_file;
+    use super::{
+        is_font_file, Border, BorderFill, Document, FontFace, Gradient, MasterPage, Paragraph,
+        Picture, Run, RunItem, Section,
+    };
+
+    #[test]
+    fn font_faces_resolve_by_id_then_index_then_hangul() {
+        let face = |id, name: &str| FontFace {
+            id,
+            ..FontFace::new(name)
+        };
+        let document = Document {
+            font_faces: [
+                ("hangul".to_string(), vec![face(3, "h3"), face(9, "h9")]),
+                ("latin".to_string(), vec![face(7, "l7"), face(0, "l0")]),
+            ]
+            .into(),
+            ..Document::default()
+        };
+        let name = |lang, id| document.font_face(lang, id).map(|face| face.name.as_str());
+        assert_eq!(name("latin", 0), Some("l0"));
+        assert_eq!(name("latin", 1), Some("l0"));
+        assert_eq!(name("latin", 9), Some("h9"));
+        assert_eq!(name("hanja", 1), Some("h9"));
+        assert_eq!(name("latin", -1), None);
+    }
+
+    #[test]
+    fn infinite_picture_outline_width_is_sanitized_on_a_master_page() {
+        let picture = Picture {
+            outline: Some(Border {
+                width: f64::INFINITY,
+                ..Border::default()
+            }),
+            ..Picture::default()
+        };
+        let mut document = Document {
+            sections: vec![Section {
+                master_pages: vec![MasterPage {
+                    applies: "BOTH".into(),
+                    paragraphs: vec![Paragraph {
+                        runs: vec![Run {
+                            items: vec![RunItem::Picture(picture)],
+                            ..Run::default()
+                        }],
+                        ..Paragraph::default()
+                    }],
+                }],
+                ..Section::default()
+            }],
+            ..Document::default()
+        };
+        document.sanitize_non_finite();
+        let item = &document.sections[0].master_pages[0].paragraphs[0].runs[0].items[0];
+        let RunItem::Picture(picture) = item else {
+            panic!("picture")
+        };
+        assert!(picture.outline.as_ref().unwrap().width.is_finite());
+    }
+
+    #[test]
+    fn gradation_serializes_as_color_position_pairs() {
+        let fill = BorderFill {
+            gradation: Some(Gradient {
+                kind: "LINEAR".into(),
+                angle: 0.0,
+                center_x: 0.0,
+                center_y: 0.0,
+                step: 0,
+                step_center: 50,
+                colors: vec![1, 2],
+                positions: vec![25.0],
+            }),
+            ..BorderFill::default()
+        };
+        let json = serde_json::to_value(&fill).unwrap();
+        assert_eq!(json["gradient"], serde_json::json!([[1, 25.0], [2, 0.0]]));
+        assert!(json.get("gradation").is_none());
+        let json = serde_json::to_value(BorderFill::default()).unwrap();
+        assert_eq!(json.get("gradient"), Some(&serde_json::Value::Null));
+    }
 
     #[test]
     fn font_extensions_are_case_insensitive_and_cover_otf_ttc_otc() {

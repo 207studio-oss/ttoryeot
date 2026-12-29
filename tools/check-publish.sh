@@ -4,10 +4,10 @@
 set -eu
 repo=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 
-(cd "$repo/vendor/krilla" && cargo publish --dry-run --allow-dirty)
+if command -v hstn >/dev/null 2>&1; then set -- hstn cargo; else set -- cargo; fi
+(cd "$repo/vendor/krilla" && "$@" publish --dry-run --locked --allow-dirty)
 cd "$repo"
-cargo publish --dry-run --allow-dirty \
+"$@" publish --dry-run --locked --allow-dirty \
     --config 'patch.crates-io.ttoryeot-krilla.path="vendor/krilla"' \
-    -p hwp-model -p hwp-hwp5 -p hwp-hwpx -p hwp-hwpml -p ttoryeot-hwp-core \
-    -p ttoryeot-equation -p ttoryeot-layout -p ttoryeot \
-    -p ttoryeot-alloc -p ttoryeot-cli -p ttoryeot-mcp
+    -p hwp-model -p hwp-hwp5 -p hwp-hwpml -p hwp-hwpx -p ttoryeot-equation -p ttoryeot-layout -p ttoryeot-hwp-core -p ttoryeot \
+    -p ttoryeot-raster -p ttoryeot-alloc -p ttoryeot-cli -p ttoryeot-mcp

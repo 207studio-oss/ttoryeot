@@ -1,5 +1,22 @@
 # 변경 기록
 
+## 0.3.4 (2026-12-30, 공개 미러 동기화)
+
+### 엔진 · 파서 · 레이아웃 · 래스터
+
+- **14개 OSS 크레이트 구조 동기화**: `ttoryeot-raster` 분리 포함, HWP 5·HWPX·HWPML 통합 파서·레이아웃·PDF·래스터·CLI·MCP·FFI·채점기 최신본 반영 (`#![forbid(unsafe_code)]`, 제3자 의존성 전원 허용 라이선스).
+- **HWP 5 (`hwp-hwp5`)**: 서식 유지 바이너리 텍스트 치환(`edit`), 동일 문자열 치환 시 `T_PARA_RANGE_TAG` 보존, CFB 복구 체인 상한, 문서 전체 `RunItem` 예산, `BinData` 대소문자 비구분 조회, 내측 범위 태그 오프셋 보정.
+- **HWPX · HWPML (`hwp-hwpx`, `hwp-hwpml`)**: `PreviewChange` 기준 구역 CRC32 검증, 병합 셀 분할 너비 보존, 그룹 그림 `sz`+`curSz` 및 HML `SIZE`+`CurWidth/CurHeight` 동시 갱신, 캡션 그림 오참조 수정, 편집 문단 `linesegarray` 일괄 제거, HWPML 수식 캡션·비균등 단 간격·`font_faces` 공개.
+- **모델 · 수식 (`hwp-model`, `ttoryeot-equation`)**: `RunItem::LineBreak` `\n` 보존, 10단계 번호(`^10.`) 파싱, 그리스 변형 기호(`ϕ`/`ϵ`) 분리, 분수 위·아래 첨자 세로 간격 확보.
+- **레이아웃 · PDF · 래스터 (`ttoryeot-layout`, `ttoryeot`, `ttoryeot-raster`)**: 쪽 테두리/배경 및 CJK 대체 글꼴, `/ActualText` 텍스트 복사 정합성, 메모리 글꼴 `Arc` 보존(`clone_index`/`trim_loaded`), 분할 표 캡션·각주·탭·정렬 수정, `create_new_file` 원자적 신규 생성, Markdown 인라인 원순서·`code_span` 백틱 보존·중첩 표 캡션, 이미지 디코드 실패 경고, 비유한 주석 좌표 거부, 래스터 페이지별 스트리밍 크롭 및 무효 사각형 거부.
+
+### CLI · MCP · FFI · 채점기
+
+- **CLI (`ttoryeot-cli`)**: 디렉터리 생성 후 원본 덮어쓰기 재검사(`ttoryeot-checky` 포함), 내장 글꼴 집계 수정, 잠긴 문서 `info` 빈 글꼴 허용, Markdown stdout 바이트 일치, `hwp-dump --help` exit 0.
+- **MCP (`ttoryeot-mcp`)**: 충돌 검사 → 백업 생성 → 원자적 교체 → 사후 정리(새 백업 보호·정확한 패턴·짧은 파일명), `resolve_annotation` 기존 설명 보존, 없는 문서 오류 반환, `.hwp`/`.hwpx` 형식별 `next` 안내 분기.
+- **FFI (`ttoryeot-ffi`)**: C 헤더 정렬·비중첩·소유권 계약 명시, 비재귀 Swift 글꼴 버퍼, `HWPCoreBridge.swift` 누락 필드(`compose`, `masterPages`, `textVertAlign`, `connector`, `trackChanges`, `trackMarkupHidden`) 복원.
+- **채점기 (`ttoryeot-score`)**: 골든 매니페스트 상대경로 우선 매칭 및 유일 basename 대체.
+
 ## 0.3.3 (2026-11-24)
 
 ### 안정성

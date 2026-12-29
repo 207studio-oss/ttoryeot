@@ -21,68 +21,99 @@ HWP/HWPX 바이트
 
 | 크레이트 | 종류 | 책임 |
 |---|---|---|
-| `hwp-model` | 엔진 라이브러리 | 공통 문서 모델, 기하, 정규화, 응답 프레임 |
-| `hwp-hwp5` | 엔진 라이브러리 | HWP5 파서 |
-| `hwp-hwpx` | 엔진 라이브러리 | HWPX 파서와 편집기 |
-| `hwp-hwpml` | 엔진 라이브러리 | HWPML 형식 감지 (파싱은 미지원) |
-| `hwp-core` (패키지 `ttoryeot-hwp-core`) | 엔진 라이브러리 | 형식 감지, 파서 선택, 구조 탐색과 공개 API |
-| `ttoryeot-equation` | 엔진 라이브러리 | 수식 스크립트 해석과 배치 |
-| `ttoryeot-layout` | 엔진 라이브러리 | 글꼴 색인·대체, 쪽 배치와 그리기 명령 |
-| `ttoryeot` | 엔진 라이브러리 | 공개 API, 문서 보기와 krilla PDF 쓰기 |
-| `ttoryeot-cli` | 실행 파일 | 명령줄 인터페이스, 운영체제 글꼴 폴더, `hwp-dump` |
+| `hwp-core` (패키지 `ttoryeot-hwp-core`) | 엔진 라이브러리 | 형식 판별, 파서 선택, 응답 프레임 API |
+| `hwp-model` | 엔진 라이브러리 | 문서 모델, 정규화, 프레임 직렬화 |
+| `hwp-hwp5` | 엔진 라이브러리 | HWP5 읽기 |
+| `hwp-hwpml` | 엔진 라이브러리 | HWPML 읽기, XML 트리 |
+| `hwp-hwpx` | 엔진 라이브러리 | HWPX 읽기, HWPX·HWPML 편집 |
+| `ttoryeot-equation` | 엔진 라이브러리 | 수식 스크립트와 글자 치수에 따른 수식 배치 |
+| `ttoryeot-layout` | 엔진 라이브러리 | 글꼴, 쪽 배치, 장면과 구성 요소 |
+| `ttoryeot` | 엔진 라이브러리 | 변환 API, PDF 쓰기 |
+| `ttoryeot-raster` | 엔진 라이브러리 | PDF 쪽 전체 또는 일부를 PNG로 변환 |
+| `ttoryeot-cli` | OSS 실행 파일 | 명령줄 인터페이스, 운영체제 글꼴 폴더, `hwp-dump` |
 | `ttoryeot-mcp` | 실행 파일 | stdio MCP 서버, 운영체제 글꼴 폴더 |
-| `ttoryeot-ffi` | `staticlib` + 라이브러리 | C ABI, Swift 다리, iOS XCFramework |
+| `ttoryeot-ffi` | `staticlib` + 라이브러리 | C ABI v0, Swift 다리, iOS XCFramework |
 | `ttoryeot-score` | 실행 파일 | 기준/후보 비교, 수치 집계 |
 | `ttoryeot-alloc` | 라이브러리 | 플랫폼 모듈이 함께 쓰는 전역 할당자 |
+| `ttoryeot-extract` | 상용 라이브러리 | JSON v1, Markdown, HWPX 치환, 표 채점 |
+| `ttoryeot-license` | 상용 라이브러리 | 오프라인 토큰 검증과 기능 확인 |
+| `ttoryeot-capi` | 상용 동적·정적 라이브러리와 rlib | C ABI v1, Python 네이티브 SDK |
+| `ttoryeot-server` | 상용 실행 파일 | HTTP API와 오프라인 라이선스 검증 |
+| `ttoryeot-license-issuer` | 사내 전용 실행 파일 | 키 생성, 라이선스 발급과 자체 검증 |
+| `ttoryeot-desktop-core` | 비공개 라이브러리 | 데스크톱 문서 작업, 편집, 주석, 저장 |
+| `ttoryeot-desktop` | 비공개 실행 파일 | macOS·Windows 데스크톱 앱(탭, HWPX 글 고치기, 주석), 운영체제 글꼴 폴더 |
+| `ttoryeot-toss` | 비공개 `cdylib` + 라이브러리, 웹 앱 | 앱인토스 문서 앱, wasm 내보내기, 쪽 그리기 |
 
 ## 모듈 경계
 
-플랫폼 모듈은 `hwp-core`와 `ttoryeot`의 공개 API를 씁니다. 두 라이브러리는 아래 엔진을 조합합니다.
-화살표는 직접 의존하는 방향입니다.
+플랫폼 모듈은 엔진을 쓰고, 엔진은 플랫폼 모듈을 쓰지 않습니다. `hwp-core`와 `ttoryeot`이 기존 공개 API를 내보냅니다.
+`hwp-hwpx`의 편집기는 두 XML 형식을 모두 지원하므로 `hwp-hwpml`도 씁니다. 수식 배치는 글꼴을 직접 찾지 않고
+`ttoryeot-layout`이 구현하는 `Metrics`로 글자 폭과 잉크 영역을 구합니다.
 
 ```text
-hwp-core ──▶ hwp-model, hwp-hwp5, hwp-hwpx, hwp-hwpml
-hwp-hwp5, hwp-hwpx, hwp-hwpml ──▶ hwp-model
+ttoryeot-license-issuer ──▶ ttoryeot-license ◀── ttoryeot-server
+ttoryeot-capi ────────────▶ ttoryeot-extract ◀── ttoryeot-server
+ttoryeot-extract ─────────▶ ttoryeot, hwp-core
 
-ttoryeot ──▶ hwp-core, ttoryeot-layout
-ttoryeot-layout ──▶ hwp-model, ttoryeot-equation
-ttoryeot-equation ──▶ hwp-model
+CLI, MCP, FFI v0, 채점기, 데스크톱, 앱인토스, C ABI v1, 서버 ──▶ ttoryeot
+CLI, MCP, C ABI v1, 서버 ──▶ ttoryeot-raster
+CLI, MCP, FFI v0, C ABI v1, 서버 ──▶ ttoryeot-alloc
 
-ttoryeot-cli, ttoryeot-mcp, ttoryeot-ffi ──▶ ttoryeot-alloc
+ttoryeot ──▶ hwp-core ──▶ hwp-hwp5, hwp-hwpx, hwp-hwpml ──▶ hwp-model
+ttoryeot ──▶ ttoryeot-layout ──▶ ttoryeot-equation ──▶ hwp-model
 ```
 
-수식 엔진은 `Metrics`로 글자 폭과 잉크 상자를 받아 수식의 상대 위치를 계산합니다.
-`ttoryeot-layout`이 글꼴을 고르고 치수를 제공하며, 계산된 결과를 장면에 그립니다.
+엔진과 OSS 플랫폼은 AGPL-3.0-only, 공용 할당자는 MIT OR Apache-2.0을 따릅니다.
+FFI v0와 채점기, 비공개 앱, 상용 크레이트는 모두 `publish = false`입니다.
 
-규칙은 다음과 같습니다.
+- OSS에서 상용으로 향하는 의존과 소스·헤더 참조를 금지합니다. 루트 매니페스트에는 상용 크레이트를 선언하지 않습니다.
+- 상용 크레이트는 `COMMERCIAL-LICENSE.md`를 사용합니다. 상용 간 의존은 `tools/workspace.py`의
+  `COMMERCIAL_EDGES`에 등록한 방향으로만 각 매니페스트의 상대 경로로 연결합니다. 순환과 플랫폼 의존은 금지합니다.
+- 상용 라이브러리에도 엔진과 같은 소스·타깃 제약을 적용합니다. 상용 앱은 공용 할당자도 사용할 수 있습니다.
+- `ttoryeot-raster`는 작업공간 의존이 없습니다. 회색조와 글자를 읽는 채점기, RGBA를 쓰는 데스크톱과 앱인토스는 별도 경로를 씁니다.
 
 - 엔진은 플랫폼 모듈에 의존하지 않습니다. 엔진 크레이트와 `vendor/`만 작업공간 의존으로 둡니다.
 - 엔진은 대상별 의존을 두지 않고, `cfg`는 `test`만 씁니다. `unsafe`, 실행 파일, `staticlib`,
   빌드 스크립트, 내보내는 C 심볼, 전역 할당자, 환경 변수, 운영체제 글꼴 경로도 두지 않습니다.
 - 플랫폼 모듈은 엔진과 `ttoryeot-alloc`에만 의존합니다. 플랫폼 모듈끼리는 의존하지 않습니다.
+  `ttoryeot-desktop/core`는 같은 데스크톱 모듈의 비공개 라이브러리로, 앱에서만 직접 씁니다.
+  앱과 함께 디렉터리 하나로 제외하며 두 크레이트 모두 `publish = false`입니다.
 - `ttoryeot-alloc`은 작업공간의 다른 크레이트에 의존하지 않습니다. 엔진은 이 크레이트를 쓰지 않습니다.
 
 `tools/check-boundaries.py`가 이 규칙을 검사합니다. `tools/test-check-boundaries.sh`는 위반을
 일부러 넣어 검사가 실제로 실패하는지 봅니다. `tools/check-module-removal.sh`는 모듈을 하나씩 지운
-트리가 빌드되는지 봅니다. `hwp-*`와 `ttoryeot*` 디렉터리는 작업공간에 자동으로 들어오므로 새 모듈은 위 표를
-고치지 않아도 같은 규칙을 받습니다.
+트리가 빌드되는지 봅니다. `ttoryeot*` 디렉터리는 작업공간에 자동으로 들어오므로 새 모듈은 위 표를
+갱신하고 상용 모듈은 허용 목록에도 등록합니다.
 
-| 모듈 | 디렉터리 | 지우는 법 |
-|---|---|---|
-| CLI | `ttoryeot-cli/` | 디렉터리를 지우고 `tools/release-local.sh`와 `tools/windows/ttoryeot-setup.nsi`에서 CLI를 뺍니다 |
-| MCP | `ttoryeot-mcp/` | 디렉터리를 지우고 `tools/release-local.sh`와 `tools/windows/ttoryeot-setup.nsi`에서 MCP를 뺍니다 |
-| FFI·iOS | `ttoryeot-ffi/` | 디렉터리를 지웁니다 |
-| 채점기 | `ttoryeot-score/` | 디렉터리를 지웁니다 |
-| 할당자 | `ttoryeot-alloc/` | CLI, MCP, FFI의 등록을 뺀 뒤 디렉터리를 지웁니다 |
+CI는 `.github/workflows/ci.yml`에서 운영체제별로 실행합니다. `main` 푸시는 마지막으로 성공한
+같은 워크플로의 푸시부터 바뀐 크레이트와 그 크레이트를 사용하는 패키지를 검사합니다.
+기준 커밋을 확인할 수 없거나 공용 파일·매니페스트·알 수 없는 경로가 바뀌면 전체 검사를 합니다.
+PR과 수동 실행도 전체 검사입니다. 모듈 경계, 모듈 제거, Linux 대상 작업공간 검사는 항상 실행합니다.
 
-작업공간 의존 선언은 `[workspace.dependencies]`에 남아도 쓰는 크레이트가 없으면 빌드에 영향을 주지
-않습니다. `Cargo.lock`은 다음 빌드 때 저절로 줄어듭니다.
+| 제거할 모듈 | 함께 제거할 의존자 또는 점검할 연동 |
+|---|---|
+| `ttoryeot-cli`, `ttoryeot-mcp` | 각각 독립 제거 가능. 릴리스 대상과 CLI를 쓰는 웹 PDF 비교 점검 |
+| `ttoryeot-ffi`, `ttoryeot-score` | 각각 독립 제거 가능. FFI는 iOS 빌드, 채점기는 Dockerfile 점검 |
+| `ttoryeot-capi`, `ttoryeot-server` | 각각 독립 제거 가능. SDK 통합 시험은 둘 다 필요 |
+| `ttoryeot-license` | 서버와 사내 발급기 |
+| `ttoryeot-extract` | C ABI v1과 서버. fuzz 작업공간은 추출기 디렉터리에 포함 |
+| `ttoryeot-alloc` | CLI, MCP, FFI v0, C ABI v1, 서버 |
+| `ttoryeot-desktop`, `ttoryeot-toss` | 각각 독립 제거 가능. 데스크톱은 내부 core까지 함께 제거 |
+
+### 공개 미러 만들기
+
+1. 별도 복사본에서 `python3 tools/workspace.py`가 출력하는 `PRIVATE_PATHS`를 제외합니다.
+   루트 `Cargo.toml`과 경계 검사 도구는 그대로 둡니다.
+2. 복사본에서 `hstn cargo check --workspace --all-targets`로 불필요한 의존을 뺀 `Cargo.lock`을 만듭니다.
+   미러에는 이 잠금 파일을 커밋해야 `--locked` 검사가 통과합니다.
+3. 미러의 추적 파일에 `tools/check-private.sh --community`를 실행합니다. 이어서
+   `python3 tools/check-boundaries.py`, `tools/test-check-boundaries.sh`, `python3 tools/test_ci.py -f`,
+   `hstn cargo check --workspace --all-targets --locked`로 확인합니다.
 
 `hayro-syntax`는 `flate2`의 `zlib-rs` 기능을 켭니다. PDF 쓰기는 `flate2`를 거치지 않고 `miniz_oxide`를
 직접 부르므로, `hayro`를 함께 빌드해도 PDF 바이트는 그대로입니다.
 
-데스크톱·모바일 앱은 이 저장소에 두지 않습니다. 엔진을 쓰는 앱은 같은 경계 규칙을 따르는
-플랫폼 모듈로 만듭니다.
+Mac·Windows 데스크톱 앱과 상용 모듈은 비공개 저장소에서 관리하며, 이 공개 미러에는 AGPL-3.0-only 엔진·CLI·MCP·FFI·채점기와 MIT/Apache-2.0 공용 크레이트만 포함합니다. iOS 앱은 이 저장소에 없습니다.
 
 ## 파서
 
@@ -104,10 +135,13 @@ ttoryeot-cli, ttoryeot-mcp, ttoryeot-ffi ──▶ ttoryeot-alloc
 ## 글 바꾸기
 
 `hwp_core::hwpx::edit`은 HWPX의 짧은 글 한 군데를 바꿔 HWPX 바이트로 돌려줍니다. 화면도
-플랫폼 코드도 없습니다. MCP `replace_text`와 또렷 데스크톱 앱이 이 함수를 부릅니다. 화면에서 고치는 쪽은 문단 구성
-요소의 글 전체(`content`)와 고친 글을 견줘 바뀐 가운데만 찾을 글로 삼고, `find_text`가 돌려준 앞뒤 글과 문단 머리로
-누른 문단의 그 자리 하나를 골라 `occurrence`로 넘깁니다. 미리 보기는 `edit::Editor`로 문서를 한 번만 읽고
-`Check::Skip`으로 다시 읽어 확인하지 않으며, 저장할 바이트는 `Check::Full`로 만듭니다.
+플랫폼 코드도 없습니다. MCP `replace_text`는 글로 찾아 바꾸고, 화면은 누른 문단의 주소
+(`ParagraphOrigin`)로만 바꿉니다.
+
+화면 편집은 `ttoryeot::inline_edit`의 `apply_at`(저장할 바이트)과 `preview_change`(미리보기)를
+씁니다. 문단 구성 요소의 글 전체(`content`)와 고친 글을 견줘 바뀐 가운데만 그 주소의 문단에서
+바꾸며, 문서를 검색하지 않습니다. 주소가 없거나, 그 주소의 글이 `content`와 다르거나, 바꿀 자리가
+서식 조각 둘에 걸치면 아무것도 바꾸지 않고 까닭을 돌려줍니다. 빈 문단은 주소의 문단을 채웁니다.
 
 1. **찾기** — `find_text`가 구역 XML을 훑어 `hp:t` 하나 안에 이어진 글에서만 일치를 셉니다.
    탭, 줄바꿈 같은 자식 요소가 글을 끊습니다. 일치는 문서 순서로 1번부터 셉니다.
@@ -129,8 +163,17 @@ ttoryeot-cli, ttoryeot-mcp, ttoryeot-ffi ──▶ ttoryeot-alloc
 `ttoryeot::notes`는 사람이 문서에 남긴 댓글의 저장 형식(JSON)과 읽기·쓰기만 맡습니다. 화면도 운영체제
 경로도 없습니다. 어느 폴더에 둘지는 부르는 쪽이 정합니다. 데스크톱 뷰어와 MCP 서버는 서로 의존하지 않고,
 같은 폴더 규칙(`TTORYEOT_NOTES_DIR`, 없으면 운영체제의 앱 데이터 폴더 아래 `Ttoryeot/notes`)으로 같은 파일을
-봅니다. 쓰기는 임시 파일에 쓴 뒤 이름을 바꾸고, 데스크톱은 쓰기 직전에 파일을 다시 읽어 MCP 서버가 해결
-표시한 것을 덮어쓰지 않습니다. 주석마다 문서 바이트의 지문을 남겨 문서가 그 뒤에 바뀌었는지 알립니다.
+봅니다.
+
+쓰는 길은 `notes::update` 하나입니다. 문서마다 있는 잠금 파일(`<키>.lock`)을 `std::fs::File::lock`으로 잡은 채
+읽고, 고치고, 원자적으로 저장하므로 다른 스레드나 프로세스의 변경을 덮어쓰지 않습니다. 잠그지 못하면 오류입니다.
+`notes::load`는 다른 문서의 키, 겹치는 번호, 모든 번호보다 크지 않거나 `u32::MAX`인 `next_id`를 거절하고,
+`update`는 그런 묶음을 저장하지 않습니다. 주석마다 문서 바이트의 지문을 남겨 문서가 그 뒤에 바뀌었는지 알립니다.
+
+파일 쓰기는 `ttoryeot::files`에 모읍니다. 같은 폴더에 `create_new`로 만든 임시 파일에 다 쓰고 동기화한 뒤 이름을
+바꿔 넣고, 실패하면 임시 파일을 지웁니다. `create_new_file`은 있는 파일을 덮지 않고, `replace_file`은 기존 권한을
+유지하며, `replace_file_if_unchanged`는 이름을 바꾸기 직전에 다시 읽은 내용이 다르면 `WouldBlock`을 돌려줍니다.
+앱 알림(`viewer.json`)만 동기화 없이 씁니다.
 
 같은 폴더로 문서 열기도 주고받습니다. 데스크톱 앱은 떠 있는 동안 2초마다 `viewer.json`(시각, 프로세스 번호)을
 고쳐 쓰고, MCP `open_in_viewer`는 그 시각이 6초 안이면 `open/` 폴더에 열기 요청(JSON)을 둡니다. 앱은 요청을
@@ -162,16 +205,17 @@ ttoryeot-cli, ttoryeot-mcp, ttoryeot-ffi ──▶ ttoryeot-alloc
    적습니다. 쪽 배율을 곱한 pt 좌표이고 원점은 `Page`와 같습니다. 그리지 않은 요소와 감춘 머리말,
    글 뒤 개체, 쪽 밖 개체, 자리 없는 컨트롤(문단 왼쪽 바깥의 작은 표식)도 `ink`, `hidden`,
    `behind`로 가려 담습니다. 이름은 문서 모델에서 오며 그린 그림을 읽지 않습니다. 켜지 않으면
-   기록은 하지 않고 PDF 출력은 그대로입니다. `ttoryeot::components`의 `at`, `in_rect`, `path`로
-   점, 영역, 경로를 묻습니다.
+   기록은 하지 않고 PDF 출력은 그대로입니다.
 
 ## 채점기
 
-`ttoryeot-score`는 세 가지 일을 합니다.
+`ttoryeot-score`는 다섯 가지 일을 합니다.
 
 - `opens` — 문서를 열 수 있는지, 어떤 경고가 나오는지 셉니다.
 - `score` — 기준 PDF와 후보 PDF를 72dpi로 래스터화하고 글자를 뽑아 화소·잉크·글자 지표를 냅니다.
 - `need-refs` — 기준 PDF가 없는 문서 목록을 만듭니다.
+- `text-baseline` — 문서 모델의 글과 기준 PDF의 글을 비교합니다.
+- `bench` — 저장소 안 문서의 파싱부터 PDF 래스터화까지 성능을 잽니다.
 
 기준과 후보는 같은 hayro 경로로 처리합니다. 후보 PDF는 메모리에서만 다루고, 결과에는 문서
 이름·원문·그림을 쓰지 않습니다.

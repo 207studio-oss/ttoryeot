@@ -68,7 +68,6 @@ enum Trailer {
     WrongLength,
 }
 
-/// EncryptVersion 0 compact trailer: CRC32 of the plaintext, its u32 length, zero padding.
 fn compact_trailer(consumed: usize, plain: &[u8], align: usize, trailer: Trailer) -> Vec<u8> {
     let mut bytes = crc32fast::hash(plain).to_le_bytes().to_vec();
     bytes.extend_from_slice(&(plain.len() as u32).to_le_bytes());
@@ -83,8 +82,7 @@ fn compact_trailer(consumed: usize, plain: &[u8], align: usize, trailer: Trailer
     bytes
 }
 
-/// EncryptVersion 0 DES stream: optional inner compact trailer, outer footer (marker + CRC32).
-fn encrypt_v0(plain: &[u8], password: &str, compressed: bool, trailer: Trailer) -> Vec<u8> {
+fn encrypt_v0_des(plain: &[u8], password: &str, compressed: bool, trailer: Trailer) -> Vec<u8> {
     let mut payload = if compressed {
         cfbw::compress(plain)
     } else {
@@ -107,8 +105,7 @@ fn encrypt_v0(plain: &[u8], password: &str, compressed: bool, trailer: Trailer) 
     payload
 }
 
-/// EncryptVersion 4 AES stream: optional inner trailer, 16-byte alignment, outer footer.
-fn encrypt_v4(plain: &[u8], password: &str, compressed: bool) -> Vec<u8> {
+fn encrypt_v4_aes(plain: &[u8], password: &str, compressed: bool) -> Vec<u8> {
     let mut payload = if compressed {
         cfbw::compress(plain)
     } else {
@@ -157,8 +154,8 @@ fn v0_streams_with_bins(
     header[32..36].copy_from_slice(&[0, 0, 1, 5]);
     header[36..40].copy_from_slice(&(2u32 | u32::from(compressed)).to_le_bytes());
     header[44..48].copy_from_slice(&0u32.to_le_bytes());
-    // Protected DocInfo starts with a 256-byte prefix inside the first record.
-    let mut properties = vec![0x2f; 256];
+    let protected_prefix_in_first_record = vec![0x2f; 256];
+    let mut properties = protected_prefix_in_first_record;
     properties.extend_from_slice(&(texts.len() as u16).to_le_bytes());
     properties.resize(282, 0);
     let mut info = rec::record(rec::T_DOCUMENT_PROPERTIES, 0, &properties);
@@ -173,19 +170,19 @@ fn v0_streams_with_bins(
         ("FileHeader".into(), header),
         (
             "DocInfo".into(),
-            encrypt_v0(&info, password, compressed, trailer),
+            encrypt_v0_des(&info, password, compressed, trailer),
         ),
     ];
     for (index, text) in texts.iter().enumerate() {
         streams.push((
             format!("BodyText/Section{index}"),
-            encrypt_v0(&body_stream(text), password, compressed, trailer),
+            encrypt_v0_des(&body_stream(text), password, compressed, trailer),
         ));
     }
     for (id, extension) in bins {
         streams.push((
             format!("BinData/BIN{id:04X}.{extension}"),
-            encrypt_v0(b"bin-data", password, true, trailer),
+            encrypt_v0_des(b"bin-data", password, true, trailer),
         ));
     }
     streams
@@ -214,10 +211,13 @@ fn v4_streams(password: &str, compressed: bool, version: u32) -> Vec<(String, Ve
     info.extend(rec::record(17, 0, &[]));
     vec![
         ("FileHeader".into(), header),
-        ("DocInfo".into(), encrypt_v4(&info, password, compressed)),
+        (
+            "DocInfo".into(),
+            encrypt_v4_aes(&info, password, compressed),
+        ),
         (
             "BodyText/Section0".into(),
-            encrypt_v4(&body_stream("ABC"), password, compressed),
+            encrypt_v4_aes(&body_stream("ABC"), password, compressed),
         ),
     ]
 }
@@ -369,7 +369,7 @@ fn unsupported_version_is_rejected_without_a_password() {
     for options in [ParseOptions::default(), with_password(&password)] {
         assert!(matches!(
             parse(&fixture(&password, true, 3), &options),
-            Err(Fatal::UnsupportedEncryptionDetail(detail))
+            Err(Fatal::UnsupportedEncryption(detail))
                 if detail.contains("EncryptVersion 3")
                     && detail.contains("supported: 0 DES, 4 AES")
         ));

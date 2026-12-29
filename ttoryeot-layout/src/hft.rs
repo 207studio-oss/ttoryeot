@@ -48,7 +48,7 @@ impl HftWidths {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct HftIndex {
     latin: HashMap<String, (PathBuf, [String; 4])>,
     loaded: HashMap<PathBuf, Option<usize>>,
@@ -178,8 +178,8 @@ mod tests {
 
     #[test]
     fn info_maps_korean_and_english_names_to_files() {
-        let dir = std::env::temp_dir().join(format!("ttoryeot-hft-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         std::fs::write(dir.join("POPPY.HFT"), sample(512, &[('<', 310)])).unwrap();
         let info = "\u{feff}[Font Definition - Hangul]\r\n명조=HGMJ.HFT,,,,x,1042,Myeongjo\r\n\
                     [Font Definition - Latin]\r\nHCI Poppy=poppy.hft,,,,휴먼컴퓨터,1033,HCI Poppy\r\n";
@@ -194,6 +194,5 @@ mod tests {
             .find("hci poppy", true, false)
             .expect("굵게 없으면 보통 파일");
         assert!((index.advance(id, '<').unwrap() - 0.6055).abs() < 1e-3);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

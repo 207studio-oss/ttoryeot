@@ -65,6 +65,47 @@ impl Arc {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ConnectorPoint {
+    pub point: Point,
+    #[serde(rename = "type")]
+    pub point_type: u16,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Connector {
+    pub kind: String,
+    pub control_points: Vec<ConnectorPoint>,
+    #[serde(rename = "startSubjectIDRef", skip_serializing_if = "Option::is_none")]
+    pub start_subject_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_subject_idx: Option<u32>,
+    #[serde(rename = "endSubjectIDRef", skip_serializing_if = "Option::is_none")]
+    pub end_subject_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_subject_idx: Option<u32>,
+}
+
+impl Connector {
+    pub fn kind_from_code(code: u32) -> String {
+        [
+            "STRAIGHT_NOARROW",
+            "STRAIGHT_ONEWAY",
+            "STRAIGHT_BOTH",
+            "STROKE_NOARROW",
+            "STROKE_ONEWAY",
+            "STROKE_BOTH",
+            "ARC_NOARROW",
+            "ARC_ONEWAY",
+            "ARC_BOTH",
+        ]
+        .get(code as usize)
+        .map_or_else(|| code.to_string(), |name| name.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Shape {
     pub kind: String,
     pub width: HwpUnit,
@@ -91,6 +132,8 @@ pub struct Shape {
     #[serde(skip_serializing_if = "is_top")]
     pub text_vert_align: String,
     pub points: Vec<Point>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connector: Option<Connector>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub segment_types: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -124,6 +167,7 @@ impl Default for Shape {
             text_margins: Margins::default(),
             text_vert_align: "TOP".to_string(),
             points: Vec::new(),
+            connector: None,
             segment_types: Vec::new(),
             arc: None,
             rotation: 0.0,
@@ -135,6 +179,24 @@ impl Default for Shape {
 }
 
 impl Shape {
+    pub fn localize_path(&mut self, origin: Point) {
+        let local = |p: &mut Point| {
+            p[0] -= origin[0];
+            p[1] -= origin[1];
+        };
+        self.points.iter_mut().for_each(local);
+        if let Some(c) = &mut self.connector {
+            for cp in &mut c.control_points {
+                local(&mut cp.point);
+            }
+        }
+        if let Some(arc) = &mut self.arc {
+            for p in [&mut arc.center, &mut arc.axis1, &mut arc.axis2] {
+                local(p);
+            }
+        }
+    }
+
     pub(crate) fn fix_non_finite(&mut self) {
         fix(&mut self.width, 0.0);
         fix(&mut self.height, 0.0);
@@ -145,6 +207,11 @@ impl Shape {
         self.pos.fix_non_finite();
         self.out_margins.fix_non_finite();
         self.text_margins.fix_non_finite();
+        if let Some(connector) = &mut self.connector {
+            for cp in &mut connector.control_points {
+                fix_point(&mut cp.point);
+            }
+        }
         for point in &mut self.points {
             fix_point(point);
         }

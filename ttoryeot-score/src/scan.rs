@@ -1,5 +1,3 @@
-//! PDF 한 벌을 쪽마다 회색조 래스터와 글자열로 바꾼다. 기준 PDF와 후보 PDF가 같은 길을 탄다.
-
 use std::collections::HashSet;
 
 use crate::structure::{Box2, Glyph, Outline, Raw, Structure};
@@ -18,15 +16,13 @@ use hayro::kurbo::{BezPath, Rect};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 
-/// 채점 해상도. 1pt가 1화소다.
 pub const DPI: f32 = 72.0;
-/// hayro는 글리프 변환에 글꼴 단위(1/1000 em)를 곱해 둔다. 글자 크기(pt)는 되돌려 잰다.
 const HAYRO_UNITS_PER_EM: f64 = 1000.0;
+const MAX_PIXELS: u64 = 100_000_000;
 
 pub struct Page {
     pub width: usize,
     pub height: usize,
-    /// 0(검정)…255(흰색) 회색조, 줄 우선.
     pub gray: Vec<u8>,
     pub text: String,
     pub glyphs: usize,
@@ -60,6 +56,7 @@ pub fn scan(bytes: Vec<u8>) -> Result<Vec<Page>, String> {
     };
     let mut pages = Vec::new();
     for page in pdf.pages().iter() {
+        check_raster_size(page.render_dimensions(), scale)?;
         let pixmap = hayro::render(
             page,
             &cache,
@@ -97,14 +94,22 @@ pub fn scan(bytes: Vec<u8>) -> Result<Vec<Page>, String> {
     Ok(pages)
 }
 
+fn check_raster_size((width, height): (f32, f32), scale: f32) -> Result<(), String> {
+    let (width, height) = (width * scale, height * scale);
+    let side = 1.0..f32::from(u16::MAX) + 1.0;
+    if side.contains(&width) && side.contains(&height) && width as u64 * height as u64 <= MAX_PIXELS
+    {
+        Ok(())
+    } else {
+        Err(format!("pdf: page raster {width}x{height} is out of range"))
+    }
+}
+
 fn luminance(red: u8, green: u8, blue: u8) -> u8 {
     let value = 0.299 * f32::from(red) + 0.587 * f32::from(green) + 0.114 * f32::from(blue);
     value.round().clamp(0.0, 255.0) as u8
 }
 
-/// 그리기는 버리고 글자의 유니코드만 모은다.
-/// 같은 쪽의 같은 자리에 같은 글자가 다시 오면 한 번만 센다. 칠하고 긋는 글자(`2 Tr`)는 hayro가
-/// 칠하기와 긋기로 두 번 넘기는데, 화면에는 글자 하나다.
 #[derive(Default)]
 struct TextDevice {
     text: String,
@@ -112,11 +117,9 @@ struct TextDevice {
     unicode_glyphs: usize,
     placed: HashSet<(String, [i64; 2])>,
     raw: Raw,
-    /// 쌓인 오려 내기의 테두리(장치 좌표, 바깥부터 겹친 교집합).
     clips: Vec<Rect>,
 }
 
-/// 잉크로 보이는 칠인가(`metric::INK_BELOW`와 같은 밝기 기준). 무늬 칠은 잉크로 본다.
 fn inked(paint: &Paint<'_>) -> bool {
     match paint {
         Paint::Color(color) => {
@@ -136,13 +139,8 @@ fn bounds(rect: Rect) -> Box2 {
     }
 }
 
-/// 글꼴 단위(1000–2048 em)로 그린 글자 윤곽인가. 한/글은 어떤 글자를 글꼴로 넣지 않고 윤곽 경로로
-/// 그린다(`0.0108 0 0 0.0108 x y cm` 뒤 닫힌 경로들을 `B`로 칠하고 긋는다). 그 획을 괘선으로 세면
-/// 안 되고, 그 글은 PDF에 글자로 남지 않는다. 쪽 좌표(pt)로 그린 선·칠은 배율이 1 안팎이다.
 fn outline_glyph(path: &BezPath, transform: &hayro::kurbo::Affine) -> bool {
-    /// 이보다 작은 배율로 그린 경로를 글꼴 단위로 본다. 10pt 글자는 1000 em에서 0.01, 2048 em에서 0.005다.
     const GLYPH_SCALE: f64 = 0.1;
-    /// 글자 하나의 장치 크기 상한(pt). 큰 글상자·도형을 글자로 보지 않는다.
     const GLYPH_EXTENT: f64 = 100.0;
     let scale = transform.determinant().abs().sqrt();
     if scale >= GLYPH_SCALE {
@@ -152,22 +150,18 @@ fn outline_glyph(path: &BezPath, transform: &hayro::kurbo::Affine) -> bool {
     if size.width() > GLYPH_EXTENT || size.height() > GLYPH_EXTENT {
         return false;
     }
-    // 글자 윤곽은 닫힌 경로다.
     matches!(
         path.elements().last(),
         Some(hayro::kurbo::PathEl::ClosePath)
     )
 }
 
-/// 같은 자리로 보는 거리(pt). 한 번 그린 글자를 다시 그릴 때의 계산 끝수만 흡수한다.
 const SAME_PLACE: f64 = 0.01;
 
-/// 글자로 보는 스텐실 마스크의 높이(pt). 한 줄 글자 높이까지다. 폭은 묶인 글자 수만큼 길 수 있다.
 const GLYPH_MASK_EXTENT: f64 = 36.0;
 
 impl<'a> Device<'a> for TextDevice {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, mode: &DrawMode) {
-        // 윤곽 글자는 색과 상관없이 글이다(어두운 머리행의 흰 글씨). 밝은 색 거르기는 괘선에만 쓴다.
         let outline = outline_glyph(path, &props.transform);
         if !outline && !inked(&props.paint) {
             return;
@@ -183,7 +177,6 @@ impl<'a> Device<'a> for TextDevice {
             return;
         }
         match mode {
-            // 선은 곧은 토막마다 본다(사각 테두리를 한 번에 그어도 네 괘선이다).
             DrawMode::Stroke(_) => {
                 for segment in path.segments() {
                     if let PathSeg::Line(line) = segment {
@@ -235,7 +228,6 @@ impl<'a> Device<'a> for TextDevice {
         }
     }
     fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
-        // hayro는 그림 변환을 화소 단위로 넘긴다(1/폭, 1/높이를 미리 곱함). 그림 전체는 화소 수만큼이다.
         let unit = Rect::new(
             0.0,
             0.0,
@@ -243,7 +235,6 @@ impl<'a> Device<'a> for TextDevice {
             f64::from(image.height()),
         )
         .to_path(0.1);
-        // 오려 낸 그림은 보이는 데까지만 잰다. 한/글은 잘린 그림을 잘린 크기로 넣고, 또렷은 원본을 오려 낸다.
         let place = (props.transform * unit).bounding_box();
         let place = self
             .clips
@@ -252,8 +243,6 @@ impl<'a> Device<'a> for TextDevice {
         if place.area() <= 0.0 {
             return;
         }
-        // 한/글은 기호 글꼴의 글머리표(ㅇ 등)를 글자 크기 스텐실 마스크로 찍는다. 또렷은 같은 기호를 글자로
-        // 그리므로 그림으로 견주지 않는다(화소 비교에는 남는다).
         if matches!(image, Image::Stencil(_)) && place.height() <= GLYPH_MASK_EXTENT {
             return;
         }
@@ -269,14 +258,18 @@ impl<'a> Device<'a> for TextDevice {
 mod tests {
     use super::*;
 
-    /// 표준 글꼴(Helvetica) 한 쪽짜리 PDF. `content`는 쪽 내용 흐름이다.
     fn pdf(content: &str) -> Vec<u8> {
+        sized_pdf("0 0 100 100", content)
+    }
+
+    fn sized_pdf(media_box: &str, content: &str) -> Vec<u8> {
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
-             /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
-                .to_string(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [{media_box}] \
+                 /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+            ),
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
             format!(
                 "<< /Length {} >>\nstream\n{content}\nendstream",
@@ -305,6 +298,18 @@ mod tests {
     }
 
     #[test]
+    fn oversized_or_degenerate_page_is_an_error() {
+        for media_box in ["0 0 20000 20000", "0 0 70000 10"] {
+            let error = scan(sized_pdf(media_box, "")).err();
+            assert!(
+                error.as_ref().is_some_and(|error| error.contains("range")),
+                "{media_box}: {error:?}"
+            );
+        }
+        assert_eq!(scan(sized_pdf("0 0 1 3000", "")).unwrap()[0].height, 3000);
+    }
+
+    #[test]
     fn fill_and_stroke_text_counts_once() {
         let pages = scan(pdf("BT /F1 12 Tf 10 50 Td 2 Tr (AB) Tj ET")).expect("scan");
         assert_eq!(pages[0].text, "AB");
@@ -320,7 +325,6 @@ mod tests {
         assert_eq!(pages[0].text, "AA");
     }
 
-    /// 한/글이 글자를 윤곽으로 그리는 꼴: 글꼴 단위 배율 아래 닫힌 경로를 칠하고 긋는다.
     #[test]
     fn outline_glyph_strokes_are_not_rules() {
         let pages = scan(pdf("0 0 0 RG 0 0 0 rg q 0.01 0 0 0.01 10 50 cm \
@@ -335,7 +339,6 @@ mod tests {
         assert_eq!(structure.outline_glyphs.len(), 1);
     }
 
-    /// 어두운 칸 위 흰 글씨도 윤곽으로 그리면 글자다. 그 자리의 다른 쪽 글자를 가려야 한다.
     #[test]
     fn white_outline_glyph_is_still_a_glyph() {
         let pages = scan(pdf("1 1 1 RG 1 1 1 rg q 0.01 0 0 0.01 10 50 cm \

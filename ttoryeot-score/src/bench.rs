@@ -1,6 +1,3 @@
-//! 성능 기준선: 저장소 안의 합성·공개 문서를 정해진 횟수만큼 파싱·배치·PDF 쓰기·래스터화해
-//! 쪽/초와 최대 작업 집합을 잰다. 실제 말뭉치는 쓰지 않는다.
-
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -8,11 +5,9 @@ use serde::Serialize;
 
 #[derive(Serialize)]
 struct Report {
-    /// 작업 트리 기준 상대 경로. 저장소 밖 경로는 싣지 않는다.
     document: String,
     runs: usize,
     warmup: usize,
-    /// 회차 평균 쪽 수. 회차마다 쪽 수가 다를 수 있어 소수점이 붙을 수 있다.
     pages_per_run: f64,
     total_pages: usize,
     seconds: f64,
@@ -36,7 +31,6 @@ struct Summary {
     median_pages_per_second: f64,
 }
 
-/// `runs`번(예열 `warmup`번 제외) 파싱부터 PDF 래스터화까지 돌려 결과를 JSON으로 찍는다.
 pub fn run(
     document: &Path,
     font_paths: &str,
@@ -94,7 +88,6 @@ pub fn run(
     Ok(())
 }
 
-/// 회차마다 잰 (쪽, 초)를 모아 전체와 회차별 비율을 낸다. 회차 쪽 수가 달라도 서로 맞는다.
 fn summarize(measurements: &[Measurement]) -> Summary {
     let total_pages: usize = measurements.iter().map(|run| run.pages).sum();
     let total_seconds: f64 = measurements.iter().map(|run| run.seconds).sum();
@@ -117,15 +110,12 @@ fn summarize(measurements: &[Measurement]) -> Summary {
     }
 }
 
-/// `cwd`에서 위로 올라가며 처음 만난 `.git`이 있는 디렉터리(작업 트리 루트)를 찾는다.
 fn work_tree_root(start: &Path) -> Option<&Path> {
     start
         .ancestors()
         .find(|directory| directory.join(".git").exists())
 }
 
-/// `current`에서 부른 상대 `document`를 절대 경로로 풀고, JSON에 실을 작업 트리 상대 이름을 낸다.
-/// 읽을 때는 cwd와 무관한 절대 경로를 쓴다.
 fn resolve_document(
     current: &Path,
     root: &Path,
@@ -141,7 +131,6 @@ fn resolve_document(
     Ok((path, label))
 }
 
-/// 절대 문서 경로를 작업 트리 기준 상대 경로로 바꾼다. 저장소 밖 경로는 이름도 싣지 않고 거부한다.
 fn document_label(root: &Path, document: &Path) -> Result<String, String> {
     let relative = document.strip_prefix(root).map_err(|_| {
         "--document must be inside the current git work tree; pass a repository document"
@@ -158,7 +147,6 @@ fn document_label(root: &Path, document: &Path) -> Result<String, String> {
     Ok(label)
 }
 
-/// 한 번의 채점 후보 쪽 작업: 파싱, 배치, PDF 쓰기, PDF 래스터화. 쪽 수를 돌려준다.
 fn measure_once(
     bytes: &[u8],
     options: &hwp_core::ParseOptions,
@@ -180,8 +168,6 @@ fn round_to(value: f64, scale: f64) -> f64 {
     (value * scale).round() / scale
 }
 
-/// 프로세스가 시작한 뒤 지금까지 쓴 최고 실제 메모리(작업 집합). 글꼴 색인·예열·첫 렌더가
-/// 모두 포함되며, 타이밍 구간만의 값이 아니다. 운영체제가 지원하지 않으면 `None`.
 #[cfg(windows)]
 fn peak_memory_bytes() -> Option<u64> {
     use windows_sys::Win32::System::ProcessStatus::{
@@ -206,7 +192,6 @@ fn peak_memory_bytes() -> Option<u64> {
     }
     // SAFETY: the successful call above initialized `usage`.
     let max_rss = u64::try_from(unsafe { usage.assume_init() }.ru_maxrss).ok()?;
-    // Linux reports kilobytes; macOS reports bytes.
     Some(if cfg!(any(target_os = "macos", target_os = "ios")) {
         max_rss
     } else {
@@ -293,8 +278,6 @@ mod tests {
 
     #[test]
     fn relative_document_resolves_from_the_invocation_directory() {
-        // 하위 디렉터리에서 부른 `../...` 경로는 그 디렉터리 기준으로 풀려야 하고,
-        // 읽을 때는 작업 트리 상대 이름이 아니라 절대 경로를 써야 한다.
         let root = TempDir::new("resolve");
         fs::create_dir(root.path().join(".git")).unwrap();
         let subdir = root.path().join("ttoryeot-score");
@@ -332,7 +315,6 @@ mod tests {
 
     #[test]
     fn each_run_uses_its_own_page_count() {
-        // 마지막 회차(4쪽)를 모든 회차에 쓰면 중앙값이 3.0, 전체가 2.667이 되어 틀린다.
         let summary = summarize(&[measurement(2, 1.0), measurement(4, 2.0)]);
         assert_eq!(summary.pages_per_run, 3.0);
         assert_eq!(summary.total_pages, 6);
@@ -343,7 +325,6 @@ mod tests {
 
     #[test]
     fn pages_per_run_keeps_the_fractional_average() {
-        // 정수 나눗셈이면 5 / 2 = 2로 잘린다. 평균은 2.5여야 한다.
         let summary = summarize(&[measurement(2, 1.0), measurement(3, 1.0)]);
         assert_eq!(summary.pages_per_run, 2.5);
         assert_eq!(summary.total_pages, 5);

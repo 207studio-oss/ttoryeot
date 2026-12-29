@@ -1,10 +1,9 @@
-//! 골든셋 읽기: 문서 목록과 한/글 기준 PDF 목록.
-
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
@@ -30,22 +29,33 @@ impl Kind {
     }
 }
 
-/// `dir` 아래의 .hwp·.hwpx 파일을 경로 순으로 모은다.
-pub fn documents(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut found = Vec::new();
-    let mut pending = vec![dir.to_path_buf()];
+pub fn documents(dir: &Path) -> io::Result<BTreeMap<PathBuf, Kind>> {
+    let mut found = BTreeMap::new();
+    visit_files(dir, |path| {
+        if let Some(kind) = Kind::of(&path) {
+            found.insert(path.canonicalize()?, kind);
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+fn visit_files(dir: &Path, mut visit: impl FnMut(PathBuf) -> io::Result<()>) -> io::Result<()> {
+    let mut visited = HashSet::from([dir.canonicalize()?]);
+    let mut pending = vec![dir.to_owned()];
     while let Some(next) = pending.pop() {
         for entry in fs::read_dir(&next)? {
             let path = entry?.path();
             if path.is_dir() {
-                pending.push(path);
-            } else if Kind::of(&path).is_some() {
-                found.push(path);
+                if visited.insert(path.canonicalize()?) {
+                    pending.push(path);
+                }
+            } else {
+                visit(path)?;
             }
         }
     }
-    found.sort();
-    Ok(found)
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -60,31 +70,23 @@ struct ManifestDoc {
     reference_source: Option<String>,
 }
 
-/// 기준 PDF가 있는 문서 하나.
 pub struct Reference {
     pub document: PathBuf,
     pub pdf: PathBuf,
     pub kind: Kind,
-    /// 기준 PDF를 만든 곳. 목록에 따로 적히지 않았으면 기본 출처다.
     pub source: String,
-    /// 문서가 처음 나온 목록의 이름표(`--manifest`의 `이름=경로`).
     pub set: String,
 }
 
 pub const DEFAULT_SOURCE: &str = "manifest-default";
 pub const DEFAULT_SET: &str = "manifest";
 
-/// 목록마다 몇 개를 새로 더했고 몇 개는 앞 목록의 기준 PDF를 바꿨는지.
 pub struct SetCount {
     pub set: String,
     pub added: usize,
     pub replaced: usize,
 }
 
-/// `spec`은 경로 구분자(Windows `;`)로 이은 `[이름=]목록 경로`들이다. 앞 목록부터 읽는다.
-/// 뒤 목록에 이미 나온 문서가 또 있으면 그 기준 PDF와 출처만 바꾸고 자리와 이름표는 둔다(다시 만든 기준 PDF).
-/// `.json`은 `docs[].input/reference/reference_source` manifest로 문서는 `documents_dir`, PDF는 manifest 옆에서 파일 이름으로 찾는다.
-/// 그 밖은 탭으로 나눈 `pdf 상대경로, 문서 상대경로[, 쪽 수[, 출처]]` 줄 목록으로 PDF는 목록 폴더 기준, 문서는 `documents_dir`에서 파일 이름으로 찾는다.
 pub fn references(
     spec: &str,
     documents_dir: &Path,
@@ -133,29 +135,50 @@ pub fn references(
     Ok((out, counts))
 }
 
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fnv1a(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+pub fn digest(references: &[Reference]) -> Result<String, String> {
+    let mut hash = FNV_OFFSET;
+    for reference in references {
+        let pdf =
+            fs::read(&reference.pdf).map_err(|error| format!("read pdf: {}", error.kind()))?;
+        for path in [&reference.document, &reference.pdf] {
+            let name = path.file_name().unwrap_or_default().as_encoded_bytes();
+            hash = fnv1a(fnv1a(hash, name), &[0]);
+        }
+        hash = fnv1a(hash, &(pdf.len() as u64).to_le_bytes());
+        hash = fnv1a(hash, &fnv1a(FNV_OFFSET, &pdf).to_le_bytes());
+    }
+    Ok(format!("{hash:016x}"))
+}
+
 fn json_entries(manifest: &Path, documents_dir: &Path) -> Result<Vec<Reference>, String> {
     let text = fs::read_to_string(manifest).map_err(|error| format!("manifest: {error}"))?;
     let parsed: Manifest =
         serde_json::from_str(&text).map_err(|error| format!("manifest: {error}"))?;
-    let pdf_dir = manifest.parent().unwrap_or(Path::new("."));
+    let mut documents = Paths::new(documents_dir);
+    let mut pdfs = Paths::new(manifest.parent().unwrap_or(Path::new(".")));
     parsed
         .docs
         .into_iter()
         .enumerate()
         .map(|(index, doc)| {
-            entry(
-                documents_dir.join(file_name(&doc.input)),
-                pdf_dir.join(file_name(&doc.reference)),
-                doc.reference_source,
-            )
-            .map_err(|error| format!("manifest doc #{index}: {error}"))
+            entry(&mut documents, &mut pdfs, doc)
+                .map_err(|error| format!("manifest doc #{index}: {error}"))
         })
         .collect()
 }
 
 fn tab_entries(list: &Path, documents_dir: &Path) -> Result<Vec<Reference>, String> {
     let text = fs::read_to_string(list).map_err(|error| format!("list: {error}"))?;
-    let pdf_dir = list.parent().unwrap_or(Path::new("."));
+    let mut documents = Paths::new(documents_dir);
+    let mut pdfs = Paths::new(list.parent().unwrap_or(Path::new(".")));
     text.trim_start_matches('\u{feff}')
         .lines()
         .enumerate()
@@ -167,31 +190,105 @@ fn tab_entries(list: &Path, documents_dir: &Path) -> Result<Vec<Reference>, Stri
             };
             let source = rest.get(1).filter(|text| !text.is_empty());
             entry(
-                documents_dir.join(file_name(document)),
-                pdf_dir.join(pdf),
-                source.map(|text| text.to_string()),
+                &mut documents,
+                &mut pdfs,
+                ManifestDoc {
+                    input: document.to_string(),
+                    reference: pdf.to_string(),
+                    reference_source: source.map(|text| text.to_string()),
+                },
             )
             .map_err(|error| format!("list line {}: {error}", number + 1))
         })
         .collect()
 }
 
-fn entry(document: PathBuf, pdf: PathBuf, source: Option<String>) -> Result<Reference, String> {
+fn entry(documents: &mut Paths, pdfs: &mut Paths, doc: ManifestDoc) -> Result<Reference, String> {
+    let document = documents.resolve(&doc.input)?;
+    let pdf = pdfs.resolve(&doc.reference)?;
     let kind = Kind::of(&document).ok_or("not hwp/hwpx")?;
-    if !document.is_file() || !pdf.is_file() {
-        return Err("document or pdf missing".to_string());
-    }
+    let document = document
+        .canonicalize()
+        .map_err(|error| format!("document: {}", error.kind()))?;
     Ok(Reference {
         document,
         pdf,
         kind,
-        source: source.unwrap_or_else(|| DEFAULT_SOURCE.to_string()),
+        source: doc
+            .reference_source
+            .unwrap_or_else(|| DEFAULT_SOURCE.to_string()),
         set: DEFAULT_SET.to_string(),
     })
 }
 
-fn file_name(path: &str) -> &str {
-    path.rsplit(['/', '\\']).next().unwrap_or(path)
+struct Paths<'a> {
+    root: &'a Path,
+    by_name: HashMap<OsString, Option<PathBuf>>,
+    requested: HashMap<PathBuf, PathBuf>,
+}
+
+impl<'a> Paths<'a> {
+    fn new(root: &'a Path) -> Self {
+        let root = if root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            root
+        };
+        Self {
+            root,
+            by_name: HashMap::new(),
+            requested: HashMap::new(),
+        }
+    }
+
+    fn resolve(&mut self, raw: &str) -> Result<PathBuf, String> {
+        let relative = PathBuf::from(raw.replace('\\', "/"));
+        let path = self.find(&relative)?;
+        if let Some(previous) = self.requested.insert(path.clone(), relative.clone())
+            && previous != relative
+        {
+            return Err("ambiguous basename".to_string());
+        }
+        Ok(path)
+    }
+
+    fn find(&mut self, relative: &Path) -> Result<PathBuf, String> {
+        if relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            let path = self.root.join(relative);
+            if path.is_file() {
+                return Ok(path);
+            }
+            if let Some(prefix) = self.root.file_name()
+                && let Ok(rest) = relative.strip_prefix(prefix)
+                && self.root.join(rest).is_file()
+            {
+                return Ok(self.root.join(rest));
+            }
+        }
+        let name = relative.file_name().ok_or("document or pdf missing")?;
+        if self.by_name.is_empty() {
+            visit_files(self.root, |file| {
+                if let Some(name) = file.file_name()
+                    && file.is_file()
+                {
+                    self.by_name
+                        .entry(name.to_owned())
+                        .and_modify(|p| *p = None)
+                        .or_insert(Some(file));
+                }
+                Ok(())
+            })
+            .map_err(|error| error.to_string())?;
+        }
+        self.by_name
+            .get(name)
+            .ok_or("document or pdf missing")?
+            .clone()
+            .ok_or_else(|| "ambiguous basename".to_string())
+    }
 }
 
 #[cfg(test)]
@@ -291,6 +388,52 @@ mod tests {
     }
 
     #[test]
+    fn same_named_documents_keep_separate_pdfs_across_lists() {
+        let dir = scratch("nested");
+        let files = dir.join("files").canonicalize().unwrap();
+        fs::create_dir(files.join("sub")).unwrap();
+        fs::write(files.join("sub/a.hwp"), b"").unwrap();
+        fs::create_dir(dir.join("json/sub")).unwrap();
+        let manifest = dir.join("json/manifest.json");
+        fs::write(
+            &manifest,
+            r#"{"docs": [
+                {"input": "a.hwp", "reference": "a.pdf"},
+                {"input": "sub\\a.hwp", "reference": "sub/a.pdf"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(references(&manifest.to_string_lossy(), &files).is_err());
+        fs::write(dir.join("json/sub/a.pdf"), b"nested").unwrap();
+        let (refs, _) = references(&manifest.to_string_lossy(), &files).unwrap();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].document, files.join("a.hwp"));
+        assert_eq!(refs[1].document, files.join("sub/a.hwp"));
+        fs::write(&refs[0].pdf, b"root").unwrap();
+        assert_eq!(fs::read(&refs[1].pdf).unwrap(), b"nested");
+        let list = dir.join("tab/list.txt");
+        fs::write(&list, "pdfs/a.pdf\tfiles/sub/a.hwp\n").unwrap();
+        let (refs, _) = references(&spec(&[manifest, list]), &files).unwrap();
+        assert_eq!(fs::read(&refs[0].pdf).unwrap(), b"root");
+        assert_eq!(refs[1].pdf, dir.join("tab/pdfs/a.pdf"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_basename_cannot_replace_a_missing_relative_path() {
+        let dir = scratch("ambiguous");
+        let files = dir.join("files");
+        fs::create_dir(files.join("sub")).unwrap();
+        fs::write(files.join("sub/a.hwp"), b"").unwrap();
+        let manifest = dir.join("json/manifest.json");
+        let error = references(&manifest.to_string_lossy(), &files)
+            .err()
+            .unwrap();
+        assert_eq!(error, "manifest: manifest doc #0: ambiguous basename");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn unlabeled_json_manifest_keeps_the_default_set_and_source() {
         let dir = scratch("plain");
         let manifest = dir.join("json/manifest.json");
@@ -298,6 +441,26 @@ mod tests {
         assert_eq!(references.len(), 2);
         assert_eq!(references[0].set, DEFAULT_SET);
         assert_eq!(references[0].source, DEFAULT_SOURCE);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_symlink_loop_lists_each_file_once() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("loop");
+        let files = dir.join("files");
+        fs::create_dir(files.join("sub")).unwrap();
+        fs::write(files.join("sub/d.hwp"), b"").unwrap();
+        symlink(&files, files.join("sub/back")).unwrap();
+        symlink(files.join("sub"), files.join("again")).unwrap();
+        symlink(files.join("a.hwp"), files.join("sub/alias.hwp")).unwrap();
+        let listed: Vec<PathBuf> = documents(&files).unwrap().into_keys().collect();
+        let canonical = files.canonicalize().unwrap();
+        assert_eq!(
+            listed,
+            ["a.hwp", "b.hwpx", "c.hwp", "sub/d.hwp"].map(|name| canonical.join(name))
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

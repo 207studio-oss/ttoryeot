@@ -626,3 +626,131 @@ fn eqedit_fields_and_size_clamp() {
         None
     );
 }
+
+#[test]
+fn binary_connector_keeps_typed_route_and_bindings() {
+    let mut line: Vec<_> = [0i32, 60, 80, 0]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+    line.extend(
+        [4u32, 500, 1, 600, 2, 3]
+            .into_iter()
+            .flat_map(u32::to_le_bytes),
+    );
+    for (x, y, kind) in [(0i32, 60i32, 3u16), (20, 60, 5), (80, 0, 26)] {
+        line.extend(x.to_le_bytes());
+        line.extend(y.to_le_bytes());
+        line.extend(kind.to_le_bytes());
+    }
+    let parse_line = |id, data| {
+        let mut tail = vec![0; 8];
+        tail.extend(((1u32 << 16) | (1 << 31) | 1).to_le_bytes());
+        tail.push(0);
+        let component = record(
+            76,
+            2,
+            component(
+                id,
+                translation_matrix(10.0, 25.0),
+                (80, 60),
+                (80, 60),
+                &[],
+                &tail,
+            ),
+            vec![record(78, 3, data, vec![])],
+        );
+        shape_of(run(
+            &gso(common(0, 80, 60), component),
+            &Document::default(),
+            &mut Section::default(),
+            &mut ParseState::default(),
+        ))
+    };
+    let id = u32::from_le_bytes(*b"loc$");
+    let shape = parse_line(id, line.clone());
+    assert_eq!(shape.points, [[10.0, 85.0], [90.0, 25.0]]);
+    assert!(shape.arrow_end.unwrap().fill);
+    let route = shape.connector.unwrap();
+    assert_eq!(route.kind, "STROKE_ONEWAY");
+    assert_eq!(
+        (route.start_subject_id, route.end_subject_idx),
+        (Some(500), Some(2))
+    );
+    assert_eq!(route.control_points[1].point, [30.0, 85.0]);
+    assert_eq!(route.control_points[2].point_type, 26);
+    assert!(parse_line(u32::from_le_bytes(*b"nil$"), line.clone())
+        .connector
+        .is_none());
+    line[36..40].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(parse_line(id, line)
+        .connector
+        .unwrap()
+        .control_points
+        .is_empty());
+}
+
+#[test]
+fn binary_resize_and_rotated_group_preserve_layout_geometry() {
+    let child = record(
+        76,
+        3,
+        component(
+            2,
+            [0.0, -1.0, 90.0, 1.0, 0.0, 10.0],
+            (80, 60),
+            (80, 60),
+            &[],
+            &[],
+        ),
+        vec![record(79, 4, vec![20], vec![])],
+    );
+    let picture = record(
+        76,
+        3,
+        component(
+            3,
+            [-1.0, 0.0, 80.0, 0.0, 1.0, 0.0],
+            (80, 60),
+            (80, 60),
+            &[],
+            &[],
+        ),
+        vec![record(85, 4, picture_data(1, (80, 60), &[]), vec![])],
+    );
+    let group = record(
+        76,
+        2,
+        component(
+            1,
+            identity_matrix(),
+            (100, 100),
+            (80, 100),
+            &[
+                ([0.8, 0.0, 0.0, 0.0, 1.0, 0.0], identity_matrix()),
+                ([0.5, 0.0, 0.0, 0.0, 0.5, 0.0], identity_matrix()),
+            ],
+            &[],
+        ),
+        vec![child, picture],
+    );
+    let shape = shape_of(run(
+        &gso(common(0, 40, 50), group),
+        &Document::default(),
+        &mut Section::default(),
+        &mut ParseState::default().with_max_bin(1),
+    ));
+    assert_eq!([shape.width, shape.height], [40.0, 50.0]);
+    assert_eq!(shape.children[0].frame, [[30.0, 10.0], [60.0, 80.0]]);
+    assert_eq!(
+        shape.children[0].transform,
+        Some([0.0, 1.0, -1.0, 0.0, 90.0, 10.0])
+    );
+    assert_eq!(
+        shape.children[1].transform,
+        Some([-1.0, 0.0, 0.0, 1.0, 80.0, 0.0])
+    );
+    assert!(
+        matches!(&*shape.children[0].item,RunItem::Shape(s) if s.width == 80.0 && s.height == 60.0 && s.round_ratio == 20.0)
+    );
+}

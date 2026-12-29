@@ -30,13 +30,13 @@ fn golden_text() {
 
     let reference_path = target.join("ref.jsonl");
     let hash_path = target.join("ref.hash");
-    let hash = corpus_hash(&files);
+    let reference = root.join("tools/hwp_golden/reference.py");
+    let hash = reference_key(&root.join("tools/hwp_golden"), &files);
     let cached = fs::read_to_string(&hash_path)
         .map(|value| value.trim() == hash)
         .unwrap_or(false)
         && reference_path.is_file();
     if !cached {
-        let reference = root.join("tools/hwp_golden/reference.py");
         let output = Command::new("python3")
             .arg(&reference)
             .args(&files)
@@ -82,6 +82,23 @@ fn golden_text() {
     check_per_document(&baseline, &per_path, &text_allow);
     println!("rust: {rust_summary}");
     println!("swift baseline: pass");
+}
+
+#[test]
+fn reference_cache_key_follows_the_generator_and_its_requirements() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("golden-reference-key");
+    fs::create_dir_all(&dir).unwrap();
+    let corpus = [dir.join("sample.hwp")];
+    fs::write(&corpus[0], "corpus").unwrap();
+    fs::write(dir.join("reference.py"), "first").unwrap();
+    fs::write(dir.join("requirements.txt"), "olefile>=0.47").unwrap();
+    let original = reference_key(&dir, &corpus);
+    fs::write(dir.join("reference.py"), "second").unwrap();
+    let edited = reference_key(&dir, &corpus);
+    assert_ne!(edited, original);
+    fs::write(dir.join("requirements.txt"), "olefile>=0.48").unwrap();
+    assert_ne!(reference_key(&dir, &corpus), edited);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -210,7 +227,16 @@ fn is_hwp(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn corpus_hash(files: &[PathBuf]) -> String {
+fn reference_key(tools: &Path, corpus: &[PathBuf]) -> String {
+    let inputs: Vec<PathBuf> = ["reference.py", "requirements.txt"]
+        .map(|name| tools.join(name))
+        .into_iter()
+        .chain(corpus.iter().cloned())
+        .collect();
+    content_hash(&inputs)
+}
+
+fn content_hash(files: &[PathBuf]) -> String {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for path in files {
         let name = path
@@ -219,7 +245,7 @@ fn corpus_hash(files: &[PathBuf]) -> String {
             .unwrap_or_default();
         for byte in name
             .bytes()
-            .chain(fs::read(path).expect("read corpus file"))
+            .chain(fs::read(path).expect("read cache input"))
         {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);

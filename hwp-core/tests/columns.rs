@@ -31,7 +31,7 @@ fn paragraph(level: u16, columns: Option<&[u8]>) -> Vec<u8> {
 fn hwp5(section: &[u8]) -> Document {
     let mut header = vec![0; 40];
     header[..17].copy_from_slice(b"HWP Document File");
-    header[32..36].copy_from_slice(&[5, 0, 5, 0]);
+    header[32..36].copy_from_slice(&[0, 5, 0, 5]);
     let bytes = cfbw::build(&[
         ("FileHeader".to_string(), header),
         ("DocInfo".to_string(), rec::document_properties(1)),

@@ -1,12 +1,3 @@
-//! 앱처럼 `ttoryeot_render`를 한 번 불러 최대 메모리와 시간을 JSON 한 줄로 찍는다.
-//!
-//! ffi_mem <문서> <글꼴 a.ttf:b.ttc> <mapped|read> [pdf 출력]
-//! - `mapped`는 Swift `Data(contentsOf:options: .alwaysMapped)`처럼 글꼴 파일을 읽기 전용으로 매핑한다.
-//! - `read`는 `Data(contentsOf:)`처럼 글꼴을 통째로 읽는다.
-//! - `mb_caller`는 부르기 직전 phys_footprint, `mb_peak`는 프로세스 일생 최대 phys_footprint(MB)이다.
-//! - `FFI_MEM_CALLS=n`이면 한 프로세스에서 n번 불러 앱이 문서를 여러 개 여는 것처럼 잰다.
-//!   `mb_after`는 결과를 놓은 뒤 phys_footprint로, 부를수록 늘면 렌더 사이에 남는 메모리가 있다.
-
 #[cfg(not(target_os = "macos"))]
 fn main() {
     eprintln!("ffi_mem needs macOS phys_footprint");

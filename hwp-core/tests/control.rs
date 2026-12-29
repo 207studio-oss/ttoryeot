@@ -1,6 +1,7 @@
 use hwp_core::hwp5::control::{parse_control, ParseContext, ParseState};
 use hwp_core::hwp5::record::Record;
-use hwp_core::model::{Document, Margins, RunItem, Section};
+use hwp_core::model::{Document, Margins, Paragraph, Run, RunItem, Section};
+use hwp_core::num::resolve_heads;
 use hwp_core::Warning;
 
 fn u16_bytes(value: u16) -> [u8; 2] {
@@ -391,6 +392,7 @@ fn footnote_shape_and_seq() {
 fn header_footer_applies() {
     let mut section = Section::default();
     let mut state = ParseState::default();
+    let mut items = Vec::new();
     for (attr, applies, style) in [
         (0u32, "BOTH", 1u8),
         (1, "EVEN", 2),
@@ -402,7 +404,8 @@ fn header_footer_applies() {
             &u32_bytes(attr),
             vec![list_header(0, &[], vec![paragraph(style)])],
         );
-        match run(&head, &mut section, &mut state) {
+        let item = run(&head, &mut section, &mut state);
+        match &item {
             Some(RunItem::Header {
                 paragraphs,
                 applies: got,
@@ -412,8 +415,7 @@ fn header_footer_applies() {
             }
             other => panic!("expected header, got {other:?}"),
         }
-        assert_eq!(section.header.len(), 1);
-        assert_eq!(section.header[0].style_id, 1);
+        items.extend(item);
     }
 
     let foot = control(
@@ -421,7 +423,8 @@ fn header_footer_applies() {
         &u32_bytes(2),
         vec![list_header(0, &[], vec![paragraph(8)])],
     );
-    match run(&foot, &mut section, &mut state) {
+    let item = run(&foot, &mut section, &mut state);
+    match &item {
         Some(RunItem::Footer {
             paragraphs,
             applies,
@@ -431,6 +434,22 @@ fn header_footer_applies() {
         }
         other => panic!("expected footer, got {other:?}"),
     }
+    items.extend(item);
+    section.paragraphs = vec![Paragraph {
+        runs: vec![Run {
+            items,
+            ..Run::default()
+        }],
+        ..Paragraph::default()
+    }];
+    let mut document = Document {
+        sections: vec![section],
+        ..Document::default()
+    };
+    resolve_heads(&mut document);
+    let section = &document.sections[0];
+    assert_eq!(section.header.len(), 1);
+    assert_eq!(section.header[0].style_id, 1);
     assert_eq!(section.footer.len(), 1);
     assert_eq!(section.footer[0].style_id, 8);
 }
@@ -545,4 +564,34 @@ fn compose_control_keeps_text_and_frame() {
         }
         other => panic!("expected compose, got {other:?}"),
     }
+}
+
+#[test]
+fn binary_table_keeps_zone_under_individual_cell_style() {
+    let mut raw = table(0, 2, 3, 2);
+    for v in [1u16, 0, 1, 1, 2, 13] {
+        raw.data.extend(v.to_le_bytes());
+    }
+    let cell = list_header(
+        0,
+        &cell_body([1, 0, 1, 1], [2884, 2797], [0; 4], 12),
+        vec![paragraph(0)],
+    );
+    let parsed = table_of(run(
+        &table_control(vec![raw, cell]),
+        &mut Section::default(),
+        &mut ParseState::default(),
+    ));
+    let zone = &parsed.cell_zones[0];
+    assert_eq!(
+        (
+            zone.start_row,
+            zone.start_col,
+            zone.end_row,
+            zone.end_col,
+            zone.border_fill_id
+        ),
+        (0, 1, 1, 2, 13)
+    );
+    assert_eq!(parsed.cells[0].border_fill_id, 12);
 }

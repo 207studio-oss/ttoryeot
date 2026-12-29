@@ -3,7 +3,7 @@ name = "ttoryeot-ffi"
 version.workspace = true
 edition = "2024"
 rust-version.workspace = true
-license.workspace = true
+license = "AGPL-3.0-only"
 repository.workspace = true
 publish = false
 description = "또렷 PDF 렌더러의 C 인터페이스"
@@ -13,9 +13,9 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 hwp-core.workspace = true
+serde_json = "1"
 ttoryeot.workspace = true
 ttoryeot-alloc.workspace = true
-serde_json = "1"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 libc = "0.2"

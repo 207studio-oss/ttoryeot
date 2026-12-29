@@ -37,11 +37,17 @@ pub fn picture_data(data: Vec<u8>, name: &str, id: &str, warnings: &mut Vec<Warn
         Format::Wmf => extract_wmf(&data),
         Format::Emf => extract_emf(&data),
     }
-    .and_then(|dib| dib.map(Dib::into_bmp).transpose());
-    let reason = match result {
-        Ok(Some(bmp)) => return bmp,
-        Ok(None) => "vector-only",
-        Err(reason) => reason,
+    .and_then(|found| {
+        Ok((
+            found.image.map(Dib::into_bmp).transpose()?,
+            found.has_vectors,
+        ))
+    });
+    let (data, reason) = match result {
+        Ok((Some(bmp), false)) => return bmp,
+        Ok((Some(bmp), true)) => (bmp, "vectors omitted"),
+        Ok((None, _)) => (data, "vector-only"),
+        Err(reason) => (data, reason),
     };
     warnings.push(Warning::new(
         WarningKind::UnsupportedObject,
@@ -51,7 +57,47 @@ pub fn picture_data(data: Vec<u8>, name: &str, id: &str, warnings: &mut Vec<Warn
     data
 }
 
-fn extract_wmf(data: &[u8]) -> Result<Option<Dib<'_>>> {
+struct Extracted<'a> {
+    image: Option<Dib<'a>>,
+    has_vectors: bool,
+}
+
+fn is_wmf_drawing(function: u16) -> bool {
+    matches!(
+        function,
+        0x012a
+            | 0x012b
+            | 0x0213
+            | 0x0228
+            | 0x0324
+            | 0x0325
+            | 0x0418
+            | 0x0419
+            | 0x041b
+            | 0x041f
+            | 0x0429
+            | 0x0521
+            | 0x0538
+            | 0x0548
+            | 0x061c
+            | 0x061d
+            | 0x0817
+            | 0x081a
+            | 0x0830
+            | 0x0a32
+            | 0x0b41
+    )
+}
+
+fn is_emf_drawing(kind: u32) -> bool {
+    matches!(
+        kind,
+        2..=8 | 15 | 41..=47 | 53..=56 | 62..=64 | 71..=74 | 83..=92 | 96 | 97 | 102 | 103 | 105
+            | 108 | 118
+    )
+}
+
+fn extract_wmf(data: &[u8]) -> Result<Extracted<'_>> {
     let start = if read32(data, 0)? == 0x9ac6_cdd7 {
         22
     } else {
@@ -70,6 +116,7 @@ fn extract_wmf(data: &[u8]) -> Result<Option<Dib<'_>>> {
     let data = data.get(..size).ok_or("truncated metafile")?;
     let mut position = 18;
     let mut image = None;
+    let mut has_vectors = false;
     while position < data.len() {
         let words = read32(data, position)? as usize;
         let size = words.checked_mul(2).ok_or("invalid record size")?;
@@ -81,7 +128,7 @@ fn extract_wmf(data: &[u8]) -> Result<Option<Dib<'_>>> {
         position += size;
         if function == 0 {
             return if size == 6 && position == data.len() {
-                Ok(image)
+                Ok(Extracted { image, has_vectors })
             } else {
                 Err("invalid end record")
             };
@@ -99,7 +146,10 @@ fn extract_wmf(data: &[u8]) -> Result<Option<Dib<'_>>> {
             0x22 | 0x23 | 0x33 | 0x40 | 0x42 | 0xf9 => {
                 return Err("unsupported bitmap record");
             }
-            _ => continue,
+            _ => {
+                has_vectors |= is_wmf_drawing(function);
+                continue;
+            }
         };
         if image.is_some() {
             return Err("multiple DIB images are unsupported");
@@ -109,7 +159,7 @@ fn extract_wmf(data: &[u8]) -> Result<Option<Dib<'_>>> {
     Err("missing end record")
 }
 
-fn extract_emf(data: &[u8]) -> Result<Option<Dib<'_>>> {
+fn extract_emf(data: &[u8]) -> Result<Extracted<'_>> {
     if read32(data, 0)? != 1 || read32(data, 40)? != 0x464d_4520 {
         return Err("invalid header");
     }
@@ -123,6 +173,7 @@ fn extract_emf(data: &[u8]) -> Result<Option<Dib<'_>>> {
     let mut count = 1u64;
     let mut position = header_size;
     let mut image = None;
+    let mut has_vectors = false;
     while position < data.len() {
         let size = read32(data, position + 4)? as usize;
         if size < 8 || !size.is_multiple_of(4) {
@@ -134,7 +185,7 @@ fn extract_emf(data: &[u8]) -> Result<Option<Dib<'_>>> {
         match read32(record, 0)? {
             14 => {
                 return if size >= 20 && position == data.len() && count == u64::from(record_count) {
-                    Ok(image)
+                    Ok(Extracted { image, has_vectors })
                 } else {
                     Err("invalid end record")
                 };
@@ -165,7 +216,7 @@ fn extract_emf(data: &[u8]) -> Result<Option<Dib<'_>>> {
                 image = Some(Dib::parse(info, Some(bits))?);
             }
             76..=80 | 93 | 94 | 114 | 116 => return Err("unsupported bitmap record"),
-            _ => {}
+            kind => has_vectors |= is_emf_drawing(kind),
         }
     }
     Err("missing end record")
@@ -315,4 +366,98 @@ fn read32(data: &[u8], offset: usize) -> Result<u32> {
         .try_into()
         .map_err(|_| "truncated dword")?;
     Ok(u32::from_le_bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::picture_data;
+    use crate::report::WarningKind;
+
+    fn words(values: &[u16]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+
+    fn dwords(values: &[u32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+
+    fn dib() -> Vec<u8> {
+        let mut dib = dwords(&[40, 1, 1]);
+        dib.extend(words(&[1, 24]));
+        dib.resize(40, 0);
+        dib.extend([0, 0, 255, 0]);
+        dib
+    }
+
+    fn wmf_record(function: u16, data: &[u8]) -> Vec<u8> {
+        let mut record = dwords(&[(6 + data.len() as u32) / 2]);
+        record.extend(words(&[function]));
+        record.extend(data);
+        record
+    }
+
+    fn wmf(extra: u16) -> Vec<u8> {
+        let mut bitmap = vec![0; 22];
+        bitmap.extend(dib());
+        let mut records = wmf_record(extra, &words(&[0]));
+        records.extend(wmf_record(0x0f43, &bitmap));
+        records.extend(wmf_record(0, &[]));
+        let mut file = words(&[1, 9, 0x300]);
+        file.extend(dwords(&[(18 + records.len() as u32) / 2]));
+        file.resize(18, 0);
+        file.extend(records);
+        file
+    }
+
+    fn emf_record(kind: u32, data: &[u8]) -> Vec<u8> {
+        let mut record = dwords(&[kind, 8 + data.len() as u32]);
+        record.extend(data);
+        record
+    }
+
+    fn emf(extra: u32) -> Vec<u8> {
+        let mut bitmap = dwords(&[0; 10]);
+        bitmap.extend(dwords(&[80, 40, 120, 4, 0, 0, 1, 1]));
+        bitmap.extend(dib());
+        let mut records = emf_record(extra, &dwords(&[0]));
+        records.extend(emf_record(81, &bitmap));
+        records.extend(emf_record(14, &dwords(&[0, 0, 20])));
+        let mut file = dwords(&[1, 88]);
+        file.resize(40, 0);
+        file.extend(dwords(&[0x464d_4520, 0, 88 + records.len() as u32, 4]));
+        file.resize(88, 0);
+        file.extend(records);
+        file
+    }
+
+    fn converted(data: Vec<u8>) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let output = picture_data(data, "image", "bin1", &mut warnings);
+        assert_eq!(output.get(..2), Some(b"BM".as_slice()), "{warnings:?}");
+        warnings
+            .into_iter()
+            .map(|warning| {
+                assert_eq!(warning.kind, WarningKind::UnsupportedObject);
+                warning.detail
+            })
+            .collect()
+    }
+
+    #[test]
+    fn drawing_records_beside_the_bitmap_warn_that_vectors_were_omitted() {
+        assert_eq!(converted(wmf(0x0324)), ["bin1: WMF vectors omitted"]);
+        assert_eq!(converted(emf(86)), ["bin1: EMF vectors omitted"]);
+    }
+
+    #[test]
+    fn state_records_beside_the_bitmap_do_not_warn() {
+        assert!(converted(wmf(0x0102)).is_empty());
+        assert!(converted(emf(18)).is_empty());
+    }
 }

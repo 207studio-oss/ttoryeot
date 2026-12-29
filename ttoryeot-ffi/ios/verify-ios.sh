@@ -40,6 +40,9 @@ xcrun simctl spawn "$simulator" "$work/smoke-sim" fixtures \
     "$root/hwp-core/tests/fixtures/synthetic-unsupported-encryption-v3.hwp" \
     "$root/assets/fonts/LiberationSans-Regular.ttf" "$work/output"
 
+xcrun simctl spawn "$simulator" "$work/smoke-sim" system-fonts \
+    "$root/hwp-core/tests/fixtures/synthetic.hwpx"
+
 if [ "$#" -eq 4 ]; then
     xcrun simctl spawn "$simulator" "$work/smoke-sim" render \
         "$3" "$4" "$work/public.pdf" '' '안내문' 24

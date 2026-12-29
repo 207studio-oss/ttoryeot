@@ -34,7 +34,7 @@ categories = [
     "multimedia",
 ]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/207studio-oss/ttoryeot"
+repository = "https://github.com/207studio-founder/ttoryeot"
 
 [features]
 comemo = ["dep:comemo"]

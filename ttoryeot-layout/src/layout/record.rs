@@ -1,4 +1,4 @@
-use super::{Renderer, pt};
+use super::Renderer;
 use crate::components::{CharBox, Component, Kind, PageComponents};
 use crate::scene::{Item, Rect};
 use hwp_model::{Paragraph, ParagraphOrigin, RunItem, Shape};
@@ -29,6 +29,7 @@ struct Frame {
     nodes: HashMap<usize, usize>,
 }
 
+#[derive(Clone)]
 struct Node {
     kind: Kind,
     name: String,
@@ -42,6 +43,8 @@ struct Node {
     flags: Flags,
     chars: Vec<CharBox>,
 }
+
+pub(super) struct ParagraphNodes(Vec<Node>);
 
 struct PageNodes {
     width: f32,
@@ -197,6 +200,18 @@ pub(crate) fn controls(para: &Paragraph) -> Vec<String> {
 }
 
 impl Recorder {
+    pub(super) fn paragraph_checkpoint(&self, page: usize) -> usize {
+        self.pages[page].nodes.len()
+    }
+
+    pub(super) fn paragraph_nodes(&self, page: usize, start: usize) -> ParagraphNodes {
+        ParagraphNodes(self.pages[page].nodes[start..].to_vec())
+    }
+
+    pub(super) fn replay_paragraph(&mut self, page: usize, nodes: &ParagraphNodes) {
+        self.pages[page].nodes.extend(nodes.0.iter().cloned());
+    }
+
     pub(crate) fn reset(&mut self) {
         self.pages.clear();
         self.stack.clear();
@@ -552,16 +567,5 @@ impl Renderer<'_> {
         if let Some(page) = self.page {
             self.rec.extend(page, rect);
         }
-    }
-
-    pub(super) fn rec_body_rect(section: &hwp_model::Section) -> Rect {
-        let page = &section.page;
-        Rect::new(
-            pt(page.margin_left + page.gutter),
-            pt(page.margin_top + page.header),
-            pt(page.width - page.margin_left - page.margin_right - page.gutter).max(0.0),
-            pt(page.height - page.margin_top - page.header - page.margin_bottom - page.footer)
-                .max(0.0),
-        )
     }
 }

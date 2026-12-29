@@ -81,6 +81,7 @@ fn items() -> Vec<RunItem> {
         paragraphs: vec![paragraph("cell")],
         has_margin: true,
         header: true,
+        line_wrap: "BREAK".to_string(),
     };
     let table = Table {
         rows: 3,
@@ -116,6 +117,7 @@ fn items() -> Vec<RunItem> {
         },
         border_fill_id: 4,
         cells: vec![cell],
+        cell_zones: Vec::new(),
         cell_spacing: 41.5,
         z_order: 5,
         repeat_header: true,
@@ -150,6 +152,7 @@ fn items() -> Vec<RunItem> {
     };
     let shape = Shape {
         kind: "container".to_string(),
+        connector: None,
         width: 601.5,
         height: 602.5,
         pos: Pos::default(),
@@ -389,8 +392,16 @@ fn document() -> Document {
             slash: "SLASH".to_string(),
             back_slash: "BACK_SLASH".to_string(),
             fill_color: Some(0x667788),
-            gradient: Some(vec![(0x0A0B0C, 12.5), (0xDDEEFF, 87.5)]),
-            gradation: None,
+            gradation: Some(Gradient {
+                kind: "LINEAR".into(),
+                angle: 90.0,
+                center_x: 50.0,
+                center_y: 50.0,
+                step: 10,
+                step_center: 50,
+                colors: vec![0x0A0B0C, 0xDDEEFF],
+                positions: vec![12.5, 87.5],
+            }),
         }],
         numberings: vec![Numbering {
             id: 1,

@@ -82,7 +82,6 @@ fn le_u32(data: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]])
 }
 
-/// 압축 꾸러미의 중앙 목록을 따라가며 각 항목의 검사합·크기·머리 위치가 실제 내용과 맞는지 본다.
 fn assert_container_is_consistent(bytes: &[u8]) {
     let eocd = (0..=bytes.len() - 22)
         .rev()
@@ -133,14 +132,16 @@ fn fixes_a_misspelled_name_and_changes_nothing_else() {
 
     assert_eq!(
         read(&edited, "Contents/section0.xml"),
-        before.replace("김햔지", "김현지")
+        before.replacen(LINE, "", 1).replace("김햔지", "김현지")
     );
     assert_eq!(names(&edited), names(&bytes));
     for name in ["mimetype", "Contents/header.xml", "Contents/content.hpf"] {
         assert_eq!(read(&edited, name), read(&bytes, name), "{name}");
     }
     assert_container_is_consistent(&edited);
-    assert!(texts(&edited).contains(&"담당 김현지 선생님".to_string()));
+    assert!(texts(&edited)
+        .iter()
+        .any(|item| item == "담당 김현지 선생님"));
 }
 
 #[test]
@@ -151,9 +152,12 @@ fn changes_a_number_to_a_longer_string_without_touching_styles() {
     let edited = replace_text(&bytes, "67", "6.7", None).expect("replace");
 
     let after = read(&edited, "Contents/section0.xml");
-    // 글자 수가 바뀐 점수 문단만 줄 배치를 지운다. 이름 문단의 줄 배치는 그대로다.
     let (head, tail) = before.rsplit_once(LINE).expect("score line layout");
-    assert_eq!(after, format!("{head}{tail}").replace("67", "6.7"));
+    assert_eq!(
+        after,
+        format!("{head}{tail}").replace("67", "6.7"),
+        "only the paragraph whose length changed loses its line layout"
+    );
     for attribute in [
         r#"paraPrIDRef="8""#,
         r#"styleIDRef="0""#,
@@ -164,7 +168,7 @@ fn changes_a_number_to_a_longer_string_without_touching_styles() {
             before.matches(attribute).count()
         );
     }
-    assert!(texts(&edited).contains(&"점수는 6.7점".to_string()));
+    assert!(texts(&edited).iter().any(|item| item == "점수는 6.7점"));
     assert_container_is_consistent(&edited);
 }
 
@@ -258,10 +262,10 @@ fn refuses_to_replace_every_match_when_the_text_is_not_unique() {
     let edited = replace_text(&bytes, "가나", "하나", Some(2)).expect("replace");
     assert_eq!(
         read(&edited, "Contents/section0.xml"),
-        section(&body.replace("가나라", "하나라"))
+        section(&body.replace("가나라", "하나라").replace(LINE, ""))
     );
 
-    let found = find_text(&bytes, "가나").expect("find");
+    let found = find_text(&bytes, "가나", 20).expect("find").matches;
     assert_eq!(found.len(), 2);
     assert_eq!((found[0].occurrence, found[1].occurrence), (1, 2));
     assert_eq!(found[0].before, "");
@@ -274,7 +278,7 @@ fn refuses_to_replace_every_match_when_the_text_is_not_unique() {
 fn counts_matches_across_paragraphs_in_document_order() {
     let body = format!("{}{}", name_paragraph(), name_paragraph());
     let bytes = package(&section(&body));
-    let found = find_text(&bytes, "김햔지").expect("find");
+    let found = find_text(&bytes, "김햔지", 20).expect("find").matches;
     assert_eq!(found.len(), 2);
     let first = replace_text(&bytes, "김햔지", "김현지", Some(1)).expect("replace");
     assert_eq!(
@@ -326,7 +330,7 @@ fn reports_missing_and_run_spanning_text() {
         replace_text(&bytes, "Z", "CD", None),
         Err(EditError::NotFound)
     );
-    assert_eq!(find_text(&bytes, "AB"), Err(EditError::SpansRuns));
+    assert_eq!(find_text(&bytes, "AB", 20), Err(EditError::SpansRuns));
     assert_eq!(
         replace_text(&bytes, "", "CD", None),
         Err(EditError::EmptySearch)
@@ -357,15 +361,15 @@ fn keeps_entities_and_cdata_valid() {
                 .replacen(LINE, "", 1)
         )
     );
-    assert!(texts(&edited).contains(&"A&C<D <C>".to_string()));
+    assert!(texts(&edited).iter().any(|item| item == "A&C<D <C>"));
 
     let edited = replace_text(&bytes, "x < y", "x > y", None).expect("replace");
     let after = read(&edited, "Contents/section0.xml");
     assert!(after.contains("x &gt; y"));
-    assert!(texts(&edited).contains(&"x > y".to_string()));
+    assert!(texts(&edited).iter().any(|item| item == "x > y"));
 
     let edited = replace_text(&bytes, "< y", "&& y", None).expect("replace");
-    assert!(texts(&edited).contains(&"x && y".to_string()));
+    assert!(texts(&edited).iter().any(|item| item == "x && y"));
 }
 
 fn two_line_paragraph(runs: &str) -> String {
@@ -401,14 +405,16 @@ fn drops_the_line_layout_of_a_paragraph_whose_length_changes() {
 }
 
 #[test]
-fn keeps_line_starts_when_the_length_is_the_same() {
+fn drops_line_layout_even_when_the_length_is_the_same() {
     let runs = r#"<hp:run charPrIDRef="12"><hp:t>가나다라마바사아자차카타파하</hp:t></hp:run>"#;
     let before = section(&two_line_paragraph(runs));
     let bytes = package(&before);
     let edited = replace_text(&bytes, "라마바사아자", "라마바사아차", None).expect("replace");
     assert_eq!(
         read(&edited, "Contents/section0.xml"),
-        before.replace("라마바사아자", "라마바사아차")
+        before
+            .replace("라마바사아자", "라마바사아차")
+            .replace(THREE_LINES, "")
     );
 }
 
@@ -425,7 +431,7 @@ fn changes_the_length_even_when_earlier_content_hides_the_line_position() {
     let edited = replace_text(&bytes, "나다", "다나", None).expect("same length");
     assert_eq!(
         read(&edited, "Contents/section0.xml"),
-        before.replace("나다", "다나")
+        before.replace("나다", "다나").replace(THREE_LINES, "")
     );
 }
 
@@ -437,10 +443,10 @@ fn edits_text_inside_a_table_cell_without_touching_the_outer_paragraph_lines() {
     let before = section(&body);
     let bytes = package(&before);
     let edited = replace_text(&bytes, "67", "6.7", None).expect("replace");
-    // 칸 안 문단의 줄 배치만 지우고 표를 품은 바깥 문단의 줄 배치는 그대로 둔다.
     assert_eq!(
         read(&edited, "Contents/section0.xml"),
-        before.replace("67", "6.7").replace(LINE, "")
+        before.replace("67", "6.7").replace(LINE, ""),
+        "only the cell paragraph loses its line layout, not the one holding the table"
     );
 }
 
@@ -490,7 +496,7 @@ fn rejects_files_that_are_not_hwpx() {
         "/tests/fixtures/synthetic-password-v0.hwp"
     ))
     .expect("fixture");
-    assert_eq!(find_text(&hwp, "a"), Err(EditError::NotHwpx));
+    assert_eq!(find_text(&hwp, "a", 20), Err(EditError::NotHwpx));
 }
 
 #[test]
@@ -556,12 +562,12 @@ fn inserts_and_removes_line_breaks_inside_one_text_piece() {
     let before = section(&body);
     let bytes = package(&before);
 
-    // 줄 바꿈은 글자 `\n`으로 찾는다. 줄 바꿈을 넘는 글도 한 조각이다.
-    let found = find_text(&bytes, "줄\n둘").expect("find across the break");
+    let found = find_text(&bytes, "줄\n둘", 20)
+        .expect("find across the break")
+        .matches;
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].paragraph, "첫 줄\n둘째 줄");
 
-    // 줄 바꿈을 지운다.
     let joined = replace_text(&bytes, "줄\n둘", "줄 둘", None).expect("remove break");
     assert_eq!(
         read(&joined, "Contents/section0.xml"),
@@ -574,7 +580,6 @@ fn inserts_and_removes_line_breaks_inside_one_text_piece() {
         vec![RunItem::Text("첫 줄 둘째 줄".into())]
     );
 
-    // 줄 바꿈을 넣는다. 같은 앞붙이의 요소가 된다.
     let split = replace_text(&bytes, "둘째", "둘\n째", None).expect("insert break");
     let xml = read(&split, "Contents/section0.xml");
     assert!(xml.contains("둘<hp:lineBreak/>째 줄"), "{xml}");
@@ -591,10 +596,10 @@ fn inserts_and_removes_line_breaks_inside_one_text_piece() {
     );
     assert_container_is_consistent(&split);
 
-    // 탭은 여전히 넣지 못한다.
     assert_eq!(
         replace_text(&bytes, "첫", "첫\t", None),
-        Err(EditError::InvalidReplacement)
+        Err(EditError::InvalidReplacement),
+        "tabs are still refused"
     );
 }
 
@@ -613,15 +618,17 @@ fn fills_an_empty_paragraph_found_by_its_origin() {
             ordinal,
         })
     };
-    // 표 칸 안 문단(차례 3)도 세므로 마지막 문단은 4번째다.
-    assert_eq!(origins, vec![at(0), at(1), at(2), at(4)]);
+    assert_eq!(
+        origins,
+        vec![at(0), at(1), at(2), at(4)],
+        "the cell paragraph takes ordinal 3"
+    );
     let cell = match &paragraphs[2].runs[0].items[0] {
         RunItem::Table(table) => table.cells[0].paragraphs[0].origin,
         other => panic!("table expected, got {other:?}"),
     };
     assert_eq!(cell, at(3));
 
-    // 빈 run(`<hp:run …/>`)을 열어 글을 넣고 그 문단의 줄 배치를 지운다.
     let filled = fill_empty_paragraph(&bytes, 0, 1, "새 글\n둘째 줄").expect("fill");
     let xml = read(&filled, "Contents/section0.xml");
     assert!(
@@ -630,7 +637,6 @@ fn fills_an_empty_paragraph_found_by_its_origin() {
         ),
         "{xml}"
     );
-    // 여는 태그와 닫는 태그: 다섯 문단 가운데 그 문단만 줄 배치를 잃는다.
     assert_eq!(
         xml.matches("linesegarray>").count(),
         2 * 4,
@@ -638,16 +644,16 @@ fn fills_an_empty_paragraph_found_by_its_origin() {
     );
     assert_container_is_consistent(&filled);
 
-    // 표 칸 안의 빈 문단, run 없는 문단.
-    let cell = fill_empty_paragraph(&bytes, 0, 3, "칸").expect("fill cell");
+    let cell = fill_empty_paragraph(&bytes, 0, 3, "칸")
+        .expect("fill an empty paragraph inside a table cell");
     assert!(read(&cell, "Contents/section0.xml")
         .contains(r#"<hp:run charPrIDRef="12"><hp:t>칸</hp:t></hp:run>"#));
-    let bare = fill_empty_paragraph(&bytes, 0, 4, "끝 & <꺾쇠>").expect("fill bare");
+    let bare =
+        fill_empty_paragraph(&bytes, 0, 4, "끝 & <꺾쇠>").expect("fill a paragraph without runs");
     assert!(read(&bare, "Contents/section0.xml")
         .contains(r#"<hp:run charPrIDRef="0"><hp:t>끝 &amp; &lt;꺾쇠&gt;</hp:t></hp:run></hp:p>"#));
     assert_eq!(texts(&bare).last().map(String::as_str), Some("끝 & <꺾쇠>"));
 
-    // 글이 있는 문단, 없는 문단, 없는 구역은 거절한다.
     assert_eq!(
         fill_empty_paragraph(&bytes, 0, 0, "x"),
         Err(EditError::NotEmpty)

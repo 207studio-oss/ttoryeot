@@ -1,20 +1,23 @@
-//! 문서 모델을 markdown으로 옮긴다. 모양이 아니라 구조만 남긴다.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use hwp_core::{Document, ParaPr, Paragraph, RunItem, Table};
 
-/// 이보다 칸이 많은 표는 격자 대신 줄글로 적는다. 손상된 파일의 큰 행렬 번호를 막는다.
 const MAX_GRID_CELLS: usize = 1 << 20;
 const MAX_HEADING_LEVEL: i32 = 6;
 
-/// `wanted`는 구역 번호별로 넣을 최상위 문단 번호다.
-pub(crate) fn write(document: &Document, wanted: &HashMap<usize, BTreeSet<usize>>) -> String {
-    let mut writer = Writer {
-        para_prs: document.para_prs.iter().map(|pr| (pr.id, pr)).collect(),
-        blocks: Vec::new(),
-        notes: Vec::new(),
+pub fn code_span(text: &str) -> String {
+    let longest = text.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest + 1);
+    let pad = if text.starts_with('`') || text.ends_with('`') {
+        " "
+    } else {
+        ""
     };
+    format!("{fence}{pad}{text}{pad}{fence}")
+}
+
+pub(crate) fn write(document: &Document, wanted: &HashMap<usize, BTreeSet<usize>>) -> String {
+    let mut writer = Writer::new(document);
     for (index, section) in document.sections.iter().enumerate() {
         let Some(paragraphs) = wanted.get(&index) else {
             continue;
@@ -39,9 +42,19 @@ struct Writer<'a> {
     para_prs: HashMap<i32, &'a ParaPr>,
     blocks: Vec<String>,
     notes: Vec<String>,
+    grid_cells_left: usize,
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
+    fn new(document: &'a Document) -> Self {
+        Self {
+            para_prs: document.para_prs.iter().map(|pr| (pr.id, pr)).collect(),
+            blocks: Vec::new(),
+            notes: Vec::new(),
+            grid_cells_left: MAX_GRID_CELLS,
+        }
+    }
+
     fn paragraph(&mut self, paragraph: &Paragraph) {
         let mut line = String::new();
         if let Some(head) = paragraph
@@ -52,31 +65,53 @@ impl Writer<'_> {
             line.push_str(&escape(head));
             line.push(' ');
         }
-        let mut blocks = Vec::new();
-        for run in &paragraph.runs {
-            for item in &run.items {
-                match item {
-                    RunItem::Table(table) => {
-                        blocks.push(self.table(table));
-                        if let Some(caption) = &table.caption {
-                            blocks.push(self.flat(&caption.paragraphs));
-                        }
-                    }
-                    RunItem::Shape(_) => {
-                        let mut text = String::new();
-                        self.inline(item, &mut text);
-                        blocks.push(text);
-                    }
-                    _ => self.inline(item, &mut line),
+        let mut heading = self.heading(paragraph);
+        for item in paragraph.runs.iter().flat_map(|run| &run.items) {
+            let block = match item {
+                RunItem::Table(table) => {
+                    let mut block = self.table(table);
+                    self.append_caption(table, &mut block, "\n\n");
+                    block
                 }
+                RunItem::Shape(shape) if shape.equation.is_some() => {
+                    self.inline(item, &mut line);
+                    continue;
+                }
+                RunItem::Picture(_) | RunItem::Shape(_) => {
+                    let mut block = String::new();
+                    self.inline(item, &mut block);
+                    block
+                }
+                _ => {
+                    self.inline(item, &mut line);
+                    continue;
+                }
+            };
+            if !block.trim().is_empty() {
+                self.flush_line(&mut line, &mut heading);
+                self.blocks.push(block);
             }
         }
-        let line = line.trim();
-        if !line.is_empty() {
-            self.blocks.push(self.heading(paragraph) + line);
+        self.flush_line(&mut line, &mut heading);
+    }
+
+    fn flush_line(&mut self, line: &mut String, heading: &mut String) {
+        if !line.trim().is_empty() {
+            self.blocks.push(std::mem::take(heading) + line.trim());
         }
-        self.blocks
-            .extend(blocks.into_iter().filter(|block| !block.trim().is_empty()));
+        line.clear();
+    }
+
+    fn append_caption(&mut self, table: &Table, block: &mut String, separator: &str) {
+        if let Some(caption) = &table.caption {
+            let text = self.flat(&caption.paragraphs);
+            if !text.is_empty() {
+                if !block.is_empty() {
+                    block.push_str(separator);
+                }
+                block.push_str(&text);
+            }
+        }
     }
 
     fn heading(&self, paragraph: &Paragraph) -> String {
@@ -92,7 +127,6 @@ impl Writer<'_> {
         }
     }
 
-    /// 한 줄 안에 적을 수 있도록 납작하게 옮긴다.
     fn inline(&mut self, item: &RunItem, out: &mut String) {
         match item {
             RunItem::Text(text) => out.push_str(&escape(text)),
@@ -105,7 +139,9 @@ impl Writer<'_> {
                     .iter()
                     .map(|cell| self.flat(&cell.paragraphs))
                     .collect();
-                out.push_str(&cells.join(" / "));
+                let mut block = cells.join(" / ");
+                self.append_caption(table, &mut block, "<br>");
+                out.push_str(&block);
             }
             RunItem::Picture(picture) => {
                 let caption = picture
@@ -121,7 +157,7 @@ impl Writer<'_> {
             RunItem::Shape(shape) => {
                 let mut parts = Vec::new();
                 if let Some(equation) = &shape.equation {
-                    parts.push(format!("`{}`", equation.script.replace('`', "'")));
+                    parts.push(code_span(&equation.script));
                 }
                 if let Some(caption) = &shape.caption {
                     parts.push(self.flat(&caption.paragraphs));
@@ -176,9 +212,13 @@ impl Writer<'_> {
         }
         let rows: BTreeSet<i32> = grid.keys().map(|key| key.0).collect();
         let cols: BTreeSet<i32> = grid.keys().map(|key| key.1).collect();
-        if rows.len().saturating_mul(cols.len()) > MAX_GRID_CELLS {
+        let Some(left) = self
+            .grid_cells_left
+            .checked_sub(rows.len().saturating_mul(cols.len()))
+        else {
             return grid.into_values().collect::<Vec<_>>().join("\n\n");
-        }
+        };
+        self.grid_cells_left = left;
         let mut lines = Vec::new();
         for (index, row) in rows.iter().enumerate() {
             let cells: Vec<&str> = cols
@@ -210,7 +250,7 @@ fn escape(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use hwp_core::{Cell, Note, Run, Section};
+    use hwp_core::{Caption, Cell, Equation, Note, Picture, Run, Section, Shape};
 
     use super::*;
 
@@ -247,6 +287,73 @@ mod tests {
     fn all(document: &Document) -> String {
         let count = document.sections[0].paragraphs.len();
         write(document, &HashMap::from([(0, (0..count).collect())]))
+    }
+
+    #[test]
+    fn code_spans_preserve_backticks_and_pad_both_edges() {
+        assert_eq!(code_span("a+b"), "`a+b`");
+        assert_eq!(code_span("`a```b"), "```` `a```b ````");
+        assert_eq!(code_span("a`"), "`` a` ``");
+    }
+
+    #[test]
+    fn equations_stay_inline_and_blocks_split_text_in_order() {
+        let mut paragraph = text("a");
+        paragraph.runs[0].items.extend([
+            RunItem::Shape(Shape {
+                equation: Some(Equation {
+                    script: "x``y".into(),
+                    ..Equation::default()
+                }),
+                ..Shape::default()
+            }),
+            RunItem::Text("b".into()),
+            RunItem::Picture(Picture::default()),
+            RunItem::Text("c".into()),
+            RunItem::Shape(Shape {
+                paragraphs: vec![text("box")],
+                ..Shape::default()
+            }),
+            RunItem::Text("d".into()),
+            RunItem::Table(Table {
+                cells: vec![Cell {
+                    paragraphs: vec![text("cell")],
+                    ..Cell::default()
+                }],
+                ..Table::default()
+            }),
+            RunItem::Text("e".into()),
+        ]);
+        assert_eq!(
+            all(&document(vec![paragraph])),
+            "a```x``y```b\n\n[그림]\n\nc\n\nbox\n\nd\n\n| cell |\n| --- |\n\ne\n"
+        );
+    }
+
+    #[test]
+    fn nested_tables_keep_their_captions() {
+        let inner = with(RunItem::Table(Table {
+            cells: vec![Cell {
+                paragraphs: vec![text("cell")],
+                ..Cell::default()
+            }],
+            caption: Some(Caption {
+                paragraphs: vec![text("caption")],
+                ..Caption::default()
+            }),
+            ..Table::default()
+        }));
+        let outer = with(RunItem::Table(Table {
+            cells: vec![Cell {
+                paragraphs: vec![inner],
+                ..Cell::default()
+            }],
+            ..Table::default()
+        }));
+        assert_eq!(
+            all(&document(vec![outer])),
+            "| cell<br>caption |\n| --- |\n"
+        );
     }
 
     #[test]
@@ -308,5 +415,27 @@ mod tests {
         };
         let out = all(&document(vec![with(RunItem::Table(table))]));
         assert!(!out.contains('|'));
+    }
+
+    #[test]
+    fn the_grid_budget_is_shared_by_every_table_in_the_document() {
+        let cells = (0..1023)
+            .map(|index| Cell {
+                row: index,
+                col: index,
+                ..Cell::default()
+            })
+            .collect();
+        let paragraph = with(RunItem::Table(Table {
+            cells,
+            ..Table::default()
+        }));
+        let document = Document::default();
+        let mut writer = Writer::new(&document);
+        for _ in 0..2000 {
+            writer.paragraph(&paragraph);
+        }
+        let written: usize = writer.blocks.iter().map(String::len).sum();
+        assert!(written < 16 << 20, "{written}");
     }
 }

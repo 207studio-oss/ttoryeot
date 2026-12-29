@@ -1,5 +1,3 @@
-//! 명령줄 도구가 실제 파일을 받아 PDF를 내는지 확인한다.
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -183,6 +181,71 @@ fn fonts_reports_indexed_faces() {
     assert_eq!(report["fonts"]["함초롬바탕"], false);
 }
 
+#[test]
+fn fonts_counts_embedded_faces_without_installed_fonts() {
+    let dir = fresh_empty_dir("cli-embedded-font");
+    let input = temp("cli-embedded.hwpx");
+    let bytes = std::fs::read(fixture("synthetic-native.hwpx")).unwrap();
+    let zip = hwp_core::hwpx::zip::MiniZip::new(&bytes).unwrap();
+    let header = br#"<hh:head xmlns:hh="urn:hh"><hh:fontfaces><hh:fontface lang="HANGUL">
+        <hh:font id="0" face="Embedded" type="TTF" isEmbedded="1" binaryItemIDRef="logo"/>
+        </hh:fontface></hh:fontfaces></hh:head>"#;
+    let font = std::fs::read(fonts().join("LiberationSans-Regular.ttf")).unwrap();
+    let document = zip
+        .rewrite(&std::collections::BTreeMap::from([
+            ("Contents/header.xml".into(), header.to_vec()),
+            ("BinData/logo.png".into(), font),
+        ]))
+        .unwrap();
+    std::fs::write(&input, document).unwrap();
+    let report = stdout_json(&run(&[
+        "fonts",
+        "--document",
+        input.to_str().unwrap(),
+        "--font",
+        dir.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(report["faces"], 1);
+    std::fs::remove_file(input).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn fonts_reports_a_restricted_document_font_as_missing() {
+    let dir = fresh_empty_dir("cli-restricted-font");
+    let input = dir.join("latin.hml");
+    std::fs::write(
+        &input,
+        r#"<HWPML Version="2.91"><HEAD><MAPPINGTABLE><FACENAMELIST><FONTFACE Lang="Latin"><FONT Id="0" Name="Liberation Sans"/></FONTFACE></FACENAMELIST><CHARSHAPELIST><CHARSHAPE Id="0"><FONTID Latin="0"/></CHARSHAPE></CHARSHAPELIST></MAPPINGTABLE></HEAD><BODY><SECTION><P><TEXT CharShape="0"><CHAR>word</CHAR></TEXT></P></SECTION></BODY></HWPML>"#,
+    )
+    .unwrap();
+    let mut bytes = std::fs::read(fonts().join("LiberationSans-Regular.ttf")).unwrap();
+    let face = dir.join("face.ttf");
+    let available = |bytes: &[u8]| {
+        std::fs::write(&face, bytes).unwrap();
+        let report = stdout_json(&run(&[
+            "fonts",
+            "--font",
+            face.to_str().unwrap(),
+            "--document",
+            input.to_str().unwrap(),
+            "--json",
+        ]));
+        report["fonts"]["Liberation Sans"].as_bool()
+    };
+    assert_eq!(available(&bytes), Some(true));
+    let tables = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+    let record = (0..tables)
+        .map(|table| 12 + 16 * table)
+        .find(|at| &bytes[*at..*at + 4] == b"OS/2")
+        .expect("OS/2 table");
+    let offset = u32::from_be_bytes(bytes[record + 8..record + 12].try_into().unwrap());
+    let fs_type = offset as usize + 8;
+    bytes[fs_type..fs_type + 2].copy_from_slice(&2u16.to_be_bytes());
+    assert_eq!(available(&bytes), Some(false));
+}
+
 fn stdout_json(output: &Output) -> serde_json::Value {
     assert!(
         output.status.success(),
@@ -217,9 +280,15 @@ fn info_reports_pages_fonts_and_encryption() {
 }
 
 #[test]
-fn info_describes_a_locked_document_without_a_password() {
+fn info_describes_a_locked_document_without_a_password_or_fonts() {
     let input = fixture("synthetic-password-v0.hwp");
-    let report = stdout_json(&run(&["info", input.to_str().unwrap(), "--json"]));
+    let report = stdout_json(&run(&[
+        "info",
+        input.to_str().unwrap(),
+        "--font",
+        fresh_empty_dir("cli-locked-fonts").to_str().unwrap(),
+        "--json",
+    ]));
     assert_eq!(report["encrypted"], true);
     assert_eq!(report["opened"], false);
 }
@@ -282,20 +351,25 @@ fn text_prints_plain_text_of_the_chosen_page() {
 }
 
 #[test]
-fn text_writes_markdown_to_a_file() {
+fn text_writes_identical_markdown_to_stdout_and_a_file() {
     let input = fixture("synthetic.hwpx");
+    let font = fonts();
     let output = temp("cli-text.md");
     let _ = std::fs::remove_file(&output);
-    let result = run(&[
+    let args = [
         "text",
         input.to_str().unwrap(),
         "--font",
-        fonts().to_str().unwrap(),
+        font.to_str().unwrap(),
         "--format",
         "markdown",
-        "--output",
-        output.to_str().unwrap(),
-    ]);
+    ];
+    let result = Command::new(binary())
+        .args(args)
+        .arg("--output")
+        .arg(&output)
+        .output()
+        .unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -303,6 +377,9 @@ fn text_writes_markdown_to_a_file() {
     );
     let markdown = std::fs::read_to_string(&output).expect("read markdown");
     assert!(!markdown.trim().is_empty());
+    let stdout = run(&args);
+    assert!(stdout.status.success());
+    assert_eq!(String::from_utf8(stdout.stdout).unwrap(), markdown);
     let _ = std::fs::remove_file(&output);
 }
 
@@ -382,4 +459,150 @@ fn render_refuses_to_overwrite_its_input() {
     assert!(!output.status.success());
     assert_eq!(std::fs::read(&copy).unwrap(), before);
     let _ = std::fs::remove_file(&copy);
+}
+
+fn fresh_empty_dir(name: &str) -> PathBuf {
+    let dir = fresh_dir(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn hwpml_a4(path: &Path, pages: usize) {
+    let paragraphs: String = (0..pages)
+        .map(|index| {
+            let section = if index == 0 {
+                r#"<SECDEF><PAGEDEF Width="59500" Height="84200"/></SECDEF>"#
+            } else {
+                ""
+            };
+            format!(
+                r#"<P PageBreak="{}"><TEXT>{section}<CHAR>{index}</CHAR></TEXT></P>"#,
+                index > 0
+            )
+        })
+        .collect();
+    let xml =
+        format!(r#"<HWPML Version="2.91"><BODY><SECTION>{paragraphs}</SECTION></BODY></HWPML>"#);
+    std::fs::write(path, xml).unwrap();
+}
+
+#[test]
+fn render_never_uses_a_neighbour_of_the_output_as_its_temporary() {
+    let dir = fresh_empty_dir("cli-part-input");
+    let input = dir.join("doc.pdf.part");
+    let output = dir.join("doc.pdf");
+    std::fs::copy(fixture("synthetic.hwpx"), &input).unwrap();
+    let before = std::fs::read(&input).unwrap();
+    let result = run(&[
+        "render",
+        input.to_str().unwrap(),
+        "--output",
+        output.to_str().unwrap(),
+        "--font",
+        fonts().to_str().unwrap(),
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(std::fs::read(&input).unwrap(), before);
+    assert!(std::fs::read(&output).unwrap().starts_with(b"%PDF-"));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_closed_stdout_pipe_ends_quietly() {
+    let input = fixture("synthetic.hwpx");
+    let input = input.to_str().unwrap();
+    let font = fonts();
+    let font = font.to_str().unwrap();
+    let dir = fresh_empty_dir("cli-closed-pipe");
+    let out = dir.to_str().unwrap();
+    let pdf = dir.join("closed.pdf");
+    let pdf = pdf.to_str().unwrap();
+    let commands: [&[&str]; 8] = [
+        &["render", input, "--font", font, "--output", pdf],
+        &["render", input, "--font", font, "--output", pdf, "--json"],
+        &[
+            "png", input, "--font", font, "--output", out, "--pages", "1",
+        ],
+        &["text", input, "--font", font],
+        &["info", input, "--font", font],
+        &["info", input, "--font", font, "--json"],
+        &["fonts", "--font", font],
+        &["fonts", "--font", font, "--json"],
+    ];
+    for arguments in commands {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let result = Command::new(binary())
+            .args(arguments)
+            .stdout(writer)
+            .output()
+            .expect("run ttoryeot");
+        assert_eq!(result.status.code(), Some(0), "{arguments:?}");
+        assert_eq!(String::from_utf8_lossy(&result.stderr), "", "{arguments:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_stdout_write_exits_non_zero() {
+    let dir = fresh_empty_dir("cli-full-stdout");
+    let result = Command::new("sh")
+        .args(["-c", r#"trap "" XFSZ; ulimit -f 0; exec "$0" "$@""#])
+        .arg(binary())
+        .args(["fonts", "--font", fonts().to_str().unwrap()])
+        .stdout(std::fs::File::create(dir.join("stdout")).unwrap())
+        .output()
+        .expect("run ttoryeot");
+    assert_eq!(result.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&result.stderr);
+    assert!(text.contains("표준 출력에 쓰지 못했습니다"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn info_names_unsupported_encryption_instead_of_asking_for_a_password() {
+    let input = fixture("synthetic-unsupported-encryption-v3.hwp");
+    let plain = ["info", input.to_str().unwrap()];
+    let with_password = [
+        "info",
+        input.to_str().unwrap(),
+        "--json",
+        "--password-env",
+        "TTORYEOT_TEST_PASSWORD",
+    ];
+    for result in [run(&plain), run_with_password(&with_password, "12345")] {
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        let text = String::from_utf8_lossy(&result.stderr);
+        assert!(text.contains("지원하지 않습니다"), "{text}");
+        assert!(text.contains("EncryptVersion 3"), "{text}");
+        assert!(!text.contains("--password-env"), "{text}");
+    }
+}
+
+#[test]
+fn png_size_error_names_the_document_page() {
+    let dir = fresh_empty_dir("cli-png-fifth");
+    let input = dir.join("six.hml");
+    hwpml_a4(&input, 6);
+    let result = run(&[
+        "png",
+        input.to_str().unwrap(),
+        "--font",
+        fonts().to_str().unwrap(),
+        "--pages",
+        "5",
+        "--dpi",
+        "1200",
+    ]);
+    assert_eq!(result.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&result.stderr);
+    assert!(text.contains("5쪽은 1200 DPI"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

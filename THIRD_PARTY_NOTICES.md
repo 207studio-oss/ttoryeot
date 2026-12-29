@@ -1,7 +1,8 @@
 # 제3자 고지
 
-또렷은 아래 제3자 코드·자료·글꼴·크레이트를 씁니다. 이 저장소는
-[AGPL-3.0](LICENSE-AGPL-3.0) 또는 [또렷 상용 라이선스](COMMERCIAL-LICENSE.md) 중 하나를 골라 쓸 수 있습니다(`ttoryeot-alloc`과 `vendor/krilla`는 MIT OR Apache-2.0). 구성은 [LICENSING.md](LICENSING.md)를 보세요. 아래 제3자 코드는 각자의 허용 라이선스를 그대로 따릅니다.
+The Ttoryeot SDK is available under AGPL-3.0-only. Commercial use under separate terms is by agreement with 207studio.
+
+또렷이 사용하는 제3자 코드·자료·글꼴의 사용 조건은 아래에 적었습니다.
 
 ## 옮겨 쓴 코드
 
@@ -76,7 +77,7 @@ SOFTWARE.
 
 - 출처: Volexity, Inc.
 - 사용 허가: BSD 3-Clause (전문: [`hwp-hwp5/licenses/Volexity-BSD-3-Clause.md`](hwp-hwp5/licenses/Volexity-BSD-3-Clause.md))
-- 참고한 것: `hwp-hwp5/src/hwp5/password.rs`의 HWP5 EncryptVersion 4 암호 해제 알고리즘.
+- 참고한 것: `hwp-hwp5/src/password.rs`의 HWP5 EncryptVersion 4 암호 해제 알고리즘.
   코드를 그대로 옮기지 않고 알고리즘과 상수만 참고해 Rust로 다시 썼습니다.
 
 ```text
@@ -118,6 +119,21 @@ OF THE POSSIBILITY OF SUCH DAMAGE.
 - 쓰는 곳: 시험에서 글자 폭을 재현할 때만 씁니다. 제품 렌더링용으로 넣은 글꼴이 아닙니다.
 - 저작권: Digitized data copyright (c) 2010 Google Corporation with Reserved Font Arimo,
   Tinos and Cousine. Copyright (c) 2012 Red Hat, Inc. with Reserved Font Name Liberation.
+
+### 앱에 함께 싣는 대체 글꼴 (저장소에는 없음)
+
+고정한 판을 받아 앱(데스크톱·앱인토스) 묶음에 넣습니다. `tools/bundle-fonts.py`가 Noto Sans KR의 정규·굵은 부분 집합과 손글씨를 준비합니다.
+
+- `NotoSerifKR-Regular.otf`: Noto Serif KR Regular (noto-cjk Serif2.003), SIL Open Font License 1.1.
+- `NotoSansKR-Regular-subset.otf`: Noto Sans KR Regular (noto-cjk Sans2.004)의 부분 집합, SIL Open Font License 1.1.
+
+- `NotoSansKR-Bold-subset.otf`: Noto Sans KR Bold(Source Han Sans, noto-cjk Sans2.004)의 부분 집합.
+  SIL Open Font License 1.1, Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
+- `TtoryeotHand-Regular.ttf`("Ttoryeot Hand", 또렷 손글씨): 나눔손글씨 펜(Nanum Pen Script)의 부분 집합.
+  예약 글꼴 이름 때문에 이름을 바꿨습니다. SIL Open Font License 1.1, Copyright (c) 2010, NHN Corporation,
+  with Reserved Font Name Nanum, Naver Nanum, NanumGothic, Naver NanumGothic, NanumMyeongjo, Naver NanumMyeongjo,
+  NanumBrush, Naver NanumBrush, NanumPen, Naver NanumPen.
+- 글꼴의 OFL 전문(`OFL.txt`, `OFL-Noto.txt`, `OFL-NanumPen.txt`)을 묶음에 함께 넣습니다.
 
 ## 의존 크레이트
 

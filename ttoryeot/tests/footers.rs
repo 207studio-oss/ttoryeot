@@ -1,5 +1,3 @@
-//! 꼬리말 세로 자리: 칸에 들어가는 내용은 칸 아래에 붙고, 넘치는 내용은 칸 위에서 시작한다.
-
 use hwp_core::{
     Border, BorderFill, Cell, Document, LineSeg, Margins, Paragraph, Pos, Run, RunItem, Section,
     Table,
@@ -7,8 +5,6 @@ use hwp_core::{
 use ttoryeot::fonts::FontBook;
 use ttoryeot::scene::{Item, PathOp};
 
-/// 위 테두리만 있는 한 칸 표(높이 1582, 바깥 여백 위아래 283)를 문단 기준으로 띄운 꼬리말 문단.
-/// 내용 높이는 283 + 1582 + 283 = 2148.
 fn footer_with_table() -> Paragraph {
     let table = Table {
         rows: 1,
@@ -49,10 +45,8 @@ fn footer_with_table() -> Paragraph {
     }
 }
 
-/// 테두리는 장치 단위(1/600인치) 격자에 놓인다.
 const GRID: f64 = 72.0 / 600.0;
 
-/// 꼬리말 칸 높이가 `footer`인 쪽에서 꼬리말 표 위 테두리의 y(pt).
 fn footer_table_top(footer: f64) -> f32 {
     let mut section = Section {
         paragraphs: vec![Paragraph {
@@ -98,7 +92,6 @@ fn footer_table_top(footer: f64) -> f32 {
 #[test]
 fn footer_that_fits_sits_on_the_bottom_margin() {
     let page = Section::default().page;
-    // 칸 4252 안에 내용 2148이 들어간다: 내용 아래가 아래 여백 위(쪽 높이 - 아래 여백)에 닿는다.
     let expected = (page.height - page.margin_bottom - 2148.0 + 283.0) / 100.0;
     let top = footer_table_top(4252.0);
     assert!(
@@ -110,7 +103,6 @@ fn footer_that_fits_sits_on_the_bottom_margin() {
 #[test]
 fn footer_taller_than_its_area_starts_at_the_area_top() {
     let page = Section::default().page;
-    // 칸 1417보다 내용 2148이 크다: 칸 위에서 시작해 아래 여백으로 넘친다.
     let expected = (page.height - page.margin_bottom - 1417.0 + 283.0) / 100.0;
     let top = footer_table_top(1417.0);
     assert!(

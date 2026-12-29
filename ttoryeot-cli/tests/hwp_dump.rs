@@ -89,6 +89,19 @@ fn named_output_formats_use_the_same_failure_shape_for_read_and_parse_errors() {
 }
 
 #[test]
+fn dump_help_succeeds_on_stdout() {
+    for flag in ["-h", "--help"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_hwp-dump"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout.starts_with(b"usage: hwp-dump"));
+        assert!(output.stderr.is_empty());
+    }
+}
+
+#[test]
 fn dump_rejects_missing_path() {
     let output = Command::new(env!("CARGO_BIN_EXE_hwp-dump"))
         .output()
@@ -121,4 +134,51 @@ fn dump_frame_writes_fatal_frame() {
         read_u32(&output.stdout, 12 + json_part(&output.stdout).len()),
         0
     );
+}
+
+#[test]
+fn dump_ends_quietly_when_stdout_is_closed() {
+    let path = temp_path("closed.bin");
+    fs::write(&path, b"neither cfb nor zip").expect("write fixture");
+    for format in ["model", "frame"] {
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_hwp-dump"))
+            .args(["--format", format])
+            .arg(&path)
+            .stdout(writer)
+            .output()
+            .expect("run hwp-dump");
+        assert_eq!(output.status.code(), Some(0), "{format}");
+        assert!(output.stderr.is_empty(), "{format}");
+    }
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn dump_frame_equals_the_core_frame_for_valid_and_invalid_files() {
+    let valid = fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../hwp-core/tests/fixtures/synthetic.hwpx"
+    ))
+    .expect("read fixture");
+    for (name, bytes) in [
+        ("valid.hwpx", valid),
+        ("invalid.bin", b"not a document".to_vec()),
+    ] {
+        let path = temp_path(name);
+        fs::write(&path, &bytes).expect("write fixture");
+        let output = Command::new(env!("CARGO_BIN_EXE_hwp-dump"))
+            .args(["--format", "frame"])
+            .arg(&path)
+            .output()
+            .expect("run hwp-dump");
+        let _ = fs::remove_file(&path);
+        assert!(output.status.success(), "{name}");
+        assert_eq!(
+            output.stdout,
+            hwp_core::frame::parse_frame(&bytes),
+            "{name}"
+        );
+    }
 }

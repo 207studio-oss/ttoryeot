@@ -4,6 +4,7 @@ mod support;
 use hwp_core::{parse, Document, ParseOptions};
 use serde_json::{json, Value};
 
+use support::golden::{corpus_dir, corpus_files, parse_unless_allowed, Depth};
 use support::{cfbw, rec, zipw};
 
 fn border_record(flags: u32, offsets: [i16; 4], id: u16) -> Vec<u8> {
@@ -18,7 +19,7 @@ fn border_record(flags: u32, offsets: [i16; 4], id: u16) -> Vec<u8> {
 fn hwp5(sections: &[Vec<u8>]) -> hwp_core::Parsed {
     let mut header = vec![0; 40];
     header[..17].copy_from_slice(b"HWP Document File");
-    header[32..36].copy_from_slice(&[5, 0, 5, 0]);
+    header[32..36].copy_from_slice(&[0, 5, 0, 5]);
     let mut streams = vec![
         ("FileHeader".to_string(), header),
         (
@@ -179,61 +180,16 @@ fn truncated_page_border_fill_keeps_following_kind() {
     }
 }
 
-fn load_fatal_allowlist() -> std::collections::BTreeMap<String, String> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("repository root")
-        .join("tools/hwp_golden/fatal_allow.txt");
-    let mut allowed = std::collections::BTreeMap::new();
-    for line in std::fs::read_to_string(path)
-        .expect("read fatal allowlist")
-        .lines()
-    {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        if let (Some(file), Some(kind)) = (parts.next(), parts.next()) {
-            allowed.insert(file.to_string(), kind.to_string());
-        }
-    }
-    allowed
-}
-
 #[test]
 fn golden_page_border_fill_three_per_section() {
-    let Some(dir) = std::env::var_os("HWP_GOLDEN_DIR") else {
-        println!("skipped: HWP_GOLDEN_DIR is unset");
+    let Some(dir) = corpus_dir() else {
         return;
     };
-    let mut files: Vec<_> = std::fs::read_dir(dir)
-        .expect("read HWP_GOLDEN_DIR")
-        .map(|entry| entry.expect("read corpus entry").path())
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("hwp"))
-        })
-        .collect();
-    files.sort();
-    let allowed = load_fatal_allowlist();
     let mut documents = 0;
     let mut sections = 0;
-    for path in files {
-        let bytes = std::fs::read(&path).expect("read corpus input");
-        if hwp_core::detect::detect(&bytes) == hwp_core::detect::Format::Hwp3 {
+    for path in corpus_files(&dir, &["hwp"], Depth::TopLevel) {
+        let Some(parsed) = parse_unless_allowed(&path) else {
             continue;
-        }
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let parsed = match parse(&bytes, &ParseOptions::default()) {
-            Ok(parsed) => parsed,
-            Err(fatal) if allowed.get(&name).map(String::as_str) == Some(fatal.kind()) => continue,
-            Err(fatal) => panic!("HWP5 parse failed: {}", fatal.kind()),
         };
         documents += 1;
         for section in &parsed.document.sections {

@@ -40,7 +40,6 @@ impl TtoryeotResult {
     }
 }
 
-/// 앱이 넘긴 글꼴 범위를 복사하지 않고 보는 값.
 struct CallerBytes {
     ptr: *const u8,
     len: usize,
@@ -54,12 +53,8 @@ unsafe impl Sync for CallerBytes {}
 
 impl AsRef<[u8]> for CallerBytes {
     fn as_ref(&self) -> &[u8] {
-        unsafe {
-            bytes(TtoryeotBytes {
-                ptr: self.ptr,
-                len: self.len,
-            })
-        }
+        // SAFETY: `ptr`와 `len`은 `convert`가 받은 슬라이스에서 왔고 그 수명 안에서만 읽는다.
+        unsafe { slice::from_raw_parts(self.ptr, self.len) }
     }
 }
 
@@ -95,17 +90,16 @@ fn convert(document: &[u8], password: Option<&str>, font_data: &[&[u8]]) -> Ttor
     }
 }
 
-fn valid_bytes(value: TtoryeotBytes) -> bool {
-    value.len <= isize::MAX as usize && (value.len == 0 || !value.ptr.is_null())
-}
-
-// The caller must supply a readable range when len is nonzero.
-unsafe fn bytes<'a>(value: TtoryeotBytes) -> &'a [u8] {
-    if value.len == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(value.ptr, value.len) }
+/// # Safety
+/// A non-null `ptr` with a nonzero `len` must be aligned and readable for `len` values during `'a`.
+unsafe fn borrowed<'a, T>(ptr: *const T, len: usize) -> Option<&'a [T]> {
+    if len == 0 {
+        return Some(&[]);
     }
+    if ptr.is_null() || len > isize::MAX as usize / size_of::<T>() {
+        return None;
+    }
+    Some(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
 #[unsafe(no_mangle)]
@@ -127,34 +121,30 @@ pub unsafe extern "C" fn ttoryeot_render(
         return -1;
     }
     unsafe { out.write(std::ptr::null_mut()) };
-    if !valid_bytes(document)
-        || !valid_bytes(password)
-        || font_count > isize::MAX as usize / std::mem::size_of::<TtoryeotBytes>()
-        || (font_count != 0 && font_data.is_null())
-    {
+    let (Some(document), Some(password_bytes), Some(font_ranges)) = (unsafe {
+        (
+            borrowed(document.ptr, document.len),
+            borrowed(password.ptr, password.len),
+            borrowed(font_data, font_count),
+        )
+    }) else {
         return -1;
-    }
-    let font_ranges = if font_count == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(font_data, font_count) }
     };
-    if font_ranges.iter().any(|range| !valid_bytes(*range)) {
+    let Some(fonts) = font_ranges
+        .iter()
+        .map(|range| unsafe { borrowed(range.ptr, range.len) })
+        .collect::<Option<Vec<_>>>()
+    else {
         return -1;
-    }
-    let document = unsafe { bytes(document) };
+    };
     let password = if password.ptr.is_null() {
         None
     } else {
-        match std::str::from_utf8(unsafe { bytes(password) }) {
+        match std::str::from_utf8(password_bytes) {
             Ok(password) => Some(password),
             Err(_) => return -1,
         }
     };
-    let fonts: Vec<&[u8]> = font_ranges
-        .iter()
-        .map(|range| unsafe { bytes(*range) })
-        .collect();
     let result = catch_unwind(AssertUnwindSafe(|| convert(document, password, &fonts)))
         .unwrap_or_else(|_| TtoryeotResult::failure("Internal", "renderer panicked"));
     unsafe { out.write(Box::into_raw(Box::new(result))) };

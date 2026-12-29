@@ -42,10 +42,7 @@ fn png(chunks: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-const RGB_ROWS: &[u8] = &[
-    0, 255, 0, 0, 0, 255, 0, //
-    1, 0, 0, 255, 255, 1, 2,
-];
+const RGB_ROWS: &[u8] = &[0, 255, 0, 0, 0, 255, 0, 1, 0, 0, 255, 255, 1, 2];
 
 fn write_pdf(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     let page = Page {
@@ -99,7 +96,6 @@ fn gray_png_declares_one_color() {
     assert!(contains(&pdf, b"/Colors 1/"));
 }
 
-/// Samples behind each `/Predictor 15` stream in file order, read the way a PDF reader does.
 fn predicted_samples(pdf: &[u8]) -> Vec<Vec<u8>> {
     const KEY: &[u8] = b"/Predictor 15/Colors ";
     let mut found = Vec::new();
@@ -142,10 +138,7 @@ fn number_at(text: &[u8]) -> usize {
         .fold(0, |value, byte| value * 10 + usize::from(byte - b'0'))
 }
 
-const RGBA_ROWS: &[u8] = &[
-    0, 1, 2, 3, 4, 5, 6, 7, 8, //
-    2, 8, 7, 6, 5, 3, 3, 3, 0,
-];
+const RGBA_ROWS: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 2, 8, 7, 6, 5, 3, 3, 3, 0];
 const RGBA_COLOR: &[u8] = &[1, 2, 3, 5, 6, 7, 9, 9, 9, 8, 9, 10];
 const RGBA_ALPHA: &[u8] = &[4, 8, 9, 8];
 
@@ -161,11 +154,7 @@ fn rgba_png_splits_into_color_and_mask_rows() {
 
 #[test]
 fn interlaced_rgba_png_gets_the_same_rows() {
-    let rows: &[u8] = &[
-        0, 1, 2, 3, 4, //
-        0, 5, 6, 7, 8, //
-        0, 9, 9, 9, 9, 8, 9, 10, 8,
-    ];
+    let rows: &[u8] = &[0, 1, 2, 3, 4, 0, 5, 6, 7, 8, 0, 9, 9, 9, 9, 8, 9, 10, 8];
     let pdf = write_pdf(png(&[header(8, 6, 1), chunk(b"IDAT", &zlib(rows))])).unwrap();
 
     let mut images = predicted_samples(&pdf);
@@ -233,7 +222,6 @@ fn sixteen_bit_png_stays_raw() {
     assert!(!contains(&pdf, b"/Predictor"));
 }
 
-/// Rows of an RGBA PNG, its pixels from `pixel(x, y)`, stored without PNG filters.
 fn rgba_png(side: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> (Vec<u8>, Vec<u8>) {
     let mut rows = Vec::new();
     let mut color = Vec::new();

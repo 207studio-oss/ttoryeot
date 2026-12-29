@@ -3,9 +3,8 @@ name = "ttoryeot-hwp-core"
 version.workspace = true
 edition = "2021"
 rust-version.workspace = true
-license.workspace = true
+license = "AGPL-3.0-only"
 repository.workspace = true
-homepage.workspace = true
 description = "또렷: HWP5·HWPX 문서를 읽어 공통 문서 모델로 만든다 (HWP/HWPX parser)"
 readme = "../README.md"
 keywords = ["hwp", "hwpx", "parser", "document", "korean"]
@@ -17,17 +16,17 @@ name = "hwp_core"
 [dependencies]
 hwp-model.workspace = true
 hwp-hwp5.workspace = true
-hwp-hwpx.workspace = true
 hwp-hwpml.workspace = true
-serde.workspace = true
+hwp-hwpx.workspace = true
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
-aes.workspace = true
-cfb.workspace = true
-crc32fast.workspace = true
-des.workspace = true
-flate2.workspace = true
-hmac.workspace = true
-serde_json.workspace = true
-sha1.workspace = true
-sha2.workspace = true
+aes = "0.9"
+cfb = "0.15"
+crc32fast = "1"
+des = { version = "0.9", default-features = false }
+flate2 = "1"
+hmac = { version = "0.13", default-features = false }
+serde_json = "1"
+sha1 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false }

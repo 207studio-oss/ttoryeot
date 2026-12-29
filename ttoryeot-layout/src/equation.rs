@@ -1,25 +1,18 @@
 use crate::fonts::{FaceId, FontBook, Ink};
 use crate::scene::{self, GlyphRun, Item, PathOp, Rect, Stroke};
 use crate::subst::Rules;
-use hwp_model::{Equation, FontFace};
-use ttoryeot_equation::{Face, FaceKind, Frame, Metrics};
-
-fn baseline_fraction(equation: &Equation) -> f32 {
-    if equation.baseline > 0.0 && equation.baseline <= 100.0 {
-        equation.baseline as f32 / 100.0
-    } else {
-        0.85
-    }
-}
+use hwp_model::Equation;
+use hwp_model::FontFace;
+pub(crate) use ttoryeot_equation::baseline_fraction;
+use ttoryeot_equation::{Face, FaceKind, Frame, Metrics, typeset};
 
 pub(crate) fn items(fonts: &mut FontBook, equation: &Equation, rect: Rect) -> Vec<Item> {
-    let rules = Rules::builtin();
-    let Some(faces) = Faces::resolve(fonts, rules, &equation.font) else {
+    let Some(faces) = Faces::resolve(fonts, Rules::builtin(), &equation.font) else {
         return Vec::new();
     };
-    let pua = faces.pua;
-    let mut painter = EquationPainter::new(fonts, faces);
-    let Some(frame) = ttoryeot_equation::layout(equation, pua, &mut painter) else {
+    let size = crate::layout::pt(equation.size).max(1.0);
+    let mut painter = Painter::new(fonts, faces);
+    let Some(frame) = typeset(equation, size, painter.faces.pua, &mut painter) else {
         return Vec::new();
     };
     painter.ops(&frame, rect, baseline_fraction(equation), equation.color)
@@ -150,9 +143,10 @@ impl Faces {
     }
 }
 
-struct EquationPainter<'a> {
+struct Painter<'a> {
     fonts: &'a mut FontBook,
     faces: Faces,
+
     fallbacks: Vec<FaceId>,
 }
 
@@ -165,25 +159,7 @@ fn is_stale(frame: &Frame, rect: Rect) -> bool {
     height_ratio > 1.2 || height_ratio < 0.7 || width_ratio > 1.45 || width_ratio < 0.55
 }
 
-impl Metrics for EquationPainter<'_> {
-    fn advance(&mut self, text: &str, face: Face) -> f32 {
-        let (id, _, _) = self.faces.of(face);
-        let mut width = 0.0;
-        for character in text.chars() {
-            if let Some(info) = self.fonts.glyph(id, character) {
-                width += info.advance;
-            }
-        }
-        width
-    }
-
-    fn ink(&mut self, text: &str, face: Face) -> Ink {
-        let (id, _, _) = self.faces.of(face);
-        self.fonts.ink(id, text)
-    }
-}
-
-impl<'a> EquationPainter<'a> {
+impl<'a> Painter<'a> {
     fn new(fonts: &'a mut FontBook, faces: Faces) -> Self {
         let rules = Rules::builtin();
         let fallbacks = rules
@@ -193,6 +169,7 @@ impl<'a> EquationPainter<'a> {
             .chain(&rules.fallback_gothic)
             .filter_map(|name| fonts.find(name, false).map(|(id, _)| id))
             .collect();
+
         Self {
             fonts,
             faces,
@@ -275,7 +252,8 @@ impl<'a> EquationPainter<'a> {
                 face,
                 size: run.size,
                 origin: (left + run.x * scale, baseline),
-                scale_x: scale * run.hs,
+                scale_x: scale,
+                pdf_character_spacing: None,
                 italic: synthetic_italic,
                 bold_stroke: stroke,
                 color,
@@ -316,5 +294,63 @@ impl<'a> EquationPainter<'a> {
             });
         }
         items
+    }
+}
+
+impl Metrics for Painter<'_> {
+    fn width(&mut self, text: &str, face: Face, size: f32) -> f32 {
+        let (id, _, _) = self.select(text, face);
+        let mut width = 0.0;
+        for character in text.chars() {
+            if let Some(info) = self.fonts.glyph(id, character) {
+                width += info.advance;
+            }
+        }
+        width * size
+    }
+
+    fn ink(&mut self, text: &str, face: Face, size: f32) -> Ink {
+        let (id, _, _) = self.select(text, face);
+        let ink = self.fonts.ink(id, text);
+        Ink {
+            min_x: ink.min_x * size,
+            max_x: ink.max_x * size,
+            min_y: ink.min_y * size,
+            max_y: ink.max_y * size,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Faces, Painter};
+    use crate::fonts::FontBook;
+    use ttoryeot_equation::{Face, FaceKind, Metrics};
+
+    #[test]
+    fn measures_with_the_face_that_paints() {
+        let mut fonts = FontBook::scan(&["../assets/fonts/LiberationSans-Regular.ttf".into()]);
+        let real = fonts.any_face().expect("Liberation Sans");
+        let missing = (real + 1, false);
+        let mut painter = Painter {
+            fonts: &mut fonts,
+            faces: Faces {
+                pua: false,
+                math: missing,
+                math_bold: missing,
+                italic: None,
+                italic_bold: None,
+                text: missing,
+                text_bold: missing,
+            },
+            fallbacks: vec![real],
+        };
+        let face = Face {
+            kind: FaceKind::Math,
+            bold: false,
+        };
+        assert!(painter.width("x", face, 10.0) > 0.0);
+        let ink = painter.ink("x", face, 10.0);
+        assert!(ink.max_x > ink.min_x);
     }
 }

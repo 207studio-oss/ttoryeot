@@ -1,5 +1,3 @@
-//! ODF 방식(PBKDF2-HMAC-SHA1 → AES-256-CBC, sha256-1k 검사합)으로 HWPX 항목을 봉인하는 시험용 도구.
-
 use std::io::Write;
 
 use aes::cipher::{BlockCipherEncrypt, KeyInit};

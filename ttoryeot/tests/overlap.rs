@@ -1,5 +1,3 @@
-//! 겹침을 허용하지 않는 개체: 앞 개체 아래로 내려가도 본문에 안 들어가면 다음 쪽 본문 맨 위에 놓인다.
-
 use hwp_core::{
     Border, BorderFill, Cell, Document, LineSeg, Margins, Paragraph, Pos, Run, RunItem, Section,
     Table,
@@ -7,10 +5,8 @@ use hwp_core::{
 use ttoryeot::fonts::FontBook;
 use ttoryeot::scene::{Item, PathOp};
 
-// 선은 쪽 원점과 원점에서의 거리를 따로 격자에 맞추므로 원래 자리에서 격자 한 칸까지 벗어난다.
 const LINE_TOLERANCE: f32 = 72.0 / 600.0;
 
-/// 문단 기준으로 띄운 한 칸 표. 칸 테두리 `fill`, 바깥 여백 위아래 283.
 fn table(
     text_wrap: &str,
     allow_overlap: bool,
@@ -45,8 +41,6 @@ fn table(
     })
 }
 
-/// 테두리 없는 어울림 표(높이 40000) 위에 자리 차지 표(높이 30000, 위 테두리)를 겹쳐 띄운 문서.
-/// 쪽 수와 둘째 표 위 테두리의 (쪽, y pt).
 fn second_table(allow_overlap: bool, inline_first: bool) -> (usize, (usize, f32)) {
     let mut first = table("SQUARE", false, 40000.0, 0.0, 0);
     if let RunItem::Table(table) = &mut first {
@@ -70,7 +64,6 @@ fn render_pair(first: RunItem, second: RunItem) -> (usize, Vec<(usize, f32)>) {
     render_line(first, second, seg)
 }
 
-/// 두 개체를 한 줄 `seg`에 담은 문서의 쪽 수와 가로 괘선의 (쪽, y pt).
 fn render_line(first: RunItem, second: RunItem, seg: LineSeg) -> (usize, Vec<(usize, f32)>) {
     let solid = Border {
         border_type: "SOLID".to_string(),
@@ -125,7 +118,6 @@ fn render_line(first: RunItem, second: RunItem, seg: LineSeg) -> (usize, Vec<(us
 #[test]
 fn overlapping_table_that_does_not_fit_below_moves_to_the_next_page_top() {
     let page = Section::default().page;
-    // 첫 표 아래(본문 위 + 400pt)로 내리면 본문 아래를 넘는다: 다음 쪽 본문 맨 위 + 바깥 여백, 세로 오프셋은 버린다.
     let expected = ((page.margin_top + page.header + 283.0) / 100.0) as f32;
     let (pages, (index, top)) = second_table(false, false);
     assert_eq!((pages, index), (2, 1));
@@ -307,7 +299,6 @@ fn floating_table_moved_to_the_next_page_keeps_its_continuation() {
 
 #[test]
 fn floating_table_clears_the_line_spacing_under_an_inline_table() {
-    // 글자처럼 놓인 표(2000 + 바깥 여백 566)가 든 줄 아래 줄 간격 780까지 비켜 간다.
     let mut inline = table("SQUARE", false, 2000.0, 0.0, 0);
     if let RunItem::Table(table) = &mut inline {
         table.pos.treat_as_char = true;
@@ -333,7 +324,6 @@ fn floating_table_clears_the_line_spacing_under_an_inline_table() {
 
 #[test]
 fn shorter_object_in_a_line_of_objects_only_puts_its_85_percent_on_the_baseline() {
-    // 글자 없이 높이 2000·1000 개체만 있는 줄(기준선 1700): 작은 개체의 아래는 기준선 + 150.
     let inline = |height| {
         let mut item = table("SQUARE", false, height, 0.0, 1);
         if let RunItem::Table(table) = &mut item {
@@ -363,7 +353,6 @@ fn shorter_object_in_a_line_of_objects_only_puts_its_85_percent_on_the_baseline(
 
 #[test]
 fn inline_object_shorter_than_its_line_sits_on_the_line_bottom() {
-    // 줄 높이 1600(기준선 1360) 안의 높이 1000 표: 한/글은 기준선이 아니라 줄 아래에 맞춘다.
     let mut inline = table("SQUARE", false, 1000.0, 0.0, 1);
     if let RunItem::Table(table) = &mut inline {
         table.pos.treat_as_char = true;

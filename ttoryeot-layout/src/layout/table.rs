@@ -1,30 +1,30 @@
+use super::block::{Block, FragmentLimits, Lines};
+use super::index::{
+    Boundary, FIT_TOLERANCE, Side, TableIndex, col_span, row_span, stored_row_heights,
+};
 use super::object::{Edge, LineGrid, border_items, frame_items};
 use super::record::Flags;
-use super::{Renderer, page_scale, pt};
+use super::{Renderer, body_height, body_rect, page_scale, pt};
 use crate::components::Kind;
 use crate::scene::{Item, Rect};
-use hwp_model::{Cell, Paragraph, Section, Table};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use hwp_model::{Cell, Paragraph, RunItem, Section, Table, line_ranges};
+use std::collections::HashMap;
+use std::sync::Arc;
 
-type Lines = HashMap<usize, BTreeSet<usize>>;
+struct Paged<'a> {
+    block: Block<'a>,
+    fragments: Vec<Lines>,
+}
 
-fn cell_fragments(cell: &Cell) -> Vec<Vec<(usize, usize)>> {
-    let mut out = vec![Vec::new()];
-    let mut last = -1.0;
-    let mut started = false;
-    for (pi, para) in cell.paragraphs.iter().enumerate() {
-        for (li, seg) in para.line_segs.iter().enumerate() {
-            if started && seg.vertpos <= last + 0.5 {
-                out.push(Vec::new());
-            }
-            started = true;
-            last = seg.vertpos;
-            if let Some(fragment) = out.last_mut() {
-                fragment.push((pi, li));
-            }
-        }
-    }
-    out
+struct Piece {
+    repeated: usize,
+    rows: Vec<(usize, f64)>,
+}
+
+struct Split<'a> {
+    pieces: Vec<Piece>,
+    cells: HashMap<usize, Paged<'a>>,
+    stretched: bool,
 }
 
 fn stack_offsets(cell: &Cell) -> Vec<f64> {
@@ -42,9 +42,17 @@ fn stack_offsets(cell: &Cell) -> Vec<f64> {
     offsets
 }
 
+fn lines_bottom(block: &Block<'_>, lines: &Lines) -> f64 {
+    lines
+        .iter()
+        .flat_map(|(pi, lines)| lines.iter().map(|li| &block.paragraphs[*pi].segs[*li]))
+        .map(|seg| seg.vertpos + seg.vertsize)
+        .fold(0.0, f64::max)
+}
+
 fn content_width(cell: &Cell, columns: &[f64], spacing: f64) -> f64 {
     let margins = cell.margins.left + cell.margins.right;
-    match index(cell.col, columns.len()) {
+    match index_in(cell.col, columns.len()) {
         Some(col) => {
             let end = columns.len().min(col + cell.col_span.max(1) as usize);
             (columns[col..end].iter().sum::<f64>() + (end - col).saturating_sub(1) as f64 * spacing
@@ -55,7 +63,6 @@ fn content_width(cell: &Cell, columns: &[f64], spacing: f64) -> f64 {
     }
 }
 
-const FIT_TOLERANCE: f64 = 100.0;
 const SETTLE_PASSES: usize = 3;
 
 fn spacing(table: &Table) -> f64 {
@@ -66,32 +73,29 @@ fn row_count(table: &Table) -> usize {
     table.rows.max(1) as usize
 }
 
-fn index(value: i32, len: usize) -> Option<usize> {
+fn index_in(value: i32, len: usize) -> Option<usize> {
     usize::try_from(value).ok().filter(|value| *value < len)
 }
 
+type Fills<'f> = HashMap<i32, &'f hwp_model::BorderFill>;
+
 fn vertical_at<'f>(
     table: &Table,
-    fills: &HashMap<i32, &'f hwp_model::BorderFill>,
+    index: &TableIndex,
+    fills: &Fills<'f>,
     row: usize,
     boundary: usize,
 ) -> Option<&'f hwp_model::Border> {
-    table
-        .cells
-        .iter()
-        .filter(|cell| {
-            let start = cell.row.max(0) as usize;
-            (start..start + cell.row_span.max(1) as usize).contains(&row)
-        })
-        .filter_map(|cell| {
+    let (row, boundary) = (row as i64, boundary as i64);
+    [Side::End, Side::Start]
+        .into_iter()
+        .filter_map(|side| {
+            let cell = &table.cells[index.at(Boundary::Column, boundary, side, row)?];
             let fill = fills.get(&cell.border_fill_id)?;
-            let start = cell.col.max(0) as usize;
-            let border = if start + cell.col_span.max(1) as usize == boundary {
+            let border = if side == Side::End {
                 &fill.right
-            } else if start == boundary {
-                &fill.left
             } else {
-                return None;
+                &fill.left
             };
             (border.border_type != "NONE").then_some(border)
         })
@@ -100,39 +104,35 @@ fn vertical_at<'f>(
 
 fn crossing_double<'f>(
     table: &Table,
-    fills: &HashMap<i32, &'f hwp_model::BorderFill>,
+    index: &TableIndex,
+    fills: &Fills<'f>,
     cell: &Cell,
     row: usize,
     col: usize,
 ) -> Option<&'f hwp_model::Border> {
     let line = if row == 0 {
-        cell.row
+        row_span(cell).start
     } else {
-        cell.row + cell.row_span.max(1)
+        row_span(cell).end
     };
     let boundary = if col == 0 {
-        cell.col
+        col_span(cell).start
     } else {
-        cell.col + cell.col_span.max(1)
+        col_span(cell).end
     };
     let edges = |beyond: bool| {
-        table.cells.iter().filter_map(move |other| {
-            let (start, end) = (other.col, other.col + other.col_span.max(1));
-            let side = if beyond == (col == 1) {
-                start == boundary
-            } else {
-                end == boundary
-            };
-            if !side {
-                return None;
-            }
+        let side = if beyond == (col == 1) {
+            Side::Start
+        } else {
+            Side::End
+        };
+        [line - 1, line].into_iter().filter_map(move |position| {
+            let other = &table.cells[index.at(Boundary::Column, boundary, side, position)?];
             let fill = fills.get(&other.border_fill_id)?;
-            let border = if other.row + other.row_span.max(1) == line {
-                &fill.bottom
-            } else if other.row == line {
-                &fill.top
+            let border = if position < line {
+                (row_span(other).end == line).then_some(&fill.bottom)?
             } else {
-                return None;
+                (row_span(other).start == line).then_some(&fill.top)?
             };
             (border.border_type != "NONE").then_some(border)
         })
@@ -142,44 +142,45 @@ fn crossing_double<'f>(
     (cross.border_type.starts_with("DOUBLE") && cross.width > own).then_some(cross)
 }
 
-fn left_neighbor<'t>(table: &'t Table, cell: &Cell, bottom: bool) -> Option<&'t Cell> {
+fn left_neighbor<'t>(
+    table: &'t Table,
+    index: &TableIndex,
+    cell: &Cell,
+    bottom: bool,
+) -> Option<&'t Cell> {
     let edge = |c: &Cell| {
         if bottom {
-            c.row + c.row_span.max(1)
+            row_span(c).end
         } else {
-            c.row
+            row_span(c).start
         }
     };
-    table
-        .cells
-        .iter()
-        .find(|other| other.col + other.col_span.max(1) == cell.col && edge(other) == edge(cell))
+    let position = if bottom { edge(cell) - 1 } else { edge(cell) };
+    let other = index.at(Boundary::Column, i64::from(cell.col), Side::End, position)?;
+    Some(&table.cells[other]).filter(|other| edge(other) == edge(cell))
 }
 
 fn border_joins(
     table: &Table,
+    index: &TableIndex,
     cell: &Cell,
-    fills: &HashMap<i32, &hwp_model::BorderFill>,
+    fills: &Fills<'_>,
     vertical: bool,
 ) -> [[bool; 2]; 2] {
-    let spans = |cell: &Cell| {
-        let rows = (cell.row, cell.row_span.max(1));
-        let cols = (cell.col, cell.col_span.max(1));
-        if vertical { (rows, cols) } else { (cols, rows) }
-    };
     let continues = |low: bool, forward: bool| {
-        let ((along, along_span), (across, across_span)) = spans(cell);
-        let next = if forward {
-            along + along_span
+        let (rows, cols) = (row_span(cell), col_span(cell));
+        let (along, across, boundary) = if vertical {
+            (rows, cols, Boundary::Column)
         } else {
-            along - 1
+            (cols, rows, Boundary::Row)
         };
-        let line = if low {
-            across
+        let next = if forward { along.end } else { along.start - 1 };
+        let (line, side) = if low {
+            (across.start, Side::Start)
         } else {
-            across + across_span - 1
+            (across.end, Side::End)
         };
-        let side = |fill: &hwp_model::BorderFill| {
+        let border = |fill: &hwp_model::BorderFill| {
             let border = match (vertical, low) {
                 (false, true) => &fill.top,
                 (false, false) => &fill.bottom,
@@ -188,22 +189,13 @@ fn border_joins(
             };
             (border.border_type.clone(), border.width)
         };
-        let Some(own) = fills.get(&cell.border_fill_id).map(|fill| side(fill)) else {
+        let Some(own) = fills.get(&cell.border_fill_id).map(|fill| border(fill)) else {
             return false;
         };
-        table.cells.iter().any(|other| {
-            let ((o_along, o_along_span), (o_across, o_across_span)) = spans(other);
-            let edge = if low {
-                o_across == line
-            } else {
-                o_across + o_across_span - 1 == line
-            };
-            (o_along..o_along + o_along_span).contains(&next)
-                && (o_across..o_across + o_across_span).contains(&line)
-                && edge
-                && fills
-                    .get(&other.border_fill_id)
-                    .is_some_and(|fill| side(fill) == own)
+        index.at(boundary, line, side, next).is_some_and(|other| {
+            fills
+                .get(&table.cells[other].border_fill_id)
+                .is_some_and(|fill| border(fill) == own)
         })
     };
     if vertical {
@@ -218,6 +210,7 @@ fn border_joins(
         ]
     }
 }
+
 fn grid_edges(len: usize, spans: &[(usize, usize, f64)], spacing: f64) -> Vec<Option<f64>> {
     let mut edges: Vec<Option<f64>> = vec![None; len + 1];
     edges[0] = Some(0.0);
@@ -236,84 +229,33 @@ fn grid_edges(len: usize, spans: &[(usize, usize, f64)], spacing: f64) -> Vec<Op
     edges
 }
 
-fn spans_across(table: &Table, row: usize) -> bool {
-    let row = i64::try_from(row).unwrap_or(i64::MAX);
-    table.cells.iter().any(|cell| {
-        let start = i64::from(cell.row);
-        cell.row_span > 1 && start < row && row < start + i64::from(cell.row_span)
-    })
-}
-
-fn stored_row_heights(table: &Table) -> Vec<f64> {
-    let mut heights = vec![0.0f64; row_count(table)];
-    for cell in &table.cells {
-        if cell.row_span == 1
-            && let Some(row) = index(cell.row, heights.len())
-        {
-            heights[row] = heights[row].max(cell.height);
-        }
-    }
-    heights
-}
-
-fn is_split_table(table: &Table) -> bool {
-    if table.page_break_mode == "NONE" || table.rows <= 0 {
-        return false;
-    }
-    if table
-        .cells
-        .iter()
-        .any(|cell| cell_fragments(cell).len() > 1)
-    {
-        return true;
-    }
-    table.height + 100.0
-        < stored_row_heights(table).iter().sum::<f64>() + f64::from(table.rows + 1) * spacing(table)
-}
-
 fn header_bottom_drawn(
     table: &Table,
-    fills: &HashMap<i32, &hwp_model::BorderFill>,
+    index: &TableIndex,
+    fills: &Fills<'_>,
     row: usize,
     cols: std::ops::Range<usize>,
 ) -> bool {
-    let mut above = table
-        .cells
-        .iter()
-        .filter(|cell| {
-            let start = usize::try_from(cell.col).unwrap_or(usize::MAX);
-            let end = start.saturating_add(cell.col_span.max(1) as usize);
-            let last = i64::from(cell.row) + i64::from(cell.row_span.max(1)) - 1;
-            last == row as i64 && start < cols.end && cols.start < end
-        })
+    let cols = cols.start as i64..cols.end as i64;
+    let mut above = index
+        .overlapping(Boundary::Row, row as i64 + 1, Side::End, cols)
         .peekable();
     above.peek().is_some()
         && above.all(|cell| {
             fills
-                .get(&cell.border_fill_id)
+                .get(&table.cells[cell].border_fill_id)
                 .is_some_and(|fill| fill.bottom.border_type != "NONE")
         })
 }
 
-fn repeated_header_rows(table: &Table) -> Vec<usize> {
-    if !table.repeat_header {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for row in 0..table.rows.max(0) {
-        let starting: Vec<&Cell> = table.cells.iter().filter(|cell| cell.row == row).collect();
-        if starting.is_empty()
-            || !starting.iter().all(|cell| cell.row_span == 1)
-            || !starting.iter().any(|cell| cell.header)
-        {
-            break;
-        }
-        out.push(row as usize);
-    }
-    out
-}
-
 impl<'a> Renderer<'a> {
+    fn table_index(&mut self, table: &'a Table) -> Arc<TableIndex> {
+        self.table_indexes
+            .entry(table as *const Table as usize)
+            .or_insert_with(|| Arc::new(TableIndex::new(table)))
+            .clone()
+    }
+
     pub(crate) fn grid(&mut self, table: &'a Table) -> (Vec<f64>, Vec<f64>) {
         let key = table as *const Table as usize;
         if let Some(grid) = self.grids.get(&key) {
@@ -324,7 +266,7 @@ impl<'a> Renderer<'a> {
         let mut rows = vec![0.0f64; row_count(table)];
         for cell in &table.cells {
             if cell.col_span == 1
-                && let Some(col) = index(cell.col, columns.len())
+                && let Some(col) = index_in(cell.col, columns.len())
             {
                 columns[col] = columns[col].max(cell.width);
             }
@@ -335,7 +277,7 @@ impl<'a> Renderer<'a> {
             .filter(|(_, width)| **width > 0.0)
             .map(|(col, width)| (col, col + 1, *width))
             .chain(table.cells.iter().filter_map(|cell| {
-                let col = index(cell.col, columns.len())?;
+                let col = index_in(cell.col, columns.len())?;
                 let end = columns.len().min(col + cell.col_span.max(1) as usize);
                 (cell.col_span > 1 && cell.width > 0.0).then_some((col, end, cell.width))
             }))
@@ -350,7 +292,7 @@ impl<'a> Renderer<'a> {
         }
         for cell in &table.cells {
             if cell.col_span > 1
-                && let Some(col) = index(cell.col, columns.len())
+                && let Some(col) = index_in(cell.col, columns.len())
             {
                 let span: Vec<usize> =
                     (col..columns.len().min(col + cell.col_span as usize)).collect();
@@ -381,15 +323,16 @@ impl<'a> Renderer<'a> {
             .iter()
             .map(|cell| content_width(cell, &columns, spacing))
             .collect();
-        let split_table = is_split_table(table);
+        let split_table = self.table_index(table).split;
         let contents: Vec<f64> = table
             .cells
             .iter()
             .zip(&widths)
             .map(|(cell, width)| {
-                if index(cell.col, columns.len()).is_some() && index(cell.row, rows.len()).is_some()
+                if index_in(cell.col, columns.len()).is_some()
+                    && index_in(cell.row, rows.len()).is_some()
                 {
-                    self.saved_cell_content_height(cell, None, Some(*width), !split_table)
+                    self.saved_cell_content_height(cell, *width, !split_table)
                 } else {
                     0.0
                 }
@@ -397,7 +340,7 @@ impl<'a> Renderer<'a> {
             .collect();
         for (cell, content) in table.cells.iter().zip(&contents) {
             if cell.row_span == 1
-                && let Some(row) = index(cell.row, rows.len())
+                && let Some(row) = index_in(cell.row, rows.len())
             {
                 rows[row] = rows[row].max(
                     cell.height
@@ -411,7 +354,7 @@ impl<'a> Renderer<'a> {
             .filter(|(_, height)| **height > 0.0)
             .map(|(row, height)| (row, row + 1, *height))
             .chain(table.cells.iter().filter_map(|cell| {
-                let row = index(cell.row, rows.len())?;
+                let row = index_in(cell.row, rows.len())?;
                 let end = rows.len().min(row + cell.row_span.max(1) as usize);
                 (cell.row_span > 1 && cell.height > 0.0).then_some((row, end, cell.height))
             }))
@@ -426,7 +369,7 @@ impl<'a> Renderer<'a> {
         }
         for (cell, content) in table.cells.iter().zip(&contents) {
             if cell.row_span > 1
-                && let Some(row) = index(cell.row, rows.len())
+                && let Some(row) = index_in(cell.row, rows.len())
             {
                 let span: Vec<usize> =
                     (row..rows.len().min(row + cell.row_span as usize)).collect();
@@ -459,7 +402,7 @@ impl<'a> Renderer<'a> {
     }
 
     pub(crate) fn stacked_growth(&mut self, table: &'a Table, line_height: f64) -> f64 {
-        if is_split_table(table)
+        if self.table_index(table).split
             || !table.cells.iter().any(|cell| {
                 stack_offsets(cell).iter().any(|offset| *offset > 0.0)
                     || cell.paragraphs.iter().any(|para| para.line_segs.is_empty())
@@ -485,13 +428,13 @@ impl<'a> Renderer<'a> {
     ) -> Vec<f64> {
         let spacing = spacing(table);
         let measured = drawn.unwrap_or(rows);
-        let restack = !is_split_table(table);
+        let restack = !self.table_index(table).split;
         let mut extra = vec![0.0f64; rows.len()];
         for cell in &table.cells {
             if cell.row_span <= 1 {
                 continue;
             }
-            let Some(row) = index(cell.row, rows.len()) else {
+            let Some(row) = index_in(cell.row, rows.len()) else {
                 continue;
             };
             let end = rows.len().min(row + cell.row_span as usize);
@@ -499,7 +442,7 @@ impl<'a> Renderer<'a> {
                 continue;
             };
             let width = content_width(cell, columns, spacing);
-            let content = self.saved_cell_content_height(cell, None, Some(width), restack)
+            let content = self.saved_cell_content_height(cell, width, restack)
                 + cell.margins.top
                 + cell.margins.bottom;
             let need = cell.height.max(content);
@@ -512,65 +455,64 @@ impl<'a> Renderer<'a> {
         extra
     }
 
-    pub(crate) fn saved_cell_content_height(
-        &mut self,
-        cell: &'a Cell,
-        lines: Option<&Lines>,
-        width: Option<f64>,
-        restack: bool,
-    ) -> f64 {
-        let width = width
-            .unwrap_or(cell.width - cell.margins.left - cell.margins.right)
-            .max(0.0);
+    fn squeezed<T>(&mut self, cell: &Cell, run: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = std::mem::replace(&mut self.cell_squeeze, cell.line_wrap == "SQUEEZE");
+        let out = run(self);
+        self.cell_squeeze = saved;
+        out
+    }
+
+    fn cell_block(&mut self, cell: &'a Cell, width: f64, restack: bool) -> Block<'a> {
         let offsets = if restack {
             stack_offsets(cell)
         } else {
-            vec![0.0; cell.paragraphs.len()]
+            Vec::new()
         };
-        let mut bottom = 0.0f64;
-        let mut next_top = 0.0f64;
-        for (pi, para) in cell.paragraphs.iter().enumerate() {
-            let pp = self.para_pr(para.para_pr_id);
-            let offset = offsets[pi];
-            if para.line_segs.is_empty() {
-                if lines.is_none_or(|lines| lines.contains_key(&pi)) {
-                    let segs = self.flow_segs(para, width, next_top + pp.prev);
-                    if let Some(last) = segs.last() {
-                        bottom = bottom.max(last.vertpos + last.vertsize);
-                        next_top = last.vertpos + last.vertsize + last.spacing + pp.next;
-                    }
-                }
-                continue;
-            }
-            let selected: Vec<usize> = (0..para.line_segs.len())
-                .filter(|li| {
-                    lines.is_none_or(|lines| lines.get(&pi).is_some_and(|set| set.contains(li)))
-                })
-                .collect();
-            for li in &selected {
-                let seg = &para.line_segs[*li];
-                bottom = bottom.max(seg.vertpos + offset + seg.vertsize);
-                next_top = seg.vertpos + offset + seg.vertsize + seg.spacing + pp.next;
-            }
-            bottom = bottom.max(self.floating_bottom(para, &selected, offset));
-        }
-        bottom
+        self.squeezed(cell, |renderer| {
+            renderer.measure_block(&cell.paragraphs, width.max(0.0), &offsets)
+        })
     }
 
-    fn floating_bottom(&mut self, para: &'a Paragraph, selected: &[usize], offset: f64) -> f64 {
+    fn cell_height(&mut self, cell: &'a Cell, block: &Block<'a>, only: Option<&Lines>) -> f64 {
+        self.squeezed(cell, |renderer| {
+            let mut bottom = 0.0f64;
+            for (pi, (para, resolved)) in cell.paragraphs.iter().zip(&block.paragraphs).enumerate()
+            {
+                let selected: Vec<usize> = match only {
+                    Some(only) => match only.get(&pi) {
+                        Some(lines) => lines.iter().copied().collect(),
+                        None => continue,
+                    },
+                    None => (0..resolved.segs.len()).collect(),
+                };
+                for li in &selected {
+                    let seg = &resolved.segs[*li];
+                    bottom = bottom.max(seg.vertpos + seg.vertsize);
+                }
+                bottom =
+                    bottom.max(renderer.floating_bottom_in_segs(para, &resolved.segs, &selected));
+            }
+            bottom
+        })
+    }
+
+    fn saved_cell_content_height(&mut self, cell: &'a Cell, width: f64, restack: bool) -> f64 {
+        let block = self.cell_block(cell, width, restack);
+        self.cell_height(cell, &block, None)
+    }
+
+    fn floating_bottom_in_segs(
+        &mut self,
+        para: &'a Paragraph,
+        segs: &[hwp_model::LineSeg],
+        selected: &[usize],
+    ) -> f64 {
         let stream = self.atoms(para);
-        let segs = &para.line_segs;
+        let ranges = line_ranges(segs, stream.len());
         let mut bottom = 0.0f64;
         for li in selected {
-            let top = segs[*li].vertpos + offset;
-            let start = (segs[*li].textpos.max(0) as usize).min(stream.len());
-            let end = segs
-                .get(li + 1)
-                .map_or(stream.len(), |next| {
-                    (next.textpos.max(0) as usize).min(stream.len())
-                })
-                .max(start);
-            for atom in &stream[start..end] {
+            let top = segs[*li].vertpos;
+            for atom in &stream[ranges[*li].clone()] {
                 let Some(item) = atom.object else {
                     continue;
                 };
@@ -598,7 +540,7 @@ impl<'a> Renderer<'a> {
         section: &'a Section,
     ) {
         let (columns, natural) = self.grid(table);
-        let extra = if is_split_table(table) {
+        let extra = if self.table_index(table).split {
             self.merged_extra(table, &columns, &natural, None)
         } else {
             vec![0.0; natural.len()]
@@ -609,24 +551,32 @@ impl<'a> Renderer<'a> {
             .map(|(height, extra)| height + extra)
             .enumerate()
             .collect();
-        self.draw_table_piece(table, &columns, &rows, &|_| None, origin, section);
+        self.draw_table_piece(
+            table,
+            &columns,
+            &rows,
+            &|_| None,
+            &HashMap::new(),
+            origin,
+            section,
+        );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_table_piece(
         &mut self,
         table: &'a Table,
         columns: &[f64],
         rows: &[(usize, f64)],
         fragment: &dyn Fn(usize) -> Option<usize>,
+        paged: &HashMap<usize, Paged<'a>>,
         origin: (f32, f32),
         section: &'a Section,
     ) {
         let page = &section.page;
         let grid = if page_scale(self.doc.track_changes, pt(page.width), section) == 1.0 {
-            LineGrid::Body(
-                pt(page.margin_left + page.gutter),
-                pt(page.margin_top + page.header),
-            )
+            let body = body_rect(page);
+            LineGrid::Body(body.x, body.y)
         } else {
             LineGrid::Scaled
         };
@@ -639,12 +589,13 @@ impl<'a> Renderer<'a> {
         for (_, height) in rows {
             row_y.push(row_y[row_y.len() - 1] + pt(*height) + spacing);
         }
-        let restack = !is_split_table(table);
-        let headers = repeated_header_rows(table);
+        let index = self.table_index(table);
+        let restack = !index.split;
         let leading = rows
             .iter()
-            .zip(&headers)
-            .take_while(|((row, _), header)| row == *header)
+            .take(index.header_rows)
+            .enumerate()
+            .take_while(|(at, (row, _))| at == row)
             .count();
         let repeated = match rows.get(leading) {
             Some((row, _)) if leading > 0 && *row != leading => leading,
@@ -663,19 +614,18 @@ impl<'a> Renderer<'a> {
             col_x[col_x.len() - 1],
             row_y[row_y.len() - 1],
         ));
-        for (ci, cell) in table.cells.iter().enumerate() {
-            let Some(col) = index(cell.col, columns.len()) else {
+        for ci in index.cells_in(table, rows) {
+            let cell = &table.cells[ci];
+            let Some(col) = index_in(cell.col, columns.len()) else {
                 continue;
             };
-            let span = i64::from(cell.row)..i64::from(cell.row) + i64::from(cell.row_span.max(1));
-            let (Some(first), Some(last)) = (
-                rows.iter()
-                    .position(|(row, _)| span.contains(&(*row as i64))),
-                rows.iter()
-                    .rposition(|(row, _)| span.contains(&(*row as i64))),
-            ) else {
+            let span = row_span(cell);
+            let first = rows.partition_point(|(row, _)| (*row as i64) < span.start);
+            let end_row = rows.partition_point(|(row, _)| (*row as i64) < span.end);
+            if first >= end_row {
                 continue;
-            };
+            }
+            let last = end_row - 1;
             let x = origin.0 + col_x[col];
             let y = origin.1 + row_y[first];
             let end = (col + cell.col_span.max(1) as usize).min(col_x.len() - 1);
@@ -715,65 +665,63 @@ impl<'a> Renderer<'a> {
                 rect.width - pt(margins.left + margins.right),
                 rect.height - pt(margins.top + margins.bottom),
             );
-            let only: Option<Lines> = fragment(ci).map(|k| {
-                let mut map = Lines::new();
-                if let Some(lines) = cell_fragments(cell).get(k) {
-                    for (pi, li) in lines {
-                        map.entry(*pi).or_default().insert(*li);
-                    }
+            let width = f64::from(inner.width.max(0.0)) * 100.0;
+            let computed;
+            let cell_paged = match paged.get(&ci) {
+                Some(cell_paged) => cell_paged,
+                None => {
+                    let mut block = self.cell_block(cell, width, restack);
+                    let fragments = match fragment(ci) {
+                        Some(_) => block.fragments(&cell.paragraphs, None),
+                        None => Vec::new(),
+                    };
+                    computed = Paged { block, fragments };
+                    &computed
                 }
-                if k == 0 {
-                    for (pi, para) in cell.paragraphs.iter().enumerate() {
-                        if para.line_segs.is_empty() {
-                            map.insert(pi, BTreeSet::new());
-                        }
-                    }
-                }
-                map
-            });
-            let content = pt(self.saved_cell_content_height(
-                cell,
-                only.as_ref(),
-                Some(f64::from(inner.width.max(0.0)) * 100.0),
-                restack,
-            ));
-            let offsets = if restack {
-                stack_offsets(cell)
-            } else {
-                vec![0.0; cell.paragraphs.len()]
             };
+            let only: Option<Lines> =
+                fragment(ci).map(|k| cell_paged.fragments.get(k).cloned().unwrap_or_default());
+            let content = pt(self.cell_height(cell, &cell_paged.block, only.as_ref()));
             let dy = match cell.vert_align.as_str() {
                 "CENTER" => ((inner.height - content) / 2.0).max(0.0),
                 "BOTTOM" => (inner.height - content).max(0.0),
                 _ => 0.0,
             };
-            let mut last_vert = -1.0;
+            let prev_squeeze = self.cell_squeeze;
+            self.cell_squeeze = cell.line_wrap == "SQUEEZE";
             self.add(Item::Clip(rect));
-            for (pi, para) in cell.paragraphs.iter().enumerate() {
+            for (pi, (para, resolved)) in cell
+                .paragraphs
+                .iter()
+                .zip(&cell_paged.block.paragraphs)
+                .enumerate()
+            {
                 let lines = match &only {
                     Some(only) => match only.get(&pi) {
-                        Some(lines) => (!para.line_segs.is_empty()).then_some(lines),
+                        Some(lines) => Some(lines),
                         None => continue,
                     },
                     None => None,
                 };
-                self.layout_paragraph(
+                self.draw_resolved(
                     para,
-                    (inner.x, inner.y + dy + pt(offsets[pi])),
+                    &resolved.segs,
+                    (inner.x, inner.y + dy),
                     inner.width,
                     section,
-                    false,
-                    &mut last_vert,
                     lines,
                 );
             }
+            self.cell_squeeze = prev_squeeze;
             self.add(Item::Pop);
             if let Some(fill) = fill {
-                let joins = border_joins(table, cell, &self.border_fills, false);
-                let mut vertical_joins = border_joins(table, cell, &self.border_fills, true);
+                let joins = border_joins(table, &index, cell, &self.border_fills, false);
+                let mut vertical_joins =
+                    border_joins(table, &index, cell, &self.border_fills, true);
                 for (corner, joined) in vertical_joins.iter_mut().enumerate() {
-                    if let Some(left) = left_neighbor(table, cell, corner == 1) {
-                        joined[0] &= border_joins(table, left, &self.border_fills, true)[corner][1];
+                    if let Some(left) = left_neighbor(table, &index, cell, corner == 1) {
+                        joined[0] &=
+                            border_joins(table, &index, left, &self.border_fills, true)[corner][1];
                     }
                 }
                 let bottom = if repeated > 0 && last + 1 == repeated {
@@ -785,13 +733,15 @@ impl<'a> Renderer<'a> {
                     && first == repeated
                     && header_bottom_drawn(
                         table,
+                        &index,
                         &self.border_fills,
                         rows[repeated - 1].0,
                         col..end,
                     );
                 let above = match first.checked_sub(1).map(|prev| rows[prev].0) {
-                    Some(prev) if prev + 1 == rows[first].0 => [col, end]
-                        .map(|boundary| vertical_at(table, &self.border_fills, prev, boundary)),
+                    Some(prev) if prev + 1 == rows[first].0 => [col, end].map(|boundary| {
+                        vertical_at(table, &index, &self.border_fills, prev, boundary)
+                    }),
                     _ => [None; 2],
                 };
                 frame_items(
@@ -810,7 +760,9 @@ impl<'a> Renderer<'a> {
                     vertical_joins,
                     above,
                     [0, 1].map(|row| {
-                        [0, 1].map(|col| crossing_double(table, &self.border_fills, cell, row, col))
+                        [0, 1].map(|col| {
+                            crossing_double(table, &index, &self.border_fills, cell, row, col)
+                        })
                     }),
                     &mut borders,
                 );
@@ -869,76 +821,63 @@ impl<'a> Renderer<'a> {
         table: &'a Table,
         capacity: f64,
         first_capacity: f64,
-    ) -> (Vec<Vec<(usize, f64)>>, bool) {
-        let saved = is_split_table(table);
+        caption_top: f64,
+        caption_bottom: f64,
+    ) -> Split<'a> {
+        let index = self.table_index(table);
+        let saved = index.split;
         let (columns, natural) = self.grid(table);
         let stored = stored_row_heights(table);
         let spacing = spacing(table);
         let count = natural.len();
-        let mut fragment_count = vec![1usize; count];
         let mut fragment_heights: Vec<Vec<f64>> = vec![Vec::new(); count];
-        for cell in &table.cells {
-            if cell.row_span != 1 {
-                continue;
-            }
-            let Some(row) = index(cell.row, count) else {
-                continue;
-            };
-            let fragments = cell_fragments(cell);
-            fragment_count[row] = fragment_count[row].max(fragments.len());
-            for (k, fragment) in fragments.iter().enumerate() {
-                let height = fragment
-                    .iter()
-                    .map(|(pi, li)| {
-                        let seg = &cell.paragraphs[*pi].line_segs[*li];
-                        seg.vertpos + seg.vertsize
-                    })
-                    .fold(0.0, f64::max)
-                    + cell.margins.top
-                    + cell.margins.bottom;
-                let list = &mut fragment_heights[row];
-                if list.len() <= k {
-                    list.resize(k + 1, 0.0);
-                }
-                list[k] = list[k].max(height);
-            }
-        }
         let mut content = vec![0.0f64; count];
-        for cell in &table.cells {
-            if cell.row_span != 1 {
-                continue;
-            }
-            let Some(row) = index(cell.row, count) else {
-                continue;
-            };
-            if fragment_count[row] > 1 {
-                continue;
-            }
-            let width = content_width(cell, &columns, spacing);
-            let height = self.saved_cell_content_height(cell, None, Some(width), !saved)
-                + cell.margins.top
-                + cell.margins.bottom;
-            content[row] = content[row].max(height);
-        }
         let mut cut_reserve = vec![0.0f64; count];
-        for cell in &table.cells {
+        let mut reflowed: Vec<Vec<(usize, Block<'a>)>> = (0..count).map(|_| Vec::new()).collect();
+        for (ci, cell) in table.cells.iter().enumerate() {
             if cell.row_span != 1 {
                 continue;
             }
-            let Some(row) = index(cell.row, count) else {
+            let Some(row) = index_in(cell.row, count) else {
                 continue;
             };
+            let margins = cell.margins.top + cell.margins.bottom;
             let line = self
                 .border_fills
                 .get(&cell.border_fill_id)
                 .filter(|fill| fill.bottom.border_type != "NONE")
                 .map_or(0.0, |fill| fill.bottom.width * 7200.0 / 25.4);
             cut_reserve[row] = cut_reserve[row].max(cell.margins.bottom - line);
+            let mut block = Block::stored(&cell.paragraphs);
+            let fragments = block.fragments(&cell.paragraphs, None);
+            let list = &mut fragment_heights[row];
+            list.resize(list.len().max(fragments.len()), 0.0);
+            for (k, fragment) in fragments.iter().enumerate() {
+                list[k] = list[k].max(lines_bottom(&block, fragment) + margins);
+            }
+            let width = content_width(cell, &columns, spacing);
+            let measured = self.cell_block(cell, width, !saved);
+            content[row] = content[row].max(self.cell_height(cell, &measured, None) + margins);
+            if cell.paragraphs.iter().any(|para| para.line_segs.is_empty()) {
+                reflowed[row].push((ci, measured));
+            }
         }
-        let header_rows = repeated_header_rows(table);
-        let mut stretched = false;
-        let mut build = |heights: &[f64]| -> Vec<Vec<(usize, f64)>> {
-            let mut pieces: Vec<Vec<(usize, f64)>> = vec![Vec::new()];
+        let header_rows = index.header_rows.min(count);
+        let build = |heights: &[f64]| -> Split<'a> {
+            let header: f64 = heights[..header_rows]
+                .iter()
+                .map(|height| height + spacing)
+                .sum();
+            let repeats = |row: usize, need: f64| {
+                row >= header_rows
+                    && spacing + header + need + spacing <= capacity - spacing + FIT_TOLERANCE
+            };
+            let mut pieces = vec![Piece {
+                repeated: 0,
+                rows: Vec::new(),
+            }];
+            let mut cells = HashMap::new();
+            let mut stretched = false;
             let mut used = spacing;
             let mut cap = if saved && table.height > 0.0 {
                 table.height
@@ -946,135 +885,220 @@ impl<'a> Renderer<'a> {
                 first_capacity
             } - spacing;
             let mut body_rows = 0;
-            let new_piece = |pieces: &mut Vec<Vec<(usize, f64)>>,
+            let new_piece = |pieces: &mut Vec<Piece>,
                              used: &mut f64,
                              cap: &mut f64,
-                             body_rows: &mut usize| {
-                let mut piece = Vec::new();
+                             body_rows: &mut usize,
+                             row: usize,
+                             need: f64| {
+                let repeated = if repeats(row, need) { header_rows } else { 0 };
                 *used = spacing;
                 *cap = capacity - spacing;
-                *body_rows = 0;
-                for row in &header_rows {
-                    piece.push((*row, heights[*row]));
-                    *used += heights[*row] + spacing;
+                if pieces.len() == 1 && pieces[0].rows.is_empty() {
+                    *cap -= caption_top;
                 }
-                pieces.push(piece);
+                *body_rows = 0;
+                let rows = (0..repeated).map(|row| (row, heights[row])).collect();
+                if repeated > 0 {
+                    *used += header;
+                }
+                pieces.push(Piece { repeated, rows });
             };
             for row in 0..count {
+                let tail = if row + 1 == count {
+                    caption_bottom
+                } else {
+                    0.0
+                };
                 let row_stored = if stored[row] > 0.0 {
                     stored[row]
                 } else {
                     heights[row]
                 };
-                if fragment_count[row] > 1 {
+                let mut fragments = fragment_heights[row].clone();
+                let head = if row == 0 { caption_top } else { 0.0 };
+                if !reflowed[row].is_empty()
+                    && spacing + heights[row] + spacing + head + tail
+                        > capacity - spacing + FIT_TOLERANCE
+                {
+                    let need = reflowed[row]
+                        .iter()
+                        .filter_map(|(ci, block)| {
+                            let margins = &table.cells[*ci].margins;
+                            let seg = block.paragraphs.iter().find_map(|para| para.segs.first())?;
+                            Some(seg.vertpos + seg.vertsize + margins.top + margins.bottom)
+                        })
+                        .fold(0.0, f64::max);
+                    if cap - used - spacing < need
+                        && (body_rows > 0 || (pieces.len() == 1 && cap < capacity - spacing))
+                    {
+                        new_piece(&mut pieces, &mut used, &mut cap, &mut body_rows, row, need);
+                    }
+                    let first = cap - used - spacing;
+                    let rest =
+                        capacity - 3.0 * spacing - if repeats(row, need) { header } else { 0.0 };
+                    for (ci, block) in &reflowed[row] {
+                        let cell = &table.cells[*ci];
+                        let margins = cell.margins.top + cell.margins.bottom;
+                        let mut block = block.clone();
+                        let lines = block.fragments(
+                            &cell.paragraphs,
+                            Some(FragmentLimits {
+                                first: first - margins,
+                                rest: rest - margins,
+                                after_last: tail,
+                            }),
+                        );
+                        fragments.resize(fragments.len().max(lines.len()), 0.0);
+                        for (k, fragment) in lines.iter().enumerate() {
+                            fragments[k] =
+                                fragments[k].max(lines_bottom(&block, fragment) + margins);
+                        }
+                        cells.insert(
+                            *ci,
+                            Paged {
+                                block,
+                                fragments: lines,
+                            },
+                        );
+                    }
+                }
+                if fragments.len() > 1 {
                     let mut done = 0.0;
-                    for k in 0..fragment_count[row] {
-                        let height = fragment_heights[row].get(k).copied().unwrap_or(0.0);
-                        if k + 1 < fragment_count[row] {
+                    for (k, height) in fragments.iter().copied().enumerate() {
+                        if let Some(&next) = fragments.get(k + 1) {
                             let part = (cap - used - spacing).max(height);
                             if let Some(piece) = pieces.last_mut() {
-                                piece.push((row, part));
+                                piece.rows.push((row, part));
                             }
                             done += part;
-                            new_piece(&mut pieces, &mut used, &mut cap, &mut body_rows);
+                            new_piece(&mut pieces, &mut used, &mut cap, &mut body_rows, row, next);
                         } else {
                             let part = height.max(row_stored - done);
                             if let Some(piece) = pieces.last_mut() {
-                                piece.push((row, part));
+                                piece.rows.push((row, part));
                             }
                             used += part + spacing;
                             body_rows += 1;
                         }
                     }
-                } else if used + heights[row] + spacing <= cap + FIT_TOLERANCE {
+                } else if used + heights[row] + spacing + tail <= cap + FIT_TOLERANCE {
                     if let Some(piece) = pieces.last_mut() {
-                        piece.push((row, heights[row]));
+                        piece.rows.push((row, heights[row]));
                     }
                     used += heights[row] + spacing;
                     body_rows += 1;
                 } else if saved
                     && (body_rows > 0 || pieces.len() == 1)
                     && content[row] < heights[row]
-                    && used + content[row] + spacing <= cap + FIT_TOLERANCE
+                    && used + content[row] + spacing + tail <= cap + FIT_TOLERANCE
                 {
                     let reserve = if pieces.len() > 1 {
                         cut_reserve[row]
                     } else {
                         0.0
                     };
-                    let part = (cap - used - spacing - reserve).max(0.0);
+                    let part = (cap - used - spacing - reserve - tail).max(0.0);
                     if let Some(piece) = pieces.last_mut() {
-                        piece.push((row, part));
+                        piece.rows.push((row, part));
                     }
                     stretched = true;
                     if row + 1 < count {
-                        new_piece(&mut pieces, &mut used, &mut cap, &mut body_rows);
+                        new_piece(
+                            &mut pieces,
+                            &mut used,
+                            &mut cap,
+                            &mut body_rows,
+                            row + 1,
+                            heights[row + 1],
+                        );
                     }
                 } else {
                     if body_rows > 0 || (!saved && pieces.len() == 1 && cap < capacity - spacing) {
-                        if spans_across(table, row)
+                        if index.spans_across(table, row)
                             && let Some((_, height)) =
-                                pieces.last_mut().and_then(|piece| piece.last_mut())
+                                pieces.last_mut().and_then(|piece| piece.rows.last_mut())
                         {
                             *height += (cap - used).max(0.0);
                         }
-                        new_piece(&mut pieces, &mut used, &mut cap, &mut body_rows);
+                        new_piece(
+                            &mut pieces,
+                            &mut used,
+                            &mut cap,
+                            &mut body_rows,
+                            row,
+                            heights[row] + tail,
+                        );
                     }
                     if let Some(piece) = pieces.last_mut() {
-                        piece.push((row, heights[row]));
+                        piece.rows.push((row, heights[row]));
                     }
                     used += heights[row] + spacing;
                     body_rows += 1;
                 }
             }
-            pieces.retain(|piece| !piece.is_empty());
-            pieces
+            let mut leading = true;
+            pieces.retain(|piece| std::mem::take(&mut leading) || !piece.rows.is_empty());
+            Split {
+                pieces,
+                cells,
+                stretched,
+            }
         };
         let mut heights = natural.clone();
-        let mut pieces = build(&heights);
+        let mut split = build(&heights);
         for _ in 0..SETTLE_PASSES {
             let mut drawn = vec![0.0f64; count];
-            for piece in &pieces {
-                for (row, height) in piece {
+            for piece in &split.pieces {
+                for (row, height) in &piece.rows {
                     drawn[*row] += *height;
                 }
             }
             let extra = self.merged_extra(table, &columns, &natural, Some(&drawn));
             let mut changed = false;
-            for (index, extra) in extra.iter().enumerate() {
-                let height = natural[index] + extra;
-                if (height - heights[index]).abs() > 0.5 {
+            for (row, extra) in extra.iter().enumerate() {
+                let height = natural[row] + extra;
+                if (height - heights[row]).abs() > 0.5 {
                     changed = true;
                 }
-                heights[index] = height;
+                heights[row] = height;
             }
             if !changed {
                 break;
             }
-            pieces = build(&heights);
+            split = build(&heights);
         }
-        (pieces, stretched)
+        split
     }
 
     pub(crate) fn place_split_table(
         &mut self,
-        table: &'a Table,
+        item: &'a RunItem,
         rect: Rect,
         origin: (f32, f32),
         section: &'a Section,
         reflow: bool,
     ) -> Option<f64> {
+        let RunItem::Table(table) = item else {
+            return None;
+        };
         if table.page_break_mode == "NONE" || table.rows <= 0 {
             return None;
         }
-        let page = &section.page;
-        let body_height =
-            page.height - page.margin_top - page.header - page.margin_bottom - page.footer;
+        let [_, caption_top, _, caption_bottom] = self.caption_space(item, rect.width);
+        let first_y = if table.pos.treat_as_char {
+            rect.y
+        } else {
+            rect.y + caption_top
+        };
+        let tail = f64::from(caption_bottom) * 100.0;
+        let body_height = body_height(&section.page);
         let capacity = body_height - table.out_margins.top - table.out_margins.bottom;
-        let first_capacity = ((f64::from(origin.1 + pt(body_height) - rect.y) * 100.0)
+        let first_capacity = ((f64::from(origin.1 + pt(body_height) - first_y) * 100.0)
             - table.out_margins.bottom)
             .clamp(0.0, capacity.max(0.0));
-        if !is_split_table(table) {
+        let index = self.table_index(table);
+        if !index.split {
             let paras = || table.cells.iter().flat_map(|cell| &cell.paragraphs);
             let reflowed = if table.pos.treat_as_char {
                 reflow && paras().all(|para| para.line_segs.is_empty())
@@ -1085,55 +1109,57 @@ impl<'a> Renderer<'a> {
                 return None;
             }
             let (_, rows) = self.grid(table);
-            if rows.iter().sum::<f64>() + f64::from(table.rows + 1) * spacing(table)
+            if rows.iter().sum::<f64>() + f64::from(table.rows + 1) * spacing(table) + tail
                 <= first_capacity + FIT_TOLERANCE
             {
                 return None;
             }
         }
-        let (pieces, stretched) = self.split_pieces(table, capacity, first_capacity);
+        let Split {
+            pieces,
+            cells,
+            stretched,
+        } = self.split_pieces(
+            table,
+            capacity,
+            first_capacity,
+            f64::from(caption_top) * 100.0,
+            tail,
+        );
         if pieces.len() < 2 && !stretched {
             return None;
         }
         let (columns, _) = self.grid(table);
-        let header_rows: HashSet<usize> = repeated_header_rows(table).into_iter().collect();
         let mut seen = vec![0usize; table.cells.len()];
-        let (mut x, mut y) = (rect.x, rect.y);
+        let (mut x, mut y) = (rect.x, first_y);
+        let first = pieces.iter().position(|piece| !piece.rows.is_empty())?;
+        let caption_first = table
+            .caption
+            .as_ref()
+            .is_some_and(|caption| matches!(caption.side.as_str(), "TOP" | "LEFT" | "RIGHT"));
         let mut bottom = 0.0;
         for (i, piece) in pieces.iter().enumerate() {
             if i > 0 {
                 let old_column = self.column;
-                if self.column + 1 < self.column_count {
-                    self.column += 1;
-                } else {
-                    let index = self.page.map_or(0, |page| self.pages[page].section);
-                    self.new_page(section, index);
-                    self.column = 0;
-                }
-                self.object_bottom = 0.0;
-                self.object_top = 0.0;
-                self.stack_shift = 0.0;
-                self.stacked_bottom = None;
+                self.next_column(section, true);
                 x += (self.column as f32 - old_column as f32) * self.column_step;
                 y = origin.1 + pt(table.out_margins.top);
-            }
-            let repeated: HashSet<usize> = if i > 0 {
-                piece
-                    .iter()
-                    .take_while(|(row, _)| header_rows.contains(row))
-                    .map(|(row, _)| *row)
-                    .collect()
-            } else {
-                HashSet::new()
-            };
-            let mut fragments: HashMap<usize, Option<usize>> = HashMap::new();
-            for (ci, cell) in table.cells.iter().enumerate() {
-                let span =
-                    i64::from(cell.row)..i64::from(cell.row) + i64::from(cell.row_span.max(1));
-                if !piece.iter().any(|(row, _)| span.contains(&(*row as i64))) {
-                    continue;
+                if i == first {
+                    y += caption_top;
                 }
-                if usize::try_from(cell.row).is_ok_and(|row| repeated.contains(&row)) {
+            }
+            if piece.rows.is_empty() {
+                continue;
+            }
+            let height = piece.rows.iter().map(|(_, height)| height).sum::<f64>()
+                + (piece.rows.len() + 1) as f64 * spacing(table);
+            let fragment = Rect::new(x, y, rect.width, pt(height));
+            if i == first && caption_first {
+                self.draw_caption(item, fragment, section);
+            }
+            let mut fragments: HashMap<usize, Option<usize>> = HashMap::new();
+            for ci in index.cells_in(table, &piece.rows) {
+                if usize::try_from(table.cells[ci].row).is_ok_and(|row| row < piece.repeated) {
                     fragments.insert(ci, None);
                     continue;
                 }
@@ -1141,11 +1167,26 @@ impl<'a> Renderer<'a> {
                 seen[ci] += 1;
             }
             let lookup = |ci: usize| fragments.get(&ci).copied().flatten();
-            self.draw_table_piece(table, &columns, piece, &lookup, (x, y), section);
-            let height = piece.iter().map(|(_, height)| height).sum::<f64>()
-                + (piece.len() + 1) as f64 * spacing(table);
-            self.extend_columns(y, y + pt(height));
-            bottom = table.out_margins.top + height + table.out_margins.bottom;
+            self.draw_table_piece(
+                table,
+                &columns,
+                &piece.rows,
+                &lookup,
+                &cells,
+                (x, y),
+                section,
+            );
+            if i + 1 == pieces.len() && !caption_first {
+                self.draw_caption(item, fragment, section);
+            }
+            let top = if i == first { caption_top } else { 0.0 };
+            let below = if i + 1 == pieces.len() {
+                caption_bottom
+            } else {
+                0.0
+            };
+            self.extend_columns(y - top, fragment.bottom() + below);
+            bottom = f64::from(y - origin.1 + below) * 100.0 + height + table.out_margins.bottom;
         }
         Some(bottom)
     }

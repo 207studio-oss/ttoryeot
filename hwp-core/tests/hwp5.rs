@@ -9,7 +9,7 @@ use support::{cfbw, rec};
 fn file_header(flags: u32) -> Vec<u8> {
     let mut header = vec![0u8; 40];
     header[..17].copy_from_slice(b"HWP Document File");
-    header[32..36].copy_from_slice(&[5, 0, 5, 0]);
+    header[32..36].copy_from_slice(&[0, 5, 0, 5]);
     header[36..40].copy_from_slice(&flags.to_le_bytes());
     header
 }
@@ -75,7 +75,7 @@ fn password_flag_is_fatal() {
     };
     assert!(matches!(
         parse(&hwp5(0x2, &[0], 1), &with_password),
-        Err(Fatal::UnsupportedEncryptionDetail(detail))
+        Err(Fatal::UnsupportedEncryption(detail))
             if detail.contains("shorter than 48 bytes")
     ));
 }
@@ -118,23 +118,24 @@ fn cutoff_zero_container_reads_like_the_standard_one() {
 #[test]
 fn broken_cutoff_zero_container_is_not_hwp() {
     let raw = cfbw::build_without_mini_stream(&hwp5_streams(1, &[0], 1));
-    // FAT이 맨 끝에 있으니 어디서 잘려도 FAT이 모자란다.
     for len in 0..raw.len() {
         assert_eq!(
             parse(&raw[..len], &ParseOptions::default()),
             Err(Fatal::NotHwp),
-            "len {len}"
+            "the FAT is last, so truncation at {len} loses it"
         );
     }
-    // FAT이 디렉터리 섹터를 자기 자신에 잇는 고리.
     let mut cyclic = raw.clone();
     let directory = u32::from_le_bytes(cyclic[48..52].try_into().unwrap()) as usize;
     let fat = (u32::from_le_bytes(cyclic[76..80].try_into().unwrap()) as usize + 1) * 512;
     cyclic[fat + directory * 4..fat + directory * 4 + 4]
         .copy_from_slice(&(directory as u32).to_le_bytes());
-    assert_eq!(parse(&cyclic, &ParseOptions::default()), Err(Fatal::NotHwp));
+    assert_eq!(
+        parse(&cyclic, &ParseOptions::default()),
+        Err(Fatal::NotHwp),
+        "FAT chains the directory sector to itself"
+    );
 
-    // 모든 스트림이 자료 섹터 전체를 한 사슬로 함께 가리키면 스트림 합이 파일보다 크다.
     let mut shared = raw.clone();
     let data_sectors = directory;
     for id in 0..data_sectors {
@@ -152,7 +153,11 @@ fn broken_cutoff_zero_container_is_not_hwp() {
             entry[120..124].copy_from_slice(&((data_sectors * 512) as u32).to_le_bytes());
         }
     }
-    assert_eq!(parse(&shared, &ParseOptions::default()), Err(Fatal::NotHwp));
+    assert_eq!(
+        parse(&shared, &ParseOptions::default()),
+        Err(Fatal::NotHwp),
+        "streams sharing one chain add up to more than the file"
+    );
 }
 
 #[test]

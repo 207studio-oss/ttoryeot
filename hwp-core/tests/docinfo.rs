@@ -2,7 +2,7 @@
 mod support;
 
 use hwp_core::hwp5::docinfo::parse_doc_info;
-use hwp_core::hwp5::record::Record;
+use hwp_core::hwp5::record;
 use hwp_core::model::{BlobKind, Document, ParaHead};
 use hwp_core::{parse, ParseOptions, WarningKind};
 
@@ -27,7 +27,7 @@ fn hwp_string(value: &str) -> Vec<u8> {
 
 fn parse_docinfo(records: &[Vec<u8>]) -> (Document, Vec<hwp_core::Warning>) {
     let bytes: Vec<u8> = records.iter().flatten().copied().collect();
-    let parsed = Record::parse(&bytes);
+    let (parsed, _) = record::parse_checked(&bytes, None);
     let mut document = Document::default();
     let mut warnings = Vec::new();
     parse_doc_info(&parsed, 0x0500_0500, &mut document, &mut warnings);
@@ -250,9 +250,8 @@ fn unknown_numbering_code_warns_and_uses_digit() {
         .all(|warning| !warning.detail.contains("private")));
 }
 
-/// HWP 5 탭 위치는 HWPUNIT의 두 배로 저장된다(HWPX switch의 default 값과 같고, case 값의 두 배).
 #[test]
-fn tab_def_stops() {
+fn tab_stop_positions_stored_as_doubled_hwpunit_are_halved() {
     let mut body = u32_bytes(3).to_vec();
     body.extend(u32_bytes(2));
     body.extend(u32_bytes(2000));
@@ -334,7 +333,7 @@ fn memo_shape_docinfo() {
 fn file_header(flags: u32) -> Vec<u8> {
     let mut header = vec![0u8; 40];
     header[..17].copy_from_slice(b"HWP Document File");
-    header[32..36].copy_from_slice(&[5, 0, 5, 0]);
+    header[32..36].copy_from_slice(&[0, 5, 0, 5]);
     header[36..40].copy_from_slice(&flags.to_le_bytes());
     header
 }

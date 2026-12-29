@@ -1,4 +1,5 @@
 use crate::fonts::{FaceId, FontBook, key};
+use crate::profile::{Class, Profiles};
 use hwp_model::FontFace;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -17,6 +18,7 @@ pub struct Rules {
     pub fallback_serif: Vec<String>,
     pub fallback_gungseo: Vec<String>,
     pub fallback_gothic: Vec<String>,
+    pub fallback_hand: Vec<String>,
     pub fallback_glyph: Vec<String>,
 }
 
@@ -25,6 +27,7 @@ pub enum Family {
     Serif,
     Gungseo,
     Gothic,
+    Hand,
 }
 
 impl Rules {
@@ -70,6 +73,7 @@ impl Rules {
                 "fallback-serif" => rules.fallback_serif.push(name.to_string()),
                 "fallback-gungseo" => rules.fallback_gungseo.push(name.to_string()),
                 "fallback-gothic" => rules.fallback_gothic.push(name.to_string()),
+                "fallback-hand" => rules.fallback_hand.push(name.to_string()),
                 "fallback-glyph" => rules.fallback_glyph.push(name.to_string()),
                 _ => {}
             }
@@ -131,7 +135,15 @@ impl Rules {
             Family::Serif => &self.fallback_serif,
             Family::Gungseo => &self.fallback_gungseo,
             Family::Gothic => &self.fallback_gothic,
+            Family::Hand => &self.fallback_hand,
         }
+    }
+
+    pub fn profile_for(&self, face: &FontFace, lang: &str) -> Option<usize> {
+        let profiles = Profiles::builtin();
+        self.candidates(face, lang)
+            .iter()
+            .find_map(|name| profiles.index(name))
     }
 
     pub fn resolve(
@@ -154,7 +166,17 @@ impl Rules {
         {
             return Some(hit);
         }
-        let mut fallbacks: Vec<&String> = self.fallbacks(self.family(&face.name)).iter().collect();
+        let family = match self
+            .profile_for(face, lang)
+            .map(|index| Profiles::builtin().get(index).class)
+        {
+            Some(Class::Hand) => Family::Hand,
+            _ => self.family(&face.name),
+        };
+        let mut fallbacks: Vec<&String> = self.fallbacks(family).iter().collect();
+        if family == Family::Hand {
+            fallbacks.extend(&self.fallback_gothic);
+        }
         fallbacks.extend(&self.fallback_glyph);
         fallbacks
             .iter()

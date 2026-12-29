@@ -12,10 +12,12 @@ pub struct ShapeFillDistribution {
 
 pub fn shape_fill_distribution(document: &Document) -> ShapeFillDistribution {
     let mut counts = ShapeFillDistribution::default();
-    for section in &document.sections {
-        paragraphs(&section.paragraphs, &mut counts);
-        paragraphs(&section.header, &mut counts);
-        paragraphs(&section.footer, &mut counts);
+    for list in document
+        .sections
+        .iter()
+        .flat_map(|section| section.paragraph_lists())
+    {
+        paragraphs(list, &mut counts);
     }
     counts
 }

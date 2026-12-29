@@ -1,5 +1,3 @@
-//! 머리말 쪽 종류: 본문에 컨트롤이 없어 구역 머리말을 쓸 때도, 그 머리말을 정한 컨트롤이 홀수 쪽 전용이면 짝수 쪽에는 두지 않는다.
-
 use hwp_core::{
     Border, BorderFill, Cell, Document, LineSeg, Paragraph, Run, RunItem, Section, Table,
 };
@@ -27,7 +25,6 @@ fn paragraph(items: Vec<RunItem>) -> Paragraph {
     }
 }
 
-/// 칸 테두리가 `fill`이고 칸 안에 `items`를 담은 글자처럼 놓인 한 칸 표.
 fn table(fill: i32, items: Vec<RunItem>) -> RunItem {
     RunItem::Table(Table {
         rows: 1,
@@ -45,7 +42,6 @@ fn table(fill: i32, items: Vec<RunItem>) -> RunItem {
     })
 }
 
-/// 쪽마다 가로 선 수.
 fn rules_per_page(applies: &str) -> Vec<usize> {
     let header = vec![paragraph(vec![table(1, Vec::new())])];
     let control = RunItem::Header {

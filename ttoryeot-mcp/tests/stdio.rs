@@ -76,9 +76,18 @@ impl Client {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.post(method, params);
+        self.response(id)
+    }
+
+    fn post(&mut self, method: &str, params: Value) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        id
+    }
+
+    fn response(&mut self, id: u64) -> Value {
         loop {
             let mut line = String::new();
             let read = self.stdout.read_line(&mut line).unwrap();
@@ -460,8 +469,9 @@ fn reads_and_resolves_annotations_left_in_the_desktop_app() {
         },
         ttoryeot::notes::fingerprint(&bytes),
         1,
-    );
-    ttoryeot::notes::save(&notes_dir, &book).unwrap();
+    )
+    .unwrap();
+    ttoryeot::notes::update(&notes_dir, &document, |saved| *saved = book).unwrap();
 
     let listed = client.call("list_annotations", json!({"path": document}));
     let report = json_block(&listed, 0);
@@ -518,6 +528,123 @@ fn reads_and_resolves_annotations_left_in_the_desktop_app() {
 
     let unknown = client.call("resolve_annotation", json!({"path": document, "id": 7}));
     assert!(error_text(&unknown).contains("주석 7"));
+}
+
+fn note(comment: &str) -> ttoryeot::notes::Draft {
+    ttoryeot::notes::Draft {
+        page: 1,
+        area: false,
+        bounds: ttoryeot::scene::Rect::new(10.0, 10.0, 10.0, 10.0),
+        targets: Vec::new(),
+        comment: comment.into(),
+        replacement: None,
+    }
+}
+
+#[test]
+fn a_missing_document_requires_stored_notes_and_keeps_their_resolution() {
+    let dir = fresh_dir("notes-missing");
+    let path = dir.join("missing.hwpx");
+    let mut client = Client::start_with(None, &dir);
+    let missing = client.call("list_annotations", json!({"path": path, "images": false}));
+    assert!(error_text(&missing).contains("missing.hwpx"));
+
+    ttoryeot::notes::update(&dir, &path, |book| {
+        book.add(note("check"), "old".into(), 1).unwrap()
+    })
+    .unwrap();
+    let listed = json_block(&client.call("list_annotations", json!({"path": path})), 0);
+    assert_eq!(listed["open"], 1);
+    assert!(listed["images_skipped"].is_string());
+
+    for (mut args, expected) in [
+        (json!({"resolution": "fixed"}), Some("fixed")),
+        (json!({}), Some("fixed")),
+        (json!({"resolution": ""}), None),
+        (json!({"resolution": "again"}), Some("again")),
+        (json!({"resolved": false}), None),
+    ] {
+        args["path"] = json!(path);
+        args["id"] = json!(1);
+        json_block(&client.call("resolve_annotation", args), 0);
+        let book = ttoryeot::notes::load(&dir, &path).unwrap();
+        assert_eq!(book.notes[0].resolution.as_deref(), expected);
+    }
+}
+
+#[test]
+fn a_note_that_cannot_be_drawn_does_not_hide_the_other_images() {
+    let notes_dir = fresh_dir("notes-partial-images");
+    let document = fixture("synthetic.hwpx");
+    ttoryeot::notes::update(&notes_dir, &document, |book| {
+        let mut missing = note("gone");
+        missing.page = 9999;
+        book.add(missing, "f".into(), 1).unwrap();
+        book.add(note("here"), "f".into(), 2).unwrap();
+    })
+    .unwrap();
+    let mut client = Client::start_with(None, &notes_dir);
+
+    let listed = client.call("list_annotations", json!({"path": document}));
+    let report = json_block(&listed, 0);
+    let skipped = report["images_skipped"].as_str().expect("skipped");
+    assert_eq!(skipped, "주석 1: 9999쪽이 없습니다");
+    assert_eq!(listed["content"].as_array().unwrap().len(), 3, "{listed}");
+    assert_eq!(text_block(&listed, 1), "주석 2의 자리");
+    assert_eq!(listed["content"][2]["type"], "image");
+}
+
+#[test]
+fn resolving_keeps_a_note_added_at_the_same_time() {
+    let notes_dir = fresh_dir("notes-concurrent");
+    let document = fixture("synthetic.hwpx");
+    ttoryeot::notes::update(&notes_dir, &document, |book| {
+        book.add(note("first"), "f".into(), 1).unwrap()
+    })
+    .unwrap();
+    let mut client = Client::start_with(None, &notes_dir);
+    let (_, pending) = ttoryeot::notes::update(&notes_dir, &document, |book| {
+        let pending = client.post(
+            "tools/call",
+            json!({"name": "resolve_annotation", "arguments": {"path": document, "id": 1}}),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        book.add(note("second"), "f".into(), 2).unwrap();
+        pending
+    })
+    .unwrap();
+
+    let resolved = json_block(&client.response(pending)["result"], 0);
+    assert_eq!(resolved["open"], 1, "{resolved}");
+    let book = ttoryeot::notes::load(&notes_dir, &document).unwrap();
+    let states: Vec<_> = book
+        .notes
+        .iter()
+        .map(|note| (note.comment.as_str(), note.resolved))
+        .collect();
+    assert_eq!(states, [("first", true), ("second", false)]);
+}
+
+#[test]
+fn an_ambiguous_search_on_a_long_run_lists_twenty_matches_and_counts_the_rest() {
+    let work = fresh_dir("mcp-ambiguous-run");
+    let long = work.join("long.hwpx");
+    let mut client = Client::start(None);
+    let filled = client.call(
+        "replace_text",
+        json!({"path": fixture("synthetic.hwpx"), "output": long, "search": "BETA", "replacement": "Q".repeat(1000)}),
+    );
+    assert_ne!(filled["isError"], true, "{filled}");
+
+    let ambiguous = client.call(
+        "replace_text",
+        json!({"path": long, "output": work.join("out.hwpx"), "search": "Q", "replacement": "q"}),
+    );
+
+    let message = error_text(&ambiguous);
+    assert!(message.contains("1000군데"), "{message}");
+    assert_eq!(message.matches("번째 (구역").count(), 20, "{message}");
+    assert!(message.contains("나머지 980군데"), "{message}");
 }
 
 #[test]
@@ -577,11 +704,9 @@ fn hands_a_document_to_the_running_viewer() {
         json!({"seen": now(), "process": 1}).to_string(),
     )
     .unwrap();
-    // 떠 있는 앱 대신 요청 폴더를 비우며 받은 요청을 모은다.
     let inbox = notes.join("open");
     let taker = std::thread::spawn(move || {
         for _ in 0..100 {
-            // 다 쓴 요청만 받는다. 쓰는 중인 임시 파일(.json.tmp)은 건드리지 않는다.
             let ready = std::fs::read_dir(&inbox).ok().and_then(|entries| {
                 entries
                     .filter_map(Result::ok)
@@ -599,10 +724,11 @@ fn hands_a_document_to_the_running_viewer() {
         None
     });
     let mut client = Client::start_with(None, &notes);
-    let document = fixture("synthetic.hwpx");
+    let document = fixture("synthetic-password-v0.hwp");
     let result = client.call("open_in_viewer", json!({"path": document, "page": 2}));
     let report = json_block(&result, 0);
     assert_eq!(report["viewer"], "running", "{report}");
+    assert!(!report["next"].as_str().unwrap().contains("replace_text"));
     let request = taker.join().unwrap().expect("request");
     assert_eq!(
         request["path"],
@@ -619,11 +745,10 @@ fn hands_a_document_to_the_running_viewer() {
 fn launches_the_viewer_when_it_is_not_running() {
     use std::os::unix::fs::PermissionsExt;
     let notes = fresh_dir("mcp-viewer-launch");
-    // 앱 대신 뜨는 스크립트: 받은 문서를 적고, 떠 있다고 알린다.
     let viewer = notes.join("fake-viewer.sh");
     std::fs::write(
         &viewer,
-        "#!/bin/sh\nprintf '%s' \"$1\" > \"$TTORYEOT_NOTES_DIR/launched.txt\"\nprintf '{\"seen\":%s,\"process\":2}' \"$(date +%s)\" > \"$TTORYEOT_NOTES_DIR/viewer.json\"\n",
+        "#!/bin/sh\nprintf '%s' \"$$\" > \"$TTORYEOT_NOTES_DIR/pid.txt\"\nprintf '%s' \"$1\" > \"$TTORYEOT_NOTES_DIR/launched.txt\"\nprintf '{\"seen\":%s,\"process\":2}' \"$(date +%s)\" > \"$TTORYEOT_NOTES_DIR/viewer.json\"\n",
     )
     .unwrap();
     std::fs::set_permissions(&viewer, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -632,10 +757,34 @@ fn launches_the_viewer_when_it_is_not_running() {
     let result = client.call("open_in_viewer", json!({"path": document}));
     let report = json_block(&result, 0);
     assert_eq!(report["viewer"], "launched", "{report}");
+    assert!(
+        report["next"]
+            .as_str()
+            .unwrap()
+            .contains("replace_text(in_place=true)")
+    );
     assert_eq!(
         std::fs::read_to_string(notes.join("launched.txt")).unwrap(),
         document.canonicalize().unwrap().display().to_string()
     );
+    let pid = std::fs::read_to_string(notes.join("pid.txt")).unwrap();
+    let process_exists = |pid: &str| {
+        Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(process_exists(&std::process::id().to_string()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while process_exists(&pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "viewer process {pid} was never reaped"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 
     let missing = fresh_dir("mcp-viewer-missing");
     let mut client = Client::start_env(None, &missing, Some(&missing.join("no-such-viewer")));
@@ -644,4 +793,25 @@ fn launches_the_viewer_when_it_is_not_running() {
         error_text(&result).contains("띄우지 못했습니다"),
         "{result}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_launched_viewer_that_never_takes_the_page_request_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let notes = fresh_dir("mcp-viewer-deaf");
+    let viewer = notes.join("deaf-viewer.sh");
+    std::fs::write(
+        &viewer,
+        "#!/bin/sh\nprintf '{\"seen\":%s,\"process\":2}' \"$(date +%s)\" > \"$TTORYEOT_NOTES_DIR/viewer.json\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&viewer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut client = Client::start_env(None, &notes, Some(&viewer));
+    let result = client.call(
+        "open_in_viewer",
+        json!({"path": fixture("synthetic.hwpx"), "page": 2}),
+    );
+    assert!(error_text(&result).contains("받지 않았습니다"), "{result}");
+    assert_eq!(std::fs::read_dir(notes.join("open")).unwrap().count(), 0);
 }

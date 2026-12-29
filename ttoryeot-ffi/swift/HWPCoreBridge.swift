@@ -1,4 +1,5 @@
 import CHWPCore
+import CoreGraphics
 import Foundation
 
 public enum HWPCore {
@@ -13,6 +14,9 @@ public enum HWPCore {
         case hwp3Unsupported
         case hwpmlUnsupported
         case passwordProtected
+        case wrongPassword
+        case unsupportedEncryption(String)
+        case corruptDocument(String)
         case noReadableSection
         case internalError(String)
         case coreMismatch
@@ -20,34 +24,18 @@ public enum HWPCore {
     }
 
     public static func parse(
-        data: Data,
-        ext: String
+        data: Data
     ) -> Result<(document: HWPDocument, warnings: [Warning]), Failure> {
         guard hwp_core_abi_version() == UInt32(HWP_CORE_ABI_VERSION) else {
             return .failure(.coreMismatch)
         }
-        let hint: UInt32
-        switch ext.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) {
-        case "hwp": hint = UInt32(HWP_CORE_HINT_HWP)
-        case "hwpx": hint = UInt32(HWP_CORE_HINT_HWPX)
-        default: hint = UInt32(HWP_CORE_HINT_AUTO)
-        }
         var buffer = HwpCoreBuf(ptr: nil, len: 0)
-        let status: Int32
-        if data.isEmpty {
-            var dummy: UInt8 = 0
-            status = withUnsafePointer(to: &dummy) {
-                hwp_core_parse($0, 0, hint, &buffer)
-            }
-        } else {
-            status = data.withUnsafeBytes { raw in
-                hwp_core_parse(
-                    raw.bindMemory(to: UInt8.self).baseAddress,
-                    data.count,
-                    hint,
-                    &buffer
-                )
-            }
+        let status: Int32 = data.withUnsafeBytes { raw in
+            hwp_core_parse(
+                raw.bindMemory(to: UInt8.self).baseAddress,
+                data.count,
+                &buffer
+            )
         }
         guard status == 0 else {
             return .failure(.internalError("invalid FFI arguments"))
@@ -97,9 +85,12 @@ public enum HWPCore {
         case "Hwp3Unsupported": return .hwp3Unsupported
         case "HwpmlUnsupported": return .hwpmlUnsupported
         case "PasswordProtected": return .passwordProtected
+        case "WrongPassword": return .wrongPassword
+        case "UnsupportedEncryption": return .unsupportedEncryption(fatal.detail)
+        case "CorruptDocument": return .corruptDocument(fatal.detail)
         case "NoReadableSection": return .noReadableSection
         case "Internal": return .internalError(fatal.detail)
-        default: return .internalError(fatal.kind)
+        default: return .coreMismatch
         }
     }
 
@@ -134,6 +125,8 @@ public enum HWPCore {
         document.sections = dto.sections
         document.memoShapes = dto.memoShapes
         document.wcharPositions = dto.wcharPositions
+        document.trackChanges = dto.trackChanges ?? false
+        document.trackMarkupHidden = dto.trackMarkupHidden ?? false
         return document
     }
 
@@ -208,6 +201,8 @@ private struct DocumentDTO: Decodable {
     let sections: [HWPSection]
     let memoShapes: [HWPMemoShape]
     let wcharPositions: Bool
+    let trackChanges: Bool?
+    let trackMarkupHidden: Bool?
 }
 
 private struct FrameReader {
@@ -249,12 +244,26 @@ private struct FrameReader {
     }
 }
 
+public struct HWPConnector: Decodable {
+    public struct ControlPoint: Decodable {
+        public let point: CGPoint
+        public let type: UInt16
+    }
+
+    public let kind: String
+    public let controlPoints: [ControlPoint]
+    public let startSubjectIDRef: UInt32?
+    public let startSubjectIdx: UInt32?
+    public let endSubjectIDRef: UInt32?
+    public let endSubjectIdx: UInt32?
+}
+
 extension HWPShape {
     private enum CodingKeys: String, CodingKey {
         case kind, width, height, pos, outMargins, lineColor, lineWidth, lineType
         case fillColor, fillAlpha, roundRatio, zOrder, paragraphs, textMargins, points
         case rotation, equation, children, caption, arrowStart, arrowEnd, gradient, imageFill
-        case segmentTypes, arc
+        case textVertAlign, connector, segmentTypes, arc
     }
 
     public init(from decoder: Decoder) throws {
@@ -273,7 +282,9 @@ extension HWPShape {
         zOrder = try values.decode(Int.self, forKey: .zOrder)
         paragraphs = try values.decode([HWPParagraph].self, forKey: .paragraphs)
         textMargins = try values.decode(HWPMargins.self, forKey: .textMargins)
+        textVertAlign = try values.decodeIfPresent(String.self, forKey: .textVertAlign) ?? "TOP"
         points = try values.decode([CGPoint].self, forKey: .points)
+        connector = try values.decodeIfPresent(HWPConnector.self, forKey: .connector)
         rotation = try values.decode(CGFloat.self, forKey: .rotation)
         equation = try values.decodeIfPresent(HWPEquation.self, forKey: .equation)
         children = try values.decode([HWPShapeChild].self, forKey: .children)
@@ -348,10 +359,15 @@ extension HWPBorderFill {
     }
 }
 
+public struct HWPMasterPage: Decodable {
+    public let applies: String
+    public let paragraphs: [HWPParagraph]
+}
+
 extension HWPSection {
     private enum CodingKeys: String, CodingKey {
         case page, paragraphs, header, footer, columns, columnGap, tabStop, footnoteShape
-        case pageBorderFills
+        case pageBorderFills, masterPages
     }
 
     public init(from decoder: Decoder) throws {
@@ -365,12 +381,20 @@ extension HWPSection {
         tabStop = try container.decode(HWPUnit.self, forKey: .tabStop)
         footnoteShape = try container.decode(HWPNoteShape.self, forKey: .footnoteShape)
         pageBorderFills = try container.decodeIfPresent([HWPPageBorderFill].self, forKey: .pageBorderFills) ?? []
+        masterPages = try container.decodeIfPresent([HWPMasterPage].self, forKey: .masterPages) ?? []
         columnsDefined = false
         noteCount = 0
     }
 }
 
 extension HWPRunItem: Decodable {
+    public struct Compose: Decodable {
+        public let text: String
+        public let shape: String
+        public let charSize: Int
+        public let overlap: Bool
+    }
+
     private enum CodingKeys: String, CodingKey {
         case t, v
     }
@@ -407,8 +431,7 @@ extension HWPRunItem: Decodable {
         case "autoNum": self = .autoNum(try container.decode(String.self, forKey: .v))
         case "control": self = .control(try container.decode(String.self, forKey: .v))
         case "note": self = .note(try container.decode(HWPNote.self, forKey: .v))
-        // 글자 겹치기는 아직 앱 쪽 모양이 없어 조판 부호로 받는다.
-        case "compose": self = .control("compose")
+        case "compose": self = .compose(try container.decode(Compose.self, forKey: .v))
         case "skip": self = .skip(try container.decode(Int.self, forKey: .v))
         case "header":
             let flow = try container.decode(Flow.self, forKey: .v)

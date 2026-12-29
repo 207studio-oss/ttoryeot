@@ -1,4 +1,4 @@
-use hwp_core::frame::{failure_frame, success_frame, FRAME_MAGIC, FRAME_VERSION};
+use hwp_core::frame::{failure_frame, parse_frame, success_frame, FRAME_MAGIC, FRAME_VERSION};
 use hwp_core::*;
 use serde_json::Value;
 
@@ -76,4 +76,17 @@ fn failure_frame_is_empty_blob_frame() {
     let json: Value = serde_json::from_slice(json_part(&frame)).expect("json");
     assert_eq!(json["fatal"]["kind"], "PasswordProtected");
     assert_eq!(read_u32(&frame, 12 + json_part(&frame).len()), 0);
+}
+
+#[test]
+fn parse_frame_picks_the_parser_from_content_alone() {
+    let frame = parse_frame(include_bytes!("fixtures/synthetic.hwpx"));
+    let json: Value = serde_json::from_slice(json_part(&frame)).expect("json");
+    assert_eq!(json["ok"], true);
+    let frame = parse_frame(include_bytes!("fixtures/synthetic.hml"));
+    let json: Value = serde_json::from_slice(json_part(&frame)).expect("json");
+    assert_eq!(json["ok"], true);
+    let frame = parse_frame(b"not a document");
+    let json: Value = serde_json::from_slice(json_part(&frame)).expect("json");
+    assert_eq!(json["fatal"]["kind"], "NotHwp");
 }

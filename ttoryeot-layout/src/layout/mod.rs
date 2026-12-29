@@ -1,5 +1,12 @@
+mod block;
+mod incremental;
+pub use incremental::ParagraphCache;
+mod index;
 mod object;
+mod page_border;
 mod record;
+#[cfg(test)]
+mod regressions;
 mod table;
 pub(crate) mod text;
 
@@ -7,14 +14,35 @@ use crate::components::{Kind, PageComponents};
 use crate::fonts::{FaceId, FontBook};
 use crate::scene::{self, Item, PathOp};
 use crate::subst::Rules;
-use hwp_model::geometry::{mm, pt};
 use hwp_model::{
     Bullet, CharPr, Document, LineSeg, Note, Numbering, ParaPr, Paragraph, RunItem, Section, TabPr,
+    line_ranges,
 };
 use record::Flags;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use text::{Atom, Style};
+
+pub(crate) fn pt(value: f64) -> f32 {
+    (value / 100.0) as f32
+}
+
+pub(crate) fn mm(value: f64) -> f32 {
+    (value * 72.0 / 25.4) as f32
+}
+
+fn body_height(page: &hwp_model::Page) -> f64 {
+    page.height - page.margin_top - page.header - page.margin_bottom - page.footer
+}
+
+fn body_rect(page: &hwp_model::Page) -> scene::Rect {
+    scene::Rect::new(
+        pt(page.margin_left + page.gutter),
+        pt(page.margin_top + page.header),
+        pt(page.width - page.margin_left - page.margin_right - page.gutter).max(0.0),
+        pt(body_height(page)).max(0.0),
+    )
+}
 
 fn default_char_pr() -> &'static CharPr {
     static VALUE: OnceLock<CharPr> = OnceLock::new();
@@ -43,7 +71,12 @@ struct Hiding {
 }
 
 type HeaderEvent<'a> = (&'a str, &'a [Paragraph]);
-type FootnoteSpot<'a> = (&'a Note, f32, f32);
+struct FootnoteSpot<'a> {
+    note: &'a Note,
+    column: usize,
+    x: f32,
+    width: f32,
+}
 type Decoded = (Arc<scene::ImageData>, (u32, u32));
 
 pub struct Layout {
@@ -60,7 +93,7 @@ pub struct ParagraphSpan {
     pub last_page: usize,
 }
 
-pub struct Renderer<'a> {
+pub(crate) struct Renderer<'a> {
     doc: &'a Document,
     fonts: &'a mut FontBook,
     rules: &'static Rules,
@@ -76,6 +109,7 @@ pub struct Renderer<'a> {
     rec: record::Recorder,
     page: Option<usize>,
     behind: bool,
+    cell_squeeze: bool,
     object_bottom: f64,
     object_top: f64,
     floats: Vec<scene::Rect>,
@@ -87,28 +121,33 @@ pub struct Renderer<'a> {
     in_body: bool,
     total_pages: Option<usize>,
     saw_early_total: bool,
-    display_page_number: Option<i64>,
     tab_interval: f32,
     page_hide: HashMap<usize, Hiding>,
     page_num_spec: HashMap<usize, (&'a str, &'a str, &'a str)>,
-    page_new_num: HashMap<usize, i32>,
+    page_new_num: BTreeMap<usize, i32>,
     page_headers: HashMap<usize, Vec<HeaderEvent<'a>>>,
     page_footers: HashMap<usize, Vec<HeaderEvent<'a>>>,
     page_footnotes: BTreeMap<usize, Vec<FootnoteSpot<'a>>>,
-    placed_footnotes: HashSet<(usize, i32, i32)>,
+    placed_footnotes: HashSet<usize>,
+    endnotes: Vec<&'a Note>,
+    collected_endnotes: HashSet<usize>,
     styles: HashMap<(i32, &'static str, bool), Style>,
     glyph_fallbacks: Option<Vec<FaceId>>,
     images: HashMap<String, Option<Decoded>>,
     grids: HashMap<usize, (Vec<f64>, Vec<f64>)>,
+    table_indexes: HashMap<usize, Arc<index::TableIndex>>,
+    shape_sizes: HashMap<(usize, bool), (f32, f32)>,
     current_note: Option<String>,
     para_bottom: f64,
     column_extents: BTreeMap<usize, (f32, f32)>,
     stack_shift: f64,
     stacked_bottom: Option<f64>,
+    #[cfg(test)]
+    shaped_atoms: usize,
 }
 
 impl<'a> Renderer<'a> {
-    pub fn new(doc: &'a Document, fonts: &'a mut FontBook) -> Self {
+    pub(crate) fn new(doc: &'a Document, fonts: &'a mut FontBook) -> Self {
         fn index<T>(values: &[T], id: impl Fn(&T) -> i32) -> HashMap<i32, &T> {
             let mut map = HashMap::new();
             for value in values {
@@ -116,7 +155,6 @@ impl<'a> Renderer<'a> {
             }
             map
         }
-        fonts.attach_document(doc);
         Self {
             doc,
             fonts,
@@ -133,6 +171,7 @@ impl<'a> Renderer<'a> {
             rec: record::Recorder::default(),
             page: None,
             behind: false,
+            cell_squeeze: false,
             object_bottom: 0.0,
             object_top: 0.0,
             floats: Vec::new(),
@@ -144,24 +183,29 @@ impl<'a> Renderer<'a> {
             in_body: false,
             total_pages: None,
             saw_early_total: false,
-            display_page_number: None,
             tab_interval: 40.0,
             page_hide: HashMap::new(),
             page_num_spec: HashMap::new(),
-            page_new_num: HashMap::new(),
+            page_new_num: BTreeMap::new(),
             page_headers: HashMap::new(),
             page_footers: HashMap::new(),
             page_footnotes: BTreeMap::new(),
             placed_footnotes: HashSet::new(),
+            endnotes: Vec::new(),
+            collected_endnotes: HashSet::new(),
             styles: HashMap::new(),
             glyph_fallbacks: None,
             images: HashMap::new(),
             grids: HashMap::new(),
+            table_indexes: HashMap::new(),
+            shape_sizes: HashMap::new(),
             current_note: None,
             para_bottom: 0.0,
             column_extents: BTreeMap::new(),
             stack_shift: 0.0,
             stacked_bottom: None,
+            #[cfg(test)]
+            shaped_atoms: 0,
         }
     }
 
@@ -173,24 +217,28 @@ impl<'a> Renderer<'a> {
         self.para_prs.get(&id).copied().unwrap_or(default_para_pr())
     }
 
-    pub fn recording_text(mut self) -> Self {
+    pub(crate) fn recording_text(mut self) -> Self {
         self.records_text = true;
         self
     }
 
-    pub fn recording_components(mut self) -> Self {
+    pub(crate) fn recording_components(mut self) -> Self {
         self.rec.on = true;
         self
     }
 
-    pub fn layout(mut self) -> Layout {
+    pub(crate) fn layout(mut self) -> Layout {
         self.total_pages = None;
         self.saw_early_total = false;
-        self.layout_pass();
+        self.layout_pass(None);
         if self.saw_early_total {
             self.total_pages = Some(self.pages.len());
-            self.layout_pass();
+            self.layout_pass(None);
         }
+        self.finish_layout()
+    }
+
+    fn finish_layout(mut self) -> Layout {
         let sections = &self.doc.sections;
         let track_changes = self.doc.track_changes;
         let scales: Vec<f32> = self
@@ -228,7 +276,15 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    fn layout_pass(&mut self) {
+    fn set_tab_interval(&mut self, section: &Section) {
+        self.tab_interval = if section.tab_stop.is_finite() && section.tab_stop > 0.0 {
+            pt(section.tab_stop)
+        } else {
+            40.0
+        };
+    }
+
+    fn layout_pass(&mut self, mut cache: Option<&mut ParagraphCache>) {
         self.pages.clear();
         self.rec.reset();
         self.paragraph_spans.clear();
@@ -244,11 +300,14 @@ impl<'a> Renderer<'a> {
         self.page_footers.clear();
         self.page_footnotes.clear();
         self.placed_footnotes.clear();
+        self.endnotes.clear();
+        self.collected_endnotes.clear();
+        self.shape_sizes.clear();
         self.column_extents.clear();
-        self.display_page_number = None;
         self.in_body = true;
         let doc = self.doc;
         for (index, section) in doc.sections.iter().enumerate() {
+            self.set_tab_interval(section);
             self.new_page(section, index);
             let first_page = self.pages.len() - 1;
             self.object_bottom = 0.0;
@@ -256,11 +315,8 @@ impl<'a> Renderer<'a> {
             self.stack_shift = 0.0;
             self.stacked_bottom = None;
             let page = &section.page;
-            let origin = (
-                pt(page.margin_left + page.gutter),
-                pt(page.margin_top + page.header),
-            );
-            let body_width = pt(page.width - page.margin_left - page.margin_right - page.gutter);
+            let body = body_rect(page);
+            let origin = (body.x, body.y);
             self.column_count = section.columns.max(1) as usize;
             self.column = 0;
             let gap = if self.column_count > 1 {
@@ -269,7 +325,7 @@ impl<'a> Renderer<'a> {
                 0.0
             };
             self.column_width =
-                (body_width - gap * (self.column_count - 1) as f32) / self.column_count as f32;
+                (body.width - gap * (self.column_count - 1) as f32) / self.column_count as f32;
             self.column_step = self.column_width + gap;
             let mut last_vert = -1.0;
             self.para_bottom = 0.0;
@@ -281,15 +337,18 @@ impl<'a> Renderer<'a> {
                 after_flowed = para.line_segs.is_empty();
                 let start = self.pages.len() - 1;
                 let drawn = self.drawn_items(start);
-                self.layout_paragraph(
-                    para,
-                    origin,
-                    self.column_width,
-                    section,
-                    true,
-                    &mut last_vert,
-                    None,
-                );
+                if let Some(cache) = cache.as_deref_mut() {
+                    self.layout_cached_paragraph(
+                        cache,
+                        (index, paragraph),
+                        para,
+                        origin,
+                        section,
+                        &mut last_vert,
+                    );
+                } else {
+                    self.layout_paragraph(para, origin, self.column_width, section, &mut last_vert);
+                }
                 let last_page = self.pages.len() - 1;
                 let moved = last_page > start && self.drawn_items(start) == drawn;
                 self.paragraph_spans.push(ParagraphSpan {
@@ -299,6 +358,9 @@ impl<'a> Renderer<'a> {
                     last_page,
                 });
             }
+            if index + 1 == doc.sections.len() {
+                self.layout_endnotes(origin, section, &mut last_vert);
+            }
             self.draw_column_lines(section, first_page, origin.0);
             self.column_count = 1;
             self.column = 0;
@@ -306,6 +368,43 @@ impl<'a> Renderer<'a> {
         self.in_body = false;
         self.draw_footnotes();
         self.draw_page_furniture();
+    }
+
+    fn layout_endnotes(&mut self, origin: (f32, f32), section: &'a Section, last_vert: &mut f64) {
+        let mut next = 0;
+        while let Some(&note) = self.endnotes.get(next) {
+            next += 1;
+            self.numbered(note, |renderer| {
+                for para in &note.paragraphs {
+                    if !para.line_segs.is_empty() {
+                        renderer.stacked_bottom = Some(renderer.para_bottom + renderer.stack_shift);
+                    }
+                    renderer.layout_paragraph(
+                        para,
+                        origin,
+                        renderer.column_width,
+                        section,
+                        last_vert,
+                    );
+                }
+            });
+        }
+    }
+
+    fn numbered<T>(&mut self, note: &Note, run: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.current_note.replace(text::note_number_text(note));
+        let out = run(self);
+        self.current_note = saved;
+        out
+    }
+
+    fn page_number(&self, page: usize) -> i64 {
+        self.page_new_num
+            .range(..=page)
+            .next_back()
+            .map_or(page as i64 + 1, |(&at, &number)| {
+                i64::from(number).saturating_add((page - at) as i64)
+            })
     }
 
     fn drawn_items(&self, page: usize) -> usize {
@@ -326,7 +425,7 @@ impl<'a> Renderer<'a> {
         self.floats.clear();
         let out = &self.pages[index];
         self.rec
-            .new_page(index, out.width, out.height, Self::rec_body_rect(section));
+            .new_page(index, out.width, out.height, body_rect(&section.page));
     }
 
     fn next_column(&mut self, section: &Section, same_page: bool) {
@@ -489,7 +588,6 @@ impl<'a> Renderer<'a> {
 
     fn draw_page_furniture(&mut self) {
         let doc = self.doc;
-        let mut number: i64 = 0;
         let mut current_page_num: Option<(&'a str, &'a str, &'a str)> = None;
         let mut running_headers: Vec<HeaderEvent<'a>> = Vec::new();
         let mut running_footers: Vec<HeaderEvent<'a>> = Vec::new();
@@ -502,6 +600,7 @@ impl<'a> Renderer<'a> {
             let section_index = self.pages[index].section;
             let section = &doc.sections[section_index];
             if running_section != Some(section_index) {
+                self.set_tab_interval(section);
                 running_headers.clear();
                 running_footers.clear();
                 running_section = Some(section_index);
@@ -516,15 +615,11 @@ impl<'a> Renderer<'a> {
             running_footers.extend(self.page_footers.get(&index).into_iter().flatten().copied());
             let saved = self.page;
             self.page = Some(index);
-            number = self
-                .page_new_num
-                .get(&index)
-                .map_or(number.saturating_add(1), |value| i64::from(*value));
+            let number = self.page_number(index);
             if let Some(spec) = self.page_num_spec.get(&index) {
                 current_page_num = Some(*spec);
             }
             let hide = self.page_hide.get(&index).copied().unwrap_or_default();
-            self.display_page_number = Some(number);
             let odd = number.rem_euclid(2) == 1;
             let pick = |defs: &[HeaderEvent<'a>]| -> Option<&'a [Paragraph]> {
                 defs.iter().rev().find_map(|(kind, paragraphs)| {
@@ -548,22 +643,12 @@ impl<'a> Renderer<'a> {
                 fallback(nested_footer_applies, &section.footer)
             };
             let page = &section.page;
-            let left = pt(page.margin_left + page.gutter);
-            let width = pt(page.width - page.margin_left - page.margin_right - page.gutter);
-            let master = section
-                .master_pages
-                .iter()
-                .rev()
-                .find(|master| {
-                    (master.applies == "ODD" && odd) || (master.applies == "EVEN" && !odd)
-                })
-                .or_else(|| {
-                    section
-                        .master_pages
-                        .iter()
-                        .find(|master| master.applies == "BOTH")
-                });
-            if let Some(master) = master {
+            let body = body_rect(page);
+            let (left, width) = (body.x, body.width);
+            let body_back = self.pages[index].back.len();
+            self.draw_page_border(section, odd);
+            if let Some(master) = page_variant(&section.master_pages, odd, |master| &master.applies)
+            {
                 self.rec.begin(
                     Kind::MasterPage,
                     "바탕쪽",
@@ -573,29 +658,15 @@ impl<'a> Renderer<'a> {
                         ..Flags::default()
                     },
                 );
-                self.rec_extend(Self::rec_body_rect(section));
-                let (items, back) = {
-                    let out = &self.pages[index];
-                    (out.items.len(), out.back.len())
-                };
-                let mut last_vert = -1.0;
-                for para in &master.paragraphs {
-                    self.layout_paragraph(
-                        para,
-                        (left, pt(page.margin_top + page.header)),
-                        width,
-                        section,
-                        false,
-                        &mut last_vert,
-                        None,
-                    );
-                }
+                self.rec_extend(body);
+                let items = self.pages[index].items.len();
+                let block = self.measure_block(&master.paragraphs, f64::from(width) * 100.0, &[]);
+                self.draw_block(&master.paragraphs, &block, (left, body.y), width, section);
                 let out = &mut self.pages[index];
-                let mut under: Vec<Item> = out.back.drain(back..).collect();
-                under.extend(out.items.drain(items..));
-                out.back.splice(0..0, under);
+                out.back.extend(out.items.drain(items..));
                 self.rec.end();
             }
+            self.pages[index].back.rotate_left(body_back);
             if let Some(headers) = headers {
                 self.rec.begin(
                     Kind::Header,
@@ -613,18 +684,8 @@ impl<'a> Renderer<'a> {
                     pt(page.header),
                 ));
                 if !hide.header {
-                    let mut last_vert = -1.0;
-                    for para in headers {
-                        self.layout_paragraph(
-                            para,
-                            (left, pt(page.margin_top)),
-                            width,
-                            section,
-                            false,
-                            &mut last_vert,
-                            None,
-                        );
-                    }
+                    let block = self.measure_block(headers, f64::from(width) * 100.0, &[]);
+                    self.draw_block(headers, &block, (left, pt(page.margin_top)), width, section);
                 }
                 self.rec.end();
             }
@@ -642,27 +703,16 @@ impl<'a> Renderer<'a> {
                 );
                 self.rec_extend(scene::Rect::new(left, area_top, width, room));
                 if !hide.footer {
-                    let content = self.footer_height(footers, section, left, width);
+                    let block = self.measure_block(footers, f64::from(width) * 100.0, &[]);
+                    let content = self.footer_height(footers, &block, section, left, width);
                     let top = area_top + (room - content).max(0.0);
-                    let mut last_vert = -1.0;
-                    for para in footers {
-                        self.layout_paragraph(
-                            para,
-                            (left, top),
-                            width,
-                            section,
-                            false,
-                            &mut last_vert,
-                            None,
-                        );
-                    }
+                    self.draw_block(footers, &block, (left, top), width, section);
                 }
                 self.rec.end();
             }
             if let Some(spec) = current_page_num {
                 self.draw_page_number(spec, number, section, !hide.page_num);
             }
-            self.display_page_number = None;
             self.page = saved;
         }
     }
@@ -699,8 +749,8 @@ impl<'a> Renderer<'a> {
         } else {
             pt(page.height - page.margin_bottom) - line.descent()
         };
-        let left = pt(page.margin_left + page.gutter);
-        let width = pt(page.width - page.margin_left - page.margin_right - page.gutter);
+        let body = body_rect(page);
+        let (left, width) = (body.x, body.width);
         let x = if pos.ends_with("RIGHT") {
             left + width - natural
         } else if pos.ends_with("CENTER") {
@@ -724,7 +774,7 @@ impl<'a> Renderer<'a> {
             height,
         ));
         if visible {
-            self.emit(&line, x, baseline);
+            self.emit(&line, x, baseline, pt(page.width));
         }
         self.rec.end();
     }
@@ -735,43 +785,31 @@ impl<'a> Renderer<'a> {
         };
         if !self
             .placed_footnotes
-            .insert((self.pages[page].section, note.seq, note.number))
+            .insert(std::ptr::from_ref(note) as usize)
         {
             return;
         }
-        let body = &section.page;
-        let x = pt(body.margin_left + body.gutter) + self.column as f32 * self.column_step;
-        let width = if self.column_width > 0.0 {
-            self.column_width
-        } else {
-            pt(body.width - body.margin_left - body.margin_right - body.gutter)
+        let body = body_rect(&section.page);
+        let spot = FootnoteSpot {
+            note,
+            column: self.column,
+            x: body.x + self.column as f32 * self.column_step,
+            width: if self.column_width > 0.0 {
+                self.column_width
+            } else {
+                body.width
+            },
         };
-        self.page_footnotes
-            .entry(page)
-            .or_default()
-            .push((note, x, width));
+        self.page_footnotes.entry(page).or_default().push(spot);
     }
 
     fn footnote_height(&mut self, note: &'a Note, width: f32) -> f32 {
-        let mut last_vert = -1.0f64;
-        let mut bottom: Option<f64> = None;
-        for para in &note.paragraphs {
-            let pp = self.para_pr(para.para_pr_id);
-            let segs = if para.line_segs.is_empty() {
-                self.flow_segs(para, f64::from(width) * 100.0, last_vert.max(0.0) + pp.prev)
-            } else {
-                para.line_segs.clone()
-            };
-            for seg in &segs {
-                bottom = Some(bottom.map_or(seg.vertpos + seg.vertsize, |b: f64| {
-                    b.max(seg.vertpos + seg.vertsize)
-                }));
-            }
-            if let Some(last) = segs.last() {
-                last_vert = last.vertpos + last.vertsize + last.spacing + pp.next;
-            }
-        }
-        bottom.map_or(10.0, pt)
+        self.numbered(note, |renderer| {
+            renderer
+                .measure_block(&note.paragraphs, f64::from(width) * 100.0, &[])
+                .bottom()
+                .map_or(10.0, pt)
+        })
     }
 
     fn footnote_reserve(&mut self, notes: &[&'a Note], section: &Section, width: f32) -> f64 {
@@ -799,24 +837,21 @@ impl<'a> Renderer<'a> {
         for (index, list) in &notes {
             self.page = Some(*index);
             let section = &doc.sections[self.pages[*index].section];
+            self.set_tab_interval(section);
             let shape = &section.footnote_shape;
             let page = &section.page;
             let bottom = pt(page.height - page.margin_bottom - page.footer);
-            let mut columns: Vec<f32> = Vec::new();
-            for (_, x, _) in list {
-                if !columns.iter().any(|seen| (seen - x).abs() < 0.5) {
-                    columns.push(*x);
-                }
+            let mut columns: BTreeMap<usize, Vec<&FootnoteSpot<'a>>> = BTreeMap::new();
+            for spot in list {
+                columns.entry(spot.column).or_default().push(spot);
             }
-            for column_x in columns {
-                let in_column: Vec<_> = list
-                    .iter()
-                    .filter(|(_, x, _)| (x - column_x).abs() < 0.5)
-                    .collect();
-                let width = in_column[0].2;
+            for in_column in columns.into_values() {
+                let &FootnoteSpot {
+                    x: column_x, width, ..
+                } = in_column[0];
                 let heights: Vec<f32> = in_column
                     .iter()
-                    .map(|(note, _, width)| self.footnote_height(note, *width))
+                    .map(|spot| self.footnote_height(spot.note, spot.width))
                     .collect();
                 let between = pt(shape.between_notes);
                 let mut y = bottom
@@ -838,28 +873,25 @@ impl<'a> Renderer<'a> {
                         Vec::new(),
                     );
                 }
-                for ((note, _, _), height) in in_column.iter().zip(&heights) {
-                    let mut last_vert = -1.0;
-                    self.current_note = Some(text::note_number_text(note));
-                    self.rec.begin(
-                        Kind::Footnote,
-                        "각주",
-                        &record::snippet(&text::note_number_text(note)),
-                        Flags::default(),
-                    );
-                    for para in &note.paragraphs {
-                        self.layout_paragraph(
-                            para,
+                for (&&FootnoteSpot { note, .. }, height) in in_column.iter().zip(&heights) {
+                    self.numbered(note, |renderer| {
+                        renderer.rec.begin(
+                            Kind::Footnote,
+                            "각주",
+                            &record::snippet(&text::note_number_text(note)),
+                            Flags::default(),
+                        );
+                        let block =
+                            renderer.measure_block(&note.paragraphs, f64::from(width) * 100.0, &[]);
+                        renderer.draw_block(
+                            &note.paragraphs,
+                            &block,
                             (column_x, y),
                             width,
                             section,
-                            false,
-                            &mut last_vert,
-                            None,
                         );
-                    }
-                    self.rec.end();
-                    self.current_note = None;
+                        renderer.rec.end();
+                    });
                     y += height + between;
                 }
             }
@@ -867,95 +899,48 @@ impl<'a> Renderer<'a> {
         self.page = saved;
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn layout_paragraph(
         &mut self,
         para: &'a Paragraph,
         origin: (f32, f32),
         avail_width: f32,
         section: &'a Section,
-        breakable: bool,
         last_vert: &mut f64,
-        lines: Option<&BTreeSet<usize>>,
     ) {
-        if !self.rec.on {
-            self.paragraph_lines(
-                para,
-                origin,
-                avail_width,
-                section,
-                breakable,
-                last_vert,
-                lines,
-            );
-            return;
-        }
-        let text = record::paragraph_text(para);
-        self.rec
-            .begin(Kind::Paragraph, "문단", &text, Flags::default());
-        self.rec
-            .set_content(record::paragraph_content(para), para.origin);
-        self.paragraph_lines(
-            para,
-            origin,
-            avail_width,
-            section,
-            breakable,
-            last_vert,
-            lines,
-        );
-        self.rec.markers(&record::controls(para));
-        self.rec.end();
+        self.recorded(para, |renderer| {
+            renderer.paragraph_lines(para, origin, avail_width, section, last_vert);
+        });
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn paragraph_lines(
         &mut self,
         para: &'a Paragraph,
         origin: (f32, f32),
         avail_width: f32,
         section: &'a Section,
-        breakable: bool,
         last_vert: &mut f64,
-        lines: Option<&BTreeSet<usize>>,
     ) {
         if para.line_segs.is_empty() {
             let pp = self.para_pr(para.para_pr_id);
             let width = f64::from(avail_width) * 100.0;
-            if !breakable {
-                let segs = self.flow_segs(para, width, last_vert.max(0.0) + pp.prev);
-                self.layout_lines(
-                    para,
-                    &segs,
-                    false,
-                    origin,
-                    avail_width,
-                    section,
-                    false,
-                    last_vert,
-                    lines,
-                );
-                return;
-            }
-            let fresh = (para.page_break || para.column_break) && *last_vert >= 0.0;
+            let fresh =
+                (para.page_break || pp.page_break_before || para.column_break) && *last_vert >= 0.0;
             let start = if fresh { 0.0 } else { self.para_bottom };
             let mut segs = self.flow_segs(para, width, start + pp.prev);
-            let page = &section.page;
-            let body_height =
-                page.height - page.margin_top - page.header - page.margin_bottom - page.footer;
+            let body_height = body_height(&section.page);
             let stream = self.atoms(para);
             let mut notes: Vec<&'a Note> = self
                 .page
+                .filter(|_| !fresh)
                 .and_then(|page| self.page_footnotes.get(&page))
-                .map(|list| list.iter().map(|(note, _, _)| *note).collect())
-                .unwrap_or_default();
+                .into_iter()
+                .flatten()
+                .filter(|spot| spot.column == self.column)
+                .map(|spot| spot.note)
+                .collect();
             let mut offset = 0.0;
-            for index in 0..segs.len() {
-                let start = (segs[index].textpos.max(0) as usize).min(stream.len());
-                let end = segs.get(index + 1).map_or(stream.len(), |next| {
-                    (next.textpos.max(0) as usize).min(stream.len())
-                });
-                let line_notes: Vec<&'a Note> = stream[start..end.max(start)]
+            for (index, range) in line_ranges(&segs, stream.len()).into_iter().enumerate() {
+                let line_notes: Vec<&'a Note> = stream[range]
                     .iter()
                     .filter_map(|atom| atom.note.filter(|note| !note.endnote))
                     .collect();
@@ -980,26 +965,10 @@ impl<'a> Renderer<'a> {
                 section,
                 true,
                 last_vert,
-                lines,
+                None,
             );
-        } else if let Some(width) = margin_blind_width(para) {
-            let pp = self.para_pr(para.para_pr_id);
-            let flowed = self.flow_segs(
-                para,
-                width + MARGIN_BLIND_ALLOWANCE + pp.margin_left + pp.margin_right,
-                para.line_segs[0].vertpos,
-            );
-            let segs: Vec<LineSeg> = flowed
-                .iter()
-                .enumerate()
-                .map(|(index, seg)| match para.line_segs.get(index) {
-                    Some(stored) => LineSeg {
-                        textpos: seg.textpos,
-                        ..stored.clone()
-                    },
-                    None => seg.clone(),
-                })
-                .collect();
+        } else {
+            let segs = self.resolve_segs(para, f64::from(avail_width) * 100.0, 0.0);
             self.layout_lines(
                 para,
                 &segs,
@@ -1007,21 +976,9 @@ impl<'a> Renderer<'a> {
                 origin,
                 avail_width,
                 section,
-                breakable,
-                last_vert,
-                lines,
-            );
-        } else {
-            self.layout_lines(
-                para,
-                &para.line_segs,
                 true,
-                origin,
-                avail_width,
-                section,
-                breakable,
                 last_vert,
-                lines,
+                None,
             );
         }
     }
@@ -1040,32 +997,18 @@ impl<'a> Renderer<'a> {
         lines: Option<&BTreeSet<usize>>,
     ) {
         let pp = self.para_pr(para.para_pr_id);
-        self.tab_interval = if section.tab_stop.is_finite() && section.tab_stop > 0.0 {
-            pt(section.tab_stop)
-        } else {
-            40.0
-        };
         let stream = self.atoms(para);
         if segs.is_empty() {
             return;
         }
-        let ranges: Vec<std::ops::Range<usize>> = (0..segs.len())
-            .map(|index| {
-                let start = (segs[index].textpos.max(0) as usize).min(stream.len());
-                let end = segs.get(index + 1).map_or(stream.len(), |next| {
-                    (next.textpos.max(0) as usize).min(stream.len())
-                });
-                start..end.max(start)
-            })
-            .collect();
+        let ranges = line_ranges(segs, stream.len());
         let para_start = if breakable {
             self.para_bottom
         } else {
             last_vert.max(0.0)
         };
         let page = &section.page;
-        let body_height =
-            page.height - page.margin_top - page.header - page.margin_bottom - page.footer;
+        let body_height = body_height(page);
         let body_bottom = origin.1 + pt(body_height);
         let mut anchored_seen = HashSet::new();
         let mut fragment_top: Option<f32> = None;
@@ -1095,7 +1038,8 @@ impl<'a> Renderer<'a> {
                 && (seg.vertpos < *last_vert - 0.5
                     || (seg.vertpos + 0.5 < self.object_bottom
                         && seg.vertpos <= self.object_top + 0.5));
-            let forced_page = li == 0 && para.page_break && *last_vert >= 0.0;
+            let forced_page =
+                li == 0 && (para.page_break || pp.page_break_before) && *last_vert >= 0.0;
             let forced_column = li == 0 && para.column_break && *last_vert >= 0.0;
             let mut moved = breakable && (back_up || forced_page || forced_column);
             if moved && back_up && li == 0 {
@@ -1133,7 +1077,7 @@ impl<'a> Renderer<'a> {
                 }
             }
             if moved {
-                self.next_column(section, !forced_page && !seg.is_page_first_line());
+                self.next_column(section, !forced_page && seg.flags & 1 == 0);
                 fragment_top = None;
             }
             let mut stacked = false;
@@ -1213,8 +1157,16 @@ impl<'a> Renderer<'a> {
                 x0 += head.width;
                 avail = (avail - head.width).max(0.0);
             }
+            let line_right = origin.0 + shift + avail_width.max(pt(seg.horzpos + seg.horzsize));
             let ends_with_break = line_atoms.last().is_some_and(|atom| atom.ch == '\n');
-            let x = text::align(&mut line, pp, x0, avail, is_last || ends_with_break);
+            let x = text::align(
+                &mut line,
+                pp,
+                self.cell_squeeze,
+                x0,
+                avail,
+                is_last || ends_with_break,
+            );
             self.rec_extend(scene::Rect::new(
                 origin.0 + shift + pt(seg.horzpos),
                 line_top,
@@ -1228,9 +1180,9 @@ impl<'a> Renderer<'a> {
             if let Some(head) = line_head
                 && is_first
             {
-                self.emit(&head.line, x - head.width, baseline);
+                self.emit(&head.line, x - head.width, baseline, line_right);
             }
-            self.emit(&line, x, baseline);
+            self.emit(&line, x, baseline, line_right);
             if line.tracked() {
                 let page = &section.page;
                 let left = pt(page.margin_left + page.gutter) - 7.5;
@@ -1312,11 +1264,8 @@ impl<'a> Renderer<'a> {
                         let below = outer(rect, &object_margins(item)).bottom() - origin.1;
                         wrap_bottom = wrap_bottom.max(f64::from(below) * 100.0);
                     }
-                    if breakable
-                        && pos.vert_rel_to == "PARA"
-                        && let RunItem::Table(table) = item
-                    {
-                        split_floats.push((item, table, rect));
+                    if breakable && pos.vert_rel_to == "PARA" && matches!(item, RunItem::Table(_)) {
+                        split_floats.push((item, rect));
                     } else {
                         self.place_float(item, rect, section, breakable);
                     }
@@ -1347,9 +1296,8 @@ impl<'a> Renderer<'a> {
                 let rect =
                     scene::Rect::new(x + placed.x + pt(margins.left) + caption_left, top, w, h);
                 if breakable
-                    && let RunItem::Table(table) = item
                     && let Some(bottom) = self.place_split_table(
-                        table,
+                        item,
                         rect,
                         origin,
                         section,
@@ -1402,23 +1350,24 @@ impl<'a> Renderer<'a> {
                             self.below_floats(item, rect, body_bottom).unwrap_or(rect)
                         }
                     };
-                    if let RunItem::Table(table) = item
-                        && let Some(bottom) = self.place_split_table(
-                            table,
-                            rect,
-                            origin,
-                            section,
-                            para.line_segs.is_empty(),
-                        )
-                    {
+                    if let Some(bottom) = self.place_split_table(
+                        item,
+                        rect,
+                        origin,
+                        section,
+                        para.line_segs.is_empty(),
+                    ) {
                         self.object_bottom = bottom;
+                        split_moved = true;
                     } else {
                         self.place_float(item, rect, section, breakable);
                     }
                 }
                 moved_on = true;
             }
-            self.stack_shift += growth;
+            if !split_moved {
+                self.stack_shift += growth;
+            }
             line_end = Some(seg.vertpos + lowered + seg.vertsize + growth + seg.spacing);
             if breakable && !moved_on && (!spans_separator || has_text) {
                 let bottom = if seg.vertpos + lowered + seg.vertsize + growth > body_height {
@@ -1434,50 +1383,36 @@ impl<'a> Renderer<'a> {
                 moved_on = false;
             }
         }
-        if breakable {
-            if let Some(last) = segs.last() {
-                self.para_bottom = last.vertpos + last.vertsize + last.spacing + pp.next;
-                if split_moved && para.line_segs.is_empty() {
-                    self.para_bottom = self.para_bottom.max(self.object_bottom);
-                } else if para.line_segs.is_empty() {
-                    self.para_bottom = self.para_bottom.max(wrap_bottom);
-                }
-                self.stacked_bottom =
-                    (self.stack_shift != 0.0).then_some(self.para_bottom + self.stack_shift);
+        if breakable && let Some(last) = segs.last() {
+            self.para_bottom = last.vertpos + last.vertsize + last.spacing + pp.next;
+            if split_moved {
+                self.para_bottom = self.object_bottom + pp.next;
+            } else if para.line_segs.is_empty() {
+                self.para_bottom = self.para_bottom.max(wrap_bottom);
             }
-        } else if let Some(index) = (0..segs.len())
-            .rev()
-            .find(|index| lines.is_none_or(|lines| lines.contains(index)))
-        {
-            let last = &segs[index];
-            *last_vert = last.vertpos + last.vertsize + last.spacing + pp.next;
+            self.stacked_bottom =
+                (self.stack_shift != 0.0).then_some(self.para_bottom + self.stack_shift);
         }
     }
 
     fn footer_height(
         &mut self,
         paragraphs: &'a [Paragraph],
+        block: &block::Block<'a>,
         section: &'a Section,
         left: f32,
         width: f32,
     ) -> f32 {
-        let mut last_vert = -1.0f64;
         let mut height = 0.0f32;
-        for para in paragraphs {
+        for (para, resolved) in paragraphs.iter().zip(&block.paragraphs) {
             let pp = self.para_pr(para.para_pr_id);
-            let start = last_vert.max(0.0) + pp.prev;
-            let segs = if para.line_segs.is_empty() {
-                self.flow_segs(para, f64::from(width) * 100.0, start)
-            } else {
-                para.line_segs.clone()
-            };
-            let (Some(first), Some(last)) = (segs.first(), segs.last()) else {
+            let Some(first) = resolved.segs.first() else {
                 continue;
             };
-            for seg in &segs {
+            for seg in resolved.segs.iter() {
                 height = height.max(pt(seg.vertpos + seg.vertsize));
             }
-            let para_top = pt(start.min(first.vertpos));
+            let para_top = pt(resolved.start.min(first.vertpos));
             for item in para.runs.iter().flat_map(|run| &run.items) {
                 let pos = object_pos(item);
                 if pos.treat_as_char || matches!(pos.vert_rel_to.as_str(), "PAGE" | "PAPER") {
@@ -1486,22 +1421,21 @@ impl<'a> Renderer<'a> {
                 let rect = self.floating_rect(item, section, pp, left, width, para_top);
                 height = height.max(rect.y + rect.height + pt(object_margins(item).bottom));
             }
-            last_vert = last.vertpos + last.vertsize + last.spacing + pp.next;
         }
         height
     }
 
     fn place_split_floats(
         &mut self,
-        pending: &mut Vec<(&'a RunItem, &'a hwp_model::Table, scene::Rect)>,
+        pending: &mut Vec<(&'a RunItem, scene::Rect)>,
         origin: (f32, f32),
         section: &'a Section,
         reflow: bool,
     ) -> bool {
         let mut moved = false;
-        for (item, table, rect) in pending.drain(..) {
+        for (item, rect) in pending.drain(..) {
             let before = (self.page, self.column);
-            if let Some(bottom) = self.place_split_table(table, rect, origin, section, reflow) {
+            if let Some(bottom) = self.place_split_table(item, rect, origin, section, reflow) {
                 self.object_bottom = bottom;
                 self.object_top = 0.0;
                 moved |= (self.page, self.column) != before;
@@ -1541,15 +1475,18 @@ impl<'a> Renderer<'a> {
             RunItem::Table(table) if table.height > 0.0 => pt(table.height),
             _ => rect.height,
         };
+        let mut floats = self.floats.clone();
         loop {
             let bounds = outer(rect, &margins);
-            let Some(bottom) = self
-                .floats
-                .iter()
-                .filter(|float| overlaps(**float, bounds))
-                .map(scene::Rect::bottom)
-                .reduce(f32::max)
-            else {
+            let mut lowest: Option<f32> = None;
+            floats.retain(|float| {
+                let hit = overlaps(*float, bounds);
+                if hit {
+                    lowest = Some(lowest.map_or(float.bottom(), |low| low.max(float.bottom())));
+                }
+                !hit
+            });
+            let Some(bottom) = lowest else {
                 return Some(rect);
             };
             rect.y = bottom + pt(margins.top);
@@ -1576,7 +1513,14 @@ impl<'a> Renderer<'a> {
         let body_width = pt(page.width - page.margin_left - page.margin_right - page.gutter);
         let oy = match pos.vert_rel_to.as_str() {
             "PAGE" => pt(page.margin_top + page.header) + pt(pos.vert_offset),
-            "PAPER" => pt(pos.vert_offset),
+            "PAPER" => {
+                let remaining = pt(page.height - margins.top - margins.bottom) - h;
+                match pos.vert_align.as_str() {
+                    "CENTER" => remaining / 2.0 + pt(pos.vert_offset),
+                    "BOTTOM" => remaining - pt(pos.vert_offset),
+                    _ => pt(pos.vert_offset),
+                }
+            }
             _ => fragment_top + pt(pos.vert_offset),
         };
         let (mut ox, base_width) = match pos.horz_rel_to.as_str() {
@@ -1591,7 +1535,7 @@ impl<'a> Renderer<'a> {
         let outer_width = w + pt(margins.left + margins.right);
         match pos.horz_align.as_str() {
             "CENTER" => ox += (base_width - outer_width) / 2.0 + pt(pos.horz_offset),
-            "RIGHT" => ox += base_width - w - pt(pos.horz_offset),
+            "RIGHT" => ox += base_width - outer_width - pt(pos.horz_offset),
             _ => ox += pt(pos.horz_offset),
         }
         scene::Rect::new(ox + pt(margins.left), oy + pt(margins.top), w, h)
@@ -1604,9 +1548,15 @@ impl<'a> Renderer<'a> {
         for atom in atoms {
             if self.in_body
                 && let Some(note) = atom.note
-                && !note.endnote
             {
-                self.record_footnote(note, section);
+                if !note.endnote {
+                    self.record_footnote(note, section);
+                } else if self
+                    .collected_endnotes
+                    .insert(std::ptr::from_ref(note) as usize)
+                {
+                    self.endnotes.push(note);
+                }
             }
             let Some(item) = atom.object else {
                 continue;
@@ -1703,6 +1653,15 @@ fn track_change_scale(width: f32, margin_right: f32) -> f32 {
     }
 }
 
+fn page_variant<T>(variants: &[T], odd: bool, kind: impl Fn(&T) -> &str) -> Option<&T> {
+    let parity = if odd { "ODD" } else { "EVEN" };
+    variants
+        .iter()
+        .rev()
+        .find(|entry| kind(entry) == parity)
+        .or_else(|| variants.iter().find(|entry| kind(entry) == "BOTH"))
+}
+
 fn section_has(section: &Section, test: impl Fn(&RunItem) -> bool) -> bool {
     section
         .paragraphs
@@ -1784,30 +1743,11 @@ pub(crate) fn object_margins(item: &RunItem) -> hwp_model::Margins {
     }
 }
 
-const MARGIN_BLIND_ALLOWANCE: f64 = 50.0;
-
-fn margin_blind_width(para: &Paragraph) -> Option<f64> {
-    let first = para.line_segs.first()?;
-    para.runs
-        .iter()
-        .flat_map(|run| &run.items)
-        .find_map(|item| {
-            let pos = object_pos(item);
-            let margins = object_margins(item);
-            let blind = !pos.treat_as_char
-                && pos.text_wrap == "SQUARE"
-                && pos.horz_align == "LEFT"
-                && pos.horz_offset > 0.0
-                && margins.left > 0.0
-                && first.horzpos == 0.0
-                && first.horzsize == pos.horz_offset;
-            blind.then_some(pos.horz_offset - margins.left)
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::{gradient_color, linear_stops, track_change_scale};
+    use crate::fonts::FontBook;
+    use hwp_model::{Document, Note, Paragraph, Run, RunItem, Section};
 
     #[test]
     fn track_change_scale_matches_hwp_exports() {
@@ -1822,6 +1762,41 @@ mod tests {
                 (scale - expected).abs() < 0.0015,
                 "{width} {margin_right}: {scale}"
             );
+        }
+    }
+
+    #[test]
+    fn footnote_on_a_page_with_non_finite_margins_is_drawn() {
+        let note = Note {
+            paragraphs: vec![Paragraph {
+                runs: vec![Run {
+                    items: vec![RunItem::Text("note".into())],
+                    ..Run::default()
+                }],
+                ..Paragraph::default()
+            }],
+            ..Note::default()
+        };
+        for margin in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut section = Section {
+                paragraphs: vec![Paragraph {
+                    runs: vec![Run {
+                        items: vec![RunItem::Note(note.clone())],
+                        ..Run::default()
+                    }],
+                    ..Paragraph::default()
+                }],
+                ..Section::default()
+            };
+            section.page.margin_left = margin;
+            section.page.margin_top = margin;
+            let doc = Document {
+                sections: vec![section],
+                ..Document::default()
+            };
+            let text = crate::render_with_text(&doc, &mut FontBook::default()).text;
+            let drawn: String = text.iter().flatten().map(String::as_str).collect();
+            assert!(drawn.contains("note"), "{margin}: {drawn}");
         }
     }
 

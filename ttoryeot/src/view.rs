@@ -4,9 +4,9 @@ use hwp_core::{Document, Fatal, Format, Metadata, ParseOptions, Parsed, Warning}
 use serde::Serialize;
 
 use crate::fonts::FontBook;
+
 use crate::scene;
 use crate::{Error, markdown, pdf};
-use ttoryeot_layout::Renderer;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageSet(Vec<(usize, Option<usize>)>);
@@ -60,11 +60,12 @@ fn parse(bytes: &[u8], password: Option<&str>) -> Result<Parsed, Fatal> {
 }
 
 pub fn used_fonts(document: &Document) -> BTreeSet<String> {
+    let char_prs: HashMap<i32, _> = document.char_prs.iter().map(|pr| (pr.id, pr)).collect();
     hwp_core::text::text_summary(document)
         .char_prs
         .into_iter()
         .filter_map(|(id, chars)| {
-            let char_pr = document.char_prs.get(usize::try_from(id).ok()?)?;
+            let char_pr = char_prs.get(&id)?;
             let langs: BTreeSet<_> = chars.into_iter().map(crate::lang_of).collect();
             Some(
                 langs
@@ -74,11 +75,7 @@ pub fn used_fonts(document: &Document) -> BTreeSet<String> {
             )
         })
         .flatten()
-        .filter_map(|(lang, index)| {
-            let faces = document.font_faces.get(lang)?;
-            let face = faces.get(usize::try_from(index).ok()?)?;
-            Some(face.name.clone())
-        })
+        .filter_map(|(lang, id)| Some(document.font_face(lang, id)?.name.clone()))
         .filter(|name| !name.is_empty())
         .collect()
 }
@@ -111,15 +108,12 @@ pub fn inspect(
 ) -> Result<DocumentReport, Error> {
     let format = match hwp_core::detect(bytes) {
         Format::Zip => "hwpx",
+        Format::Hwpml => "hwpml",
         _ => "hwp5",
     };
     let parsed = match parse(bytes, password) {
         Ok(parsed) => parsed,
-        Err(
-            Fatal::PasswordProtected
-            | Fatal::UnsupportedEncryption
-            | Fatal::UnsupportedEncryptionDetail(_),
-        ) => {
+        Err(Fatal::PasswordProtected) => {
             return Ok(DocumentReport {
                 format,
                 version: None,
@@ -143,7 +137,7 @@ pub fn inspect(
     let fonts = used_fonts(&document)
         .into_iter()
         .map(|name| UsedFont {
-            available: fonts.find(&name, false).is_some(),
+            available: fonts.has(&name),
             name,
         })
         .collect();
@@ -174,9 +168,12 @@ pub fn selected_pdf(
     pages: Option<&PageSet>,
 ) -> Result<SelectedPdf, Error> {
     let Parsed {
-        document, warnings, ..
+        document,
+        mut warnings,
+        ..
     } = parse(bytes, password)?;
     let all = crate::render(&document, fonts);
+    pdf::warn_invalid_headers(&document, &mut warnings);
     drop(document);
     let page_count = all.len();
     let chosen = selected(pages, page_count);
@@ -190,7 +187,7 @@ pub fn selected_pdf(
     let pdf = if scene.is_empty() {
         Vec::new()
     } else {
-        pdf::write(scene, fonts).map_err(Error::Pdf)?
+        pdf::write_with_warnings(scene, fonts, None, &mut warnings).map_err(Error::Pdf)?
     };
     Ok(SelectedPdf {
         pdf,
@@ -237,7 +234,7 @@ pub fn extract_text(
     let Parsed {
         document, warnings, ..
     } = parse(bytes, password)?;
-    let layout = Renderer::new(&document, fonts).recording_text().layout();
+    let layout = ttoryeot_layout::render_with_text(&document, fonts);
     let page_count = layout.pages.len();
     let chosen = selected(pages, page_count);
     let text = match format {
@@ -293,7 +290,8 @@ mod tests {
 
     #[test]
     fn used_fonts_lists_only_fonts_of_runs_with_text() {
-        let char_pr = |face: i32| CharPr {
+        let char_pr = |id: i32, face: i32| CharPr {
+            id,
             font_ref: BTreeMap::from([("hangul".to_string(), face), ("hanja".to_string(), 3)]),
             ..CharPr::default()
         };
@@ -302,22 +300,26 @@ mod tests {
             items: vec![RunItem::Text(text.to_string())],
             supscript: false,
         };
+        let face = |id: i32, name: &str| FontFace {
+            id,
+            ..FontFace::new(name)
+        };
         let document = Document {
             font_faces: BTreeMap::from([
                 (
                     "hangul".to_string(),
                     vec![
-                        FontFace::new("쓰는 글꼴"),
-                        FontFace::new("빈 칸 글꼴"),
-                        FontFace::new("안 쓰는 글꼴"),
+                        face(40, "안 쓰는 글꼴"),
+                        face(30, "빈 칸 글꼴"),
+                        face(7, "쓰는 글꼴"),
                     ],
                 ),
-                ("hanja".to_string(), vec![FontFace::new("한자 글꼴"); 4]),
+                ("hanja".to_string(), vec![face(3, "한자 글꼴")]),
             ]),
-            char_prs: vec![char_pr(0), char_pr(1), char_pr(2)],
+            char_prs: vec![char_pr(9, 40), char_pr(20, 30), char_pr(5, 7)],
             sections: vec![Section {
                 paragraphs: vec![Paragraph {
-                    runs: vec![run(0, "가"), run(1, " ")],
+                    runs: vec![run(5, "가"), run(20, " ")],
                     ..Paragraph::default()
                 }],
                 ..Section::default()

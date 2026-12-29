@@ -1,18 +1,10 @@
-//! 채점 수치의 정의. 바꾸면 이전 수치와 비교할 수 없으니 정의를 바꿀 때는 PR에 적는다.
-
 use crate::scan::Page;
 use std::collections::{BTreeMap, HashMap};
 use unicode_normalization::UnicodeNormalization;
 
-/// 이 값보다 어두운 화소를 잉크로 본다(0…255). 72dpi에서 0.1mm 선도 잡히게 밝게 잡았다.
 pub const INK_BELOW: u8 = 192;
-/// 잉크 F1에서 이만큼(화소, 체비셰프 거리) 떨어진 잉크까지 맞은 것으로 본다.
 pub const INK_RADIUS: usize = 1;
 
-/// 글자 비교 전 정규화: NFKC, 공백·제어 문자·U+FFFD를 빼고 줄표 무리를 하나로 본다.
-///
-/// 한컴 글꼴은 줄표 여럿을 한 글리프에 묶는다(H2HDRM: U+2013과 U+00AD가 글리프 135).
-/// 한/글 PDF의 ToUnicode는 그 글리프를 U+00AD로 되읽으므로 줄표 차이는 글꼴 몫이다.
 pub fn normalized(text: &str) -> impl Iterator<Item = char> + '_ {
     text.nfkc()
         .filter(|character| {
@@ -58,7 +50,6 @@ fn ratio(matched: u64, total: u64) -> f64 {
     }
 }
 
-/// 글자 다중집합의 겹침. 차례는 보지 않는다.
 pub fn text_overlap(reference: &str, candidate: &str) -> Overlap {
     let mut counts: HashMap<char, isize> = HashMap::new();
     let mut overlap = Overlap::default();
@@ -77,7 +68,6 @@ pub fn text_overlap(reference: &str, candidate: &str) -> Overlap {
     overlap
 }
 
-/// 진단용 글자 종류. 정규화한 뒤의 글자로 가른다(NFKC는 ①을 1로, ㉠을 ᄀ으로 바꾼다).
 pub fn char_class(character: char) -> &'static str {
     match character {
         '가'..='힣' => "hangul",
@@ -95,7 +85,6 @@ pub fn char_class(character: char) -> &'static str {
     }
 }
 
-/// 기준에만 있는 글자(빠짐)와 후보에만 있는 글자(남음)를 `char_class`별로 센다.
 pub fn text_gaps(reference: &str, candidate: &str) -> BTreeMap<&'static str, [usize; 2]> {
     let mut counts: HashMap<char, isize> = HashMap::new();
     for character in normalized(reference) {
@@ -113,13 +102,9 @@ pub fn text_gaps(reference: &str, candidate: &str) -> BTreeMap<&'static str, [us
     gaps
 }
 
-/// 한 쪽의 화소 비교. 두 래스터를 왼쪽 위에 맞추고, 한쪽에만 있는 영역은 최대 차이(255)로 센다.
-/// 단, 크기 차이가 `SAME_PAPER` 이내면 같은 종이로 보고 모자란 곳을 흰 바탕으로 센다.
 #[derive(Default, Clone, Copy)]
 pub struct PixelSums {
-    /// Σ|기준 − 후보|(0…255 단위).
     pub difference: u64,
-    /// Σ(255 − 기준): 빈 쪽을 냈을 때의 차이.
     pub reference_ink: u64,
     pub pixels: u64,
     pub ink: InkSums,
@@ -135,7 +120,6 @@ impl PixelSums {
         }
     }
 
-    /// 화소당 평균 차이, 0(같음)…1(흑백이 정반대).
     pub fn mean_difference(self) -> f64 {
         if self.pixels == 0 {
             0.0
@@ -145,8 +129,6 @@ impl PixelSums {
     }
 }
 
-/// 한/글 PDF는 A4(595.28×841.89pt)를 정수 pt로 적는다: 윈도 한/글은 595×841, 맥 한/글은 595×842.
-/// 이만큼의 화소 차이는 종이가 다른 것이 아니라 크기를 적을 때 생긴 끝수다.
 const SAME_PAPER: usize = 1;
 
 pub fn compare_pixels(reference: &Page, candidate: &Page) -> PixelSums {
@@ -181,7 +163,6 @@ pub fn compare_pixels(reference: &Page, candidate: &Page) -> PixelSums {
     sums
 }
 
-/// 잉크 화소의 겹침. 기준 잉크 반경 안에 후보 잉크가 있으면 재현, 그 반대면 정밀이다.
 #[derive(Default, Clone, Copy)]
 pub struct InkSums {
     pub reference: u64,
@@ -234,12 +215,16 @@ fn ink_overlap(reference: &Page, candidate: &Page, width: usize, height: usize) 
     }
 }
 
-/// 진단용으로 후보를 통째로 옮겨 볼 거리(화소). 이 범위의 모든 (dx, dy)를 센다.
 pub const SHIFT_RADIUS: i32 = 10;
 pub const SHIFT_SIDE: usize = (2 * SHIFT_RADIUS + 1) as usize;
 
-/// 후보 잉크를 (dx, dy)만큼 옮겼을 때 기준 잉크에 그대로 겹치는 화소 수. 줄 우선으로 SHIFT_SIDE² 칸.
-/// 겹침이 (0, 0)이 아닌 곳에서 가장 크면 원점·기준선이 어긋난 것이다.
+pub fn shift_offset(index: usize) -> (i32, i32) {
+    (
+        (index % SHIFT_SIDE) as i32 - SHIFT_RADIUS,
+        (index / SHIFT_SIDE) as i32 - SHIFT_RADIUS,
+    )
+}
+
 pub fn shift_hits(reference: &Page, candidate: &Page) -> Vec<u64> {
     let mut hits = vec![0u64; SHIFT_SIDE * SHIFT_SIDE];
     let inked = |page: &Page, x: i32, y: i32| {
@@ -267,27 +252,62 @@ pub fn shift_hits(reference: &Page, candidate: &Page) -> Vec<u64> {
     hits
 }
 
-/// 축소 인쇄를 찾을 배율 범위(%). 한/글 모아 찍기 2쪽은 약 71%(1/√2)다.
 pub const PRINT_SCALES: std::ops::RangeInclusive<u32> = 50..=100;
-/// 가장 잘 맞는 배율의 잉크 F1이 100%일 때의 이 배 이상이면 기준 PDF가 축소 인쇄된 것으로 본다.
 pub const PRINT_SCALE_GAIN: f64 = 1.5;
 
-/// 기준 쪽이 원래 쪽을 왼쪽 위 기준으로 줄여 찍은 것인지 잰다(모아 찍기·축소 인쇄).
-/// 후보 쪽을 `PRINT_SCALES`의 배율마다 줄여 잉크 F1이 가장 높은 배율과 그 F1, 100%일 때의 F1을 낸다.
-pub fn print_scale(reference: &Page, candidate: &Page) -> (u32, f64, f64) {
-    let f1_at = |percent: u32| {
-        let scaled = scaled_page(candidate, percent as f32 / 100.0, reference);
-        compare_pixels(reference, &scaled).ink.f1()
-    };
+pub struct PrintScale {
+    pub percent: u32,
+    pub ink_f1: f64,
+    pub shrunk: bool,
+}
+
+pub fn print_scale(reference: &Page, candidate: &Page) -> PrintScale {
+    let f1_against = |page: &Page| compare_pixels(reference, page).ink.f1();
+    let f1_at =
+        |percent: u32| f1_against(&scaled_page(candidate, percent as f32 / 100.0, reference));
     let unscaled = f1_at(100);
-    let (best, best_f1) = PRINT_SCALES.map(|percent| (percent, f1_at(percent))).fold(
+    let (percent, ink_f1) = PRINT_SCALES.map(|percent| (percent, f1_at(percent))).fold(
         (100, unscaled),
         |best, next| if next.1 > best.1 { next } else { best },
     );
-    (best, best_f1, unscaled)
+    let shrunk = percent != 100
+        && ink_f1 >= PRINT_SCALE_GAIN * unscaled
+        && ink_f1
+            > translated_page(candidate, reference).map_or(unscaled, |page| f1_against(&page));
+    PrintScale {
+        percent,
+        ink_f1,
+        shrunk,
+    }
 }
 
-/// `page`를 왼쪽 위 기준으로 `scale`배 줄인 래스터. 크기는 `like`와 같다.
+fn ink_corner(page: &Page) -> Option<(usize, usize)> {
+    page.gray
+        .iter()
+        .enumerate()
+        .filter(|(_, gray)| **gray < INK_BELOW)
+        .map(|(at, _)| (at % page.width, at / page.width))
+        .reduce(|(left, top), (x, y)| (left.min(x), top.min(y)))
+}
+
+fn translated_page(page: &Page, onto: &Page) -> Option<Page> {
+    let (from, to) = (ink_corner(page)?, ink_corner(onto)?);
+    let mut out = Page::blank(onto.width, onto.height);
+    for y in 0..onto.height {
+        for x in 0..onto.width {
+            if let (Some(sx), Some(sy)) = (
+                (x + from.0).checked_sub(to.0),
+                (y + from.1).checked_sub(to.1),
+            ) && sx < page.width
+                && sy < page.height
+            {
+                out.gray[y * onto.width + x] = page.gray[sy * page.width + sx];
+            }
+        }
+    }
+    Some(out)
+}
+
 fn scaled_page(page: &Page, scale: f32, like: &Page) -> Page {
     let mut out = Page::blank(like.width, like.height);
     for y in 0..like.height {
@@ -409,10 +429,26 @@ mod tests {
             .collect();
         let original = page(200, 280, &ink);
         let shrunk = scaled_page(&original, 0.75, &original);
-        let (percent, best, unscaled) = print_scale(&shrunk, &original);
-        assert!((74..=76).contains(&percent), "{percent}");
-        assert!(best >= PRINT_SCALE_GAIN * unscaled);
-        assert_eq!(print_scale(&original, &original), (100, 1.0, 1.0));
+        let found = print_scale(&shrunk, &original);
+        assert!((74..=76).contains(&found.percent), "{}", found.percent);
+        assert!(found.shrunk);
+        let same = print_scale(&original, &original);
+        assert_eq!((same.percent, same.ink_f1, same.shrunk), (100, 1.0, false));
+    }
+
+    #[test]
+    fn vertically_shifted_cover_is_not_a_shrunk_reference() {
+        let bar = |y| {
+            let ink: Vec<(usize, usize)> = (0..100).map(|x| (x, y)).collect();
+            page(200, 200, &ink)
+        };
+        let found = print_scale(&bar(75), &bar(100));
+        assert!(
+            found.percent < 100 && found.ink_f1 > 0.8,
+            "{}",
+            found.percent
+        );
+        assert!(!found.shrunk);
     }
 
     #[test]

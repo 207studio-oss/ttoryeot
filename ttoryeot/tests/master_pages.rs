@@ -1,5 +1,3 @@
-//! 바탕쪽: 쪽마다 본문 뒤에 깔린다. 홀수·짝수 바탕쪽이 있으면 양쪽 바탕쪽보다 앞선다.
-
 use hwp_core::{
     Document, LineSeg, Margins, MasterPage, Paragraph, Pos, Run, RunItem, Section, Shape,
 };
@@ -90,7 +88,6 @@ fn odd_and_even_master_pages_override_both() {
     assert_eq!(texts, ["Ox", "Bx", "Ox"]);
 }
 
-/// 줄 정보 없이 저장된 글상자 글도 흘려 본 줄 높이로 가운데에 맞춘다.
 #[test]
 fn centered_text_box_without_line_segments_uses_flowed_height() {
     let shape = Shape {
@@ -125,6 +122,5 @@ fn centered_text_box_without_line_segments_uses_flowed_height() {
             _ => None,
         })
         .expect("글상자 글");
-    // 상자 위 10pt, 높이 40pt, 줄 10pt: 줄 위가 25pt이고 기준선은 그 아래 8.5pt 안팎이다.
     assert!((31.0..36.0).contains(&baseline), "baseline {baseline}");
 }

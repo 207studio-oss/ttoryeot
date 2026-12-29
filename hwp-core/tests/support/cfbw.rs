@@ -33,11 +33,10 @@ const END_OF_CHAIN: u32 = 0xFFFF_FFFE;
 const FAT_SECTOR: u32 = 0xFFFF_FFFD;
 const FREE: u32 = 0xFFFF_FFFF;
 
-/// 일부 HWP 작성기가 내는 CFB: 머리의 mini stream cutoff가 0이고 모든 스트림이 512바이트 일반
-/// 섹터에 있다. 섹터는 스트림 자료, 디렉터리, FAT 순서다. cfb 크레이트는 이 파일을 거절한다.
+type NameKindParentData<'a> = (String, u8, usize, &'a [u8]);
+
 pub fn build_without_mini_stream(streams: &[(String, Vec<u8>)]) -> Vec<u8> {
-    // 디렉터리 항목: (이름, 종류, 부모 번호, 자료). 0번은 뿌리.
-    let mut entries: Vec<(String, u8, usize, &[u8])> = vec![("Root Entry".into(), 5, 0, &[])];
+    let mut entries: Vec<NameKindParentData> = vec![("Root Entry".into(), 5, 0, &[])];
     for (path, data) in streams {
         let mut parent = 0;
         let parts: Vec<&str> = path.split('/').collect();
@@ -75,7 +74,6 @@ pub fn build_without_mini_stream(streams: &[(String, Vec<u8>)]) -> Vec<u8> {
         body.resize(fat.len() * SECTOR, 0);
     }
 
-    // 형제는 (이름 길이, 대문자 이름) 순으로 오른쪽에 잇는다.
     let mut links = vec![(FREE, FREE, FREE); entries.len()];
     for parent in 0..entries.len() {
         let mut children: Vec<usize> = (1..entries.len())

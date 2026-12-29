@@ -212,7 +212,7 @@ fn non_embedded_font_ref_is_not_a_font_blob() {
 }
 
 #[test]
-fn non_embedded_zip_only_font_is_not_a_font_blob() {
+fn font_absent_from_the_manifest_but_present_in_the_zip_is_not_a_font_blob() {
     let header = r#"<?xml version="1.0" encoding="UTF-8"?>
 <hh:head xmlns:hh="urn:hh" secCnt="1">
   <hh:fontfaces>
@@ -222,7 +222,6 @@ fn non_embedded_zip_only_font_is_not_a_font_blob() {
   </hh:fontfaces>
   <hh:charProperties><hh:charPr id="0" height="1000"><hh:fontRef hangul="0"/></hh:charPr></hh:charProperties>
 </hh:head>"#;
-    // manifest에 bin1이 없고 ZIP에만 BinData/font.ttf가 있는 경우.
     let bytes = build_hwpx(
         header,
         r#"<hs:sec xmlns:hs="urn:hs"/>"#,
@@ -347,7 +346,10 @@ fn header_tables_parity_fixture() {
     assert_eq!(fill.slash, "SLASH");
     assert_eq!(fill.back_slash, "BACK");
     assert_eq!(fill.fill_color, Some(0x010203));
-    assert_eq!(fill.gradient, Some(vec![(0x102030, 0.0), (0x405060, 0.0)]));
+    assert_eq!(
+        serde_json::to_value(fill).unwrap()["gradient"],
+        serde_json::json!([[0x102030, 0.0], [0x405060, 0.0]])
+    );
 
     let character = &document.char_prs[0];
     assert_eq!(character.id, 1);
@@ -423,10 +425,8 @@ fn header_tables_parity_fixture() {
     assert_eq!(style.eng_name, "Page Number");
 }
 
-/// 한/글이 저장한 HWPX는 tabItem마다 switch를 두고 case에 HWPUNIT 값, default에 그 두 배를 적는다.
-/// 개요 8~10 수준 heading도 case에만 OUTLINE으로 있다.
 #[test]
-fn switched_items_read_case_branch() {
+fn switched_tab_stops_and_outline_levels_read_the_hwpunit_case_branch() {
     let header = r#"<?xml version="1.0" encoding="UTF-8"?>
 <hh:head xmlns:hh="urn:hh" xmlns:hp="urn:hp" secCnt="1">
   <hh:tabProperties>
@@ -479,7 +479,6 @@ fn switches_use_supported_namespaces_and_fall_back_to_default() {
     );
 }
 
-/// 한/글 2018 HWPX는 switch 없이 문단 여백을 HWP 5처럼 두 배로 적는다. HwpUnitChar case는 그대로다.
 #[test]
 fn bare_paragraph_margins_are_doubled_hwp_units() {
     let header = r#"<head><paraProperties>

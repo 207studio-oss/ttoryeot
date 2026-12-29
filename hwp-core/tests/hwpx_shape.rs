@@ -130,12 +130,11 @@ fn shape_uses_current_size_over_specified_size() {
     assert_eq!(rect.width, 400.0);
     assert_eq!(rect.height, 300.0);
 
-    // 한/글 12.30.0은 글이 넘쳐 높이만 늘린 글상자를 `curSz width="0"`으로 저장한다.
     let section = parse_section(
         r#"<hp:p><hp:run><hp:rect><hp:curSz width="0" height="6366"/><hp:sz width="20000" height="6000"/></hp:rect></hp:run></hp:p>"#,
     );
     let rect = first_shape(&section);
-    assert_eq!(rect.width, 20000.0);
+    assert_eq!(rect.width, 20000.0, "a grown text box saves width 0");
     assert_eq!(rect.height, 6366.0);
 }
 
@@ -448,7 +447,6 @@ fn dump_shape_fill_distribution() {
 
 #[test]
 fn unsigned_written_negative_values_are_signed() {
-    // 한/글은 -203을 4294967093으로 적는다.
     let section = parse_section(
         r#"<hp:p><hp:run><hp:container><hp:sz width="1000" height="1000"/><hp:pos treatAsChar="0" vertOffset="4294967093" horzOffset="4294967295"/>
 <hp:rect><hp:offset x="4294967286" y="20"/><hp:curSz width="300" height="400"/></hp:rect>
@@ -466,4 +464,50 @@ fn current_size_written_negative_falls_back_to_specified_size() {
         r#"<hp:p><hp:run><hp:rect><hp:curSz width="300" height="4294965239"/><hp:sz width="300" height="400"/></hp:rect></hp:run></hp:p>"#,
     );
     assert_eq!(first_shape(&section).height, 400.0);
+}
+
+#[test]
+fn scaled_textbox_uses_final_frame_and_own_paint() {
+    let section = parse_section(
+        r##"<hp:p><hp:run><hp:rect ratio="20">
+<hp:orgSz width="3000" height="2000"/><hp:curSz width="2700" height="0"/>
+<hp:sz width="1350" height="2000"/><hp:renderingInfo><hp:transMatrix/>
+<hp:scaMatrix e1="0.9"/><hp:rotMatrix/><hp:scaMatrix e1="0.5"/><hp:rotMatrix/></hp:renderingInfo>
+<hp:drawText><hp:subList><hp:p><hp:run><hp:rect><hp:fillBrush>
+<hc:winBrush faceColor="#123456" alpha="51"/></hp:fillBrush></hp:rect></hp:run></hp:p></hp:subList></hp:drawText>
+</hp:rect></hp:run></hp:p>"##,
+    );
+    let shape = first_shape(&section);
+    assert_eq!(
+        (shape.width, shape.height, shape.round_ratio),
+        (1350.0, 2000.0, 20.0)
+    );
+    assert_eq!(shape.fill_color, None);
+    let RunItem::Shape(child) = &shape.paragraphs[0].runs[0].items[0] else {
+        panic!("nested shape")
+    };
+    assert_eq!((child.fill_color, child.fill_alpha), (Some(0x123456), 0.8));
+}
+
+#[test]
+fn grouped_connector_localizes_controls_and_falls_back_per_axis() {
+    let section = parse_section(
+        r#"<hp:p><hp:run><hp:container>
+<hp:connectLine type="STROKE_ONEWAY"><hp:orgSz width="80" height="60"/>
+<hp:renderingInfo><hp:transMatrix e3="10" e6="25"/></hp:renderingInfo>
+<hp:startPt x="0" y="60" subjectIDRef="4000000000" subjectIdx="1"/><hp:endPt x="80" y="0"/>
+<hp:controlPoints><hp:point x="20" y="60" type="5"/></hp:controlPoints></hp:connectLine>
+<hp:rect><hp:offset x="8" y="9"/><hp:orgSz width="50" height="30"/><hp:curSz width="0" height="40"/></hp:rect>
+</hp:container></hp:run></hp:p>"#,
+    );
+    let children = &first_shape(&section).children;
+    assert_eq!(children[0].frame, [[10.0, 25.0], [80.0, 60.0]]);
+    let line = child_shape(&children[0]);
+    assert_eq!(line.points, [[0.0, 60.0], [80.0, 0.0]]);
+    let route = line.connector.as_ref().unwrap();
+    assert_eq!(route.kind, "STROKE_ONEWAY");
+    assert_eq!(route.start_subject_id, Some(4000000000));
+    assert_eq!(route.control_points[0].point, [20.0, 60.0]);
+    assert_eq!(route.control_points[0].point_type, 5);
+    assert_eq!(children[1].frame, [[8.0, 9.0], [50.0, 40.0]]);
 }

@@ -52,6 +52,17 @@ fn item_samples() -> Vec<RunItem> {
             contrast: 0,
             effect: "REAL_PIC".into(),
         }),
+        connector: Some(Connector {
+            kind: "STROKE_ONEWAY".into(),
+            control_points: vec![ConnectorPoint {
+                point: [0.0, 1.0],
+                point_type: 3,
+            }],
+            start_subject_id: Some(11),
+            start_subject_idx: Some(0),
+            end_subject_id: Some(12),
+            end_subject_idx: Some(1),
+        }),
         segment_types: vec!["CURVE".into()],
         arc: Some(Arc {
             kind: "NORMAL".into(),
@@ -65,6 +76,13 @@ fn item_samples() -> Vec<RunItem> {
         ..Shape::default()
     };
     let table = Table {
+        cell_zones: vec![CellZone {
+            start_row: 0,
+            start_col: 0,
+            end_row: 1,
+            end_col: 1,
+            border_fill_id: 3,
+        }],
         cells: vec![Cell {
             paragraphs: vec![minimal_paragraph()],
             ..Cell::default()
@@ -185,7 +203,16 @@ fn sample_document() -> Document {
         border_fills: vec![BorderFill {
             id: 1,
             fill_color: Some(0),
-            gradient: Some(vec![(0, 0.0)]),
+            gradation: Some(Gradient {
+                kind: "LINEAR".to_string(),
+                angle: 0.0,
+                center_x: 0.0,
+                center_y: 0.0,
+                step: 0,
+                step_center: 50,
+                colors: vec![0],
+                positions: vec![0.0],
+            }),
             ..BorderFill::default()
         }],
         numberings: vec![Numbering {

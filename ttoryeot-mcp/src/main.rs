@@ -1,15 +1,7 @@
-//! 또렷 MCP 서버: HWP/HWPX를 읽어 정보, 텍스트, PDF, PNG를 돌려주고, HWPX는 짧은 글 한 군데를 바꾼다.
-//! 바꾼 문서는 새 HWPX로 저장하거나, 사람과 함께 고칠 때는 백업을 남기고 그 문서를 바로 고친다.
-//! 문서를 또렷 데스크톱에 띄우고, 사람이 거기서 남긴 주석(댓글)을 읽고 해결로 표시하며, 쪽의 구성 요소를 찾는다.
-
-mod raster;
-
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +17,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use ttoryeot::components::PageComponents;
+use ttoryeot::files::{create_new_file, replace_file_if_unchanged};
 use ttoryeot::fonts::FontBook;
 use ttoryeot::notes::{self, Note, OpenRequest};
 use ttoryeot::view::{self, PageSet, TextFormat};
@@ -32,38 +25,33 @@ use ttoryeot::view::{self, PageSet, TextFormat};
 #[global_allocator]
 static ALLOCATOR: ttoryeot_alloc::Allocator = ttoryeot_alloc::Allocator;
 
-/// 암호는 이 환경 변수로만 받는다. 도구 인자로 받으면 대화 기록에 남는다.
 const PASSWORD_VARIABLE: &str = "TTORYEOT_PASSWORD";
-/// 도구 인자는 믿을 수 없다. 장치 파일이나 거대한 파일을 읽느라 서버가 멈추지 않게 막는다.
 const MAX_INPUT_BYTES: u64 = 1024 * 1024 * 1024;
 
 const INSTRUCTIONS: &str = "HWP와 HWPX 문서를 읽고, HWPX는 짧은 글 한 군데를 바꿉니다. 바꾼 문서는 output에 새 HWPX로 저장합니다. \
 사람과 함께 문서를 고칠 때는 이렇게 합니다: open_in_viewer로 문서를 또렷 데스크톱에 띄우고, 사람이 요소나 영역을 골라 주석(댓글)을 \
-남겼다고 하면 list_annotations로 읽고, replace_text를 in_place=true로 불러 그 문서를 바로 고친 뒤(고치기 전 사본은 백업 폴더에 남습니다), \
+남겼다고 하면 list_annotations로 읽습니다. HWPX 문서만 replace_text를 in_place=true로 불러 바로 고칠 수 있습니다(고치기 전 사본은 백업 폴더에 남습니다). \
 resolve_annotation으로 무엇을 했는지 적어 해결 표시합니다. 또렷 데스크톱은 고친 문서와 해결 표시를 바로 보여 줍니다. \
 쪽의 문단·표·칸·그림은 find_components로 찾습니다. 경로는 절대 경로로 주세요.";
-/// 주석 폴더를 바꾸는 환경 변수. 데스크톱 앱과 같은 값을 써야 같은 주석을 본다.
 const NOTES_VARIABLE: &str = "TTORYEOT_NOTES_DIR";
-/// 한 번에 돌려주는 주석 그림의 최대 수.
 const MAX_NOTE_IMAGES: usize = 8;
-/// 주석 그림을 자를 때 사방에 더하는 여백(pt).
 const NOTE_IMAGE_MARGIN: f32 = 12.0;
-/// find_components가 돌려주는 요소의 최대 수.
 const MAX_COMPONENTS: usize = 500;
-/// 요소 글을 돌려줄 때의 최대 글자 수.
 const COMPONENT_TEXT_CHARS: usize = 400;
-/// 데스크톱 앱 실행 파일을 직접 정하는 환경 변수. 없으면 운영체제마다 설치된 앱을 찾는다.
 const VIEWER_VARIABLE: &str = "TTORYEOT_VIEWER";
 #[cfg(target_os = "macos")]
 const VIEWER_BUNDLE: &str = "dev.207studio.ttoryeot";
-/// 앱을 띄운 뒤 떠 있다는 알림을 기다리는 시간.
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_VIEWER_DIR: [&str; 2] = ["Programs", "ttoryeot"];
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_VIEWER_EXE: &str = "ttoryeot-viewer.exe";
 const LAUNCH_WAIT: Duration = Duration::from_secs(20);
-/// 떠 있는 앱이 열기 요청을 가져가기를 기다리는 시간.
 const HANDOFF_WAIT: Duration = Duration::from_secs(5);
-/// 설치된 글꼴은 짧게 재사용하고 새 글꼴 설치도 다음 갱신에 반영한다.
 const FONT_CACHE_TTL: Duration = Duration::from_secs(30);
-/// 바로 고치기 전에 남기는 백업을 문서마다 몇 개까지 두는가. 오래된 것부터 지운다.
 const BACKUPS_KEPT: usize = 20;
+const MATCHES_SHOWN: usize = 20;
+
+type NoteImage = Result<ttoryeot_raster::PageImage, String>;
 
 #[derive(Parser)]
 #[command(
@@ -82,7 +70,6 @@ struct Server {
     fonts: Arc<Vec<PathBuf>>,
     font_cache: Arc<Mutex<FontCache>>,
     password: Arc<Option<String>>,
-    // 큰 문서 여러 개를 한꺼번에 그리면 메모리가 모자랄 수 있어 한 번에 하나만 처리한다.
     slots: Arc<Semaphore>,
     tool_router: ToolRouter<Self>,
 }
@@ -261,7 +248,6 @@ struct ReplaceReport {
     output: String,
     occurrence: usize,
     bytes: usize,
-    /// 바로 고쳤을 때 고치기 전 사본의 경로.
     #[serde(skip_serializing_if = "Option::is_none")]
     backup: Option<String>,
 }
@@ -269,9 +255,7 @@ struct ReplaceReport {
 #[derive(Serialize)]
 struct ViewerReport {
     path: String,
-    /// `launched`: 또렷을 새로 띄웠다. `running`: 떠 있던 또렷에 탭으로 열었다.
     viewer: &'static str,
-    /// 사람이 이 문서에 남기는 주석이 쌓이는 파일.
     notes_file: String,
     next: &'static str,
 }
@@ -280,7 +264,6 @@ struct ViewerReport {
 struct NoteView<'a> {
     #[serde(flatten)]
     note: &'a Note,
-    /// 주석을 남긴 뒤 문서가 바뀌었는가. 바뀌었으면 자리와 글이 지금 문서와 다를 수 있다.
     document_changed: Option<bool>,
 }
 
@@ -291,7 +274,6 @@ struct AnnotationsReport<'a> {
     open: usize,
     resolved: usize,
     notes: Vec<NoteView<'a>>,
-    /// 그림을 붙이지 못한 까닭. 문서를 읽지 못했을 때 등.
     #[serde(skip_serializing_if = "Option::is_none")]
     images_skipped: Option<String>,
 }
@@ -369,7 +351,6 @@ fn explain(error: ttoryeot::Error) -> String {
     }
 }
 
-/// 원본을 지키려고 있는 파일은 어떤 것도 덮어쓰지 않는다. 원본도 여기에 포함된다.
 fn write_new_file(path: &Path, extension: &str, content: &[u8]) -> Result<(), String> {
     let failure = |error: &dyn std::fmt::Display| {
         format!("{}을(를) 쓰지 못했습니다: {error}", path.display())
@@ -380,70 +361,66 @@ fn write_new_file(path: &Path, extension: &str, content: &[u8]) -> Result<(), St
     {
         return Err(failure(&format!("경로의 끝이 .{extension}여야 합니다")));
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|error| failure(&error))?;
-    file.write_all(content).map_err(|error| {
-        let _ = std::fs::remove_file(path);
-        failure(&error)
-    })
+    create_new_file(path, content).map_err(|error| failure(&error))
 }
 
-/// 있는 파일을 바꾼다. 같은 폴더의 임시 파일에 다 쓴 뒤 이름을 바꿔 넣어, 쓰다 실패해도 문서가 깨지지 않는다.
-fn replace_file(path: &Path, content: &[u8]) -> Result<(), String> {
-    let failure = |error: &dyn std::fmt::Display| {
-        format!("{}을(를) 쓰지 못했습니다: {error}", path.display())
+fn replace_in_place(
+    notes_dir: &Path,
+    path: &Path,
+    original: &[u8],
+    edited: &[u8],
+) -> Result<PathBuf, String> {
+    let conflict = || {
+        format!(
+            "{}이(가) 읽은 뒤에 바뀌어 고치지 않았습니다. 문서를 다시 읽고 고쳐 주세요",
+            path.display()
+        )
     };
-    let name = path
-        .file_name()
-        .ok_or_else(|| failure(&"파일 이름이 없습니다"))?
-        .to_string_lossy();
-    let temp = path.with_file_name(format!(".{name}.ttoryeot-tmp"));
-    let written = std::fs::File::create(&temp).and_then(|mut file| {
-        file.write_all(content)?;
-        file.sync_all()
-    });
-    written
-        .and_then(|()| std::fs::rename(&temp, path))
-        .map_err(|error| {
-            let _ = std::fs::remove_file(&temp);
-            failure(&error)
-        })
-}
-
-/// 바로 고치기 전 문서를 주석 폴더의 `backups`에 남기고 그 경로를 돌려준다. 문서마다 최근 [`BACKUPS_KEPT`]개만 둔다.
-fn back_up(path: &Path, content: &[u8]) -> Result<PathBuf, String> {
-    let dir = notes_dir()?.join("backups");
+    if read_input(path)? != original {
+        return Err(conflict());
+    }
+    let dir = notes_dir.join("backups");
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("백업 폴더를 만들지 못했습니다: {error}"))?;
     let key = notes::file_name(path);
-    let key = key.trim_end_matches(".json");
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let backup = dir.join(format!("{key}-{:020}-{stem}.hwpx", unix_nanos()));
-    write_new_file(&backup, "hwpx", content)?;
-    let mut kept: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.file_name()
-                        .is_some_and(|name| name.to_string_lossy().starts_with(&format!("{key}-")))
-                })
-                .collect()
+    let prefix = format!("{}-", key.trim_end_matches(".json"));
+    let backup = dir.join(format!("{prefix}{:020}.hwpx", unix_nanos()));
+    write_new_file(&backup, "hwpx", original)?;
+    replace_file_if_unchanged(path, edited, original).map_err(|error| match error.kind() {
+        std::io::ErrorKind::WouldBlock => conflict(),
+        _ => format!("{}을(를) 쓰지 못했습니다: {error}", path.display()),
+    })?;
+    prune_backups(&dir, &prefix, &backup);
+    Ok(backup)
+}
+
+fn prune_backups(dir: &Path, prefix: &str, newest: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut previous: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let stamp = path
+                .file_name()?
+                .to_str()?
+                .strip_prefix(prefix)?
+                .strip_suffix(".hwpx")?;
+            if path == newest
+                || !stamp.bytes().all(|b| b.is_ascii_digit())
+                || !entry.file_type().ok()?.is_file()
+            {
+                return None;
+            }
+            Some((stamp.parse::<u128>().ok()?, path))
         })
-        .unwrap_or_default();
-    kept.sort();
-    let excess = kept.len().saturating_sub(BACKUPS_KEPT);
-    for old in &kept[..excess] {
+        .collect();
+    previous.sort_unstable();
+    let excess = previous.len().saturating_sub(BACKUPS_KEPT - 1);
+    for (_, old) in &previous[..excess] {
         let _ = std::fs::remove_file(old);
     }
-    Ok(backup)
 }
 
 fn unix_nanos() -> u128 {
@@ -458,7 +435,6 @@ fn unix_seconds() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// `done`이 참이 될 때까지 `limit` 동안 기다린다.
 fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     let start = std::time::Instant::now();
     loop {
@@ -472,7 +448,10 @@ fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// 또렷 데스크톱을 띄워 문서를 연다. 띄우기만 하고 기다리지 않는다.
+fn reap(mut child: Child) {
+    std::thread::spawn(move || child.wait());
+}
+
 fn launch_viewer(path: &Path) -> Result<(), String> {
     let missing = || {
         format!(
@@ -480,7 +459,6 @@ fn launch_viewer(path: &Path) -> Result<(), String> {
         )
     };
     let failed = |error: std::io::Error| format!("또렷 데스크톱을 띄우지 못했습니다: {error}");
-    // MCP 서버의 표준 입출력은 대화 통로라 앱에 물려주지 않는다.
     let detached = |command: &mut Command| {
         command
             .stdin(Stdio::null())
@@ -493,7 +471,7 @@ fn launch_viewer(path: &Path) -> Result<(), String> {
         let mut command = Command::new(program);
         command.arg(path);
         detached(&mut command);
-        return command.spawn().map(drop).map_err(failed);
+        return command.spawn().map(reap).map_err(failed);
     }
     #[cfg(target_os = "macos")]
     {
@@ -511,17 +489,16 @@ fn launch_viewer(path: &Path) -> Result<(), String> {
     {
         let program = std::env::var_os("LOCALAPPDATA")
             .map(|base| {
-                PathBuf::from(base)
-                    .join("Programs")
-                    .join("또렷")
-                    .join("또렷.exe")
+                let mut program = PathBuf::from(base);
+                program.extend(WINDOWS_VIEWER_DIR);
+                program.join(WINDOWS_VIEWER_EXE)
             })
             .filter(|program| program.is_file())
             .ok_or_else(missing)?;
         let mut command = Command::new(program);
         command.arg(path);
         detached(&mut command);
-        command.spawn().map(drop).map_err(failed)
+        command.spawn().map(reap).map_err(failed)
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -530,7 +507,7 @@ fn launch_viewer(path: &Path) -> Result<(), String> {
         detached(&mut command);
         command
             .spawn()
-            .map(drop)
+            .map(reap)
             .map_err(|error| match error.kind() {
                 std::io::ErrorKind::NotFound => missing(),
                 _ => failed(error),
@@ -538,15 +515,22 @@ fn launch_viewer(path: &Path) -> Result<(), String> {
     }
 }
 
-/// 떠 있는 또렷에 열기 요청을 두고 가져가기를 기다린다. 가져가지 않으면 요청을 거두고 `false`.
-fn hand_over(dir: &Path, request: &OpenRequest) -> Result<bool, String> {
+fn hand_over(dir: &Path, request: &OpenRequest) -> Result<(), String> {
     let token = format!("{:020}-{}", unix_nanos(), std::process::id());
     let posted = notes::post_open(dir, request, &token)?;
     if wait_until(HANDOFF_WAIT, || !posted.exists()) {
-        return Ok(true);
+        return Ok(());
     }
     let _ = std::fs::remove_file(&posted);
-    Ok(false)
+    Err(format!(
+        "또렷 데스크톱이 {}초 안에 문서 열기 요청을 받지 않았습니다. 또렷 창이 멈췄는지 확인해 주세요",
+        HANDOFF_WAIT.as_secs()
+    ))
+}
+
+fn is_hwpx(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("hwpx"))
 }
 
 fn open_in_viewer(request: ViewerRequest) -> Result<ViewerReport, String> {
@@ -555,12 +539,16 @@ fn open_in_viewer(request: ViewerRequest) -> Result<ViewerReport, String> {
     if !path.is_file() {
         return Err(format!("{}은(는) 일반 파일이 아닙니다", path.display()));
     }
-    let known = path.extension().is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("hwp") || extension.eq_ignore_ascii_case("hwpx")
-    });
-    if !known {
+    let next = if is_hwpx(&path) {
+        "사람이 또렷에서 주석을 남겼다고 하면 list_annotations로 읽고, replace_text(in_place=true)로 고친 뒤 resolve_annotation으로 해결 표시하세요"
+    } else if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("hwp"))
+    {
+        "HWP 문서는 읽기 전용입니다. 사람이 또렷에서 주석을 남겼다고 하면 list_annotations로 읽고, 처리한 주석은 resolve_annotation으로 해결 표시하세요"
+    } else {
         return Err("또렷은 .hwp와 .hwpx 문서만 엽니다".to_string());
-    }
+    };
     if request.page == Some(0) {
         return Err("쪽은 1부터 셉니다".to_string());
     }
@@ -570,12 +558,7 @@ fn open_in_viewer(request: ViewerRequest) -> Result<ViewerReport, String> {
         page: request.page,
     };
     let viewer = if notes::viewer_running(&dir, unix_seconds()) {
-        if !hand_over(&dir, &open)? {
-            return Err(format!(
-                "또렷 데스크톱이 떠 있지만 {}초 안에 요청을 받지 않았습니다. 또렷 창이 멈췄는지 확인해 주세요",
-                HANDOFF_WAIT.as_secs()
-            ));
-        }
+        hand_over(&dir, &open)?;
         "running"
     } else {
         launch_viewer(&path)?;
@@ -585,7 +568,6 @@ fn open_in_viewer(request: ViewerRequest) -> Result<ViewerReport, String> {
                 LAUNCH_WAIT.as_secs()
             ));
         }
-        // 띄울 때 넘긴 문서는 앱이 스스로 연다. 쪽을 정했으면 그 쪽으로 옮기도록 요청을 한 번 더 둔다.
         if open.page.is_some() {
             hand_over(&dir, &open)?;
         }
@@ -595,7 +577,7 @@ fn open_in_viewer(request: ViewerRequest) -> Result<ViewerReport, String> {
         notes_file: notes::file_path(&dir, &path).display().to_string(),
         path: open.path,
         viewer,
-        next: "사람이 또렷에서 주석을 남겼다고 하면 list_annotations로 읽고, replace_text(in_place=true)로 고친 뒤 resolve_annotation으로 해결 표시하세요",
+        next,
     })
 }
 
@@ -606,11 +588,17 @@ fn explain_edit(error: EditError, bytes: &[u8], search: &str) -> String {
     let mut message = format!(
         "같은 글이 {count}군데 있습니다. occurrence에 몇 번째인지 1~{count} 중에서 정해 주세요."
     );
-    for found in edit::find_text(bytes, search).unwrap_or_default() {
-        message.push_str(&format!(
-            "\n{}번째 (구역 {}): {}[{search}]{} / 문단 시작 \"{}\"",
-            found.occurrence, found.section, found.before, found.after, found.paragraph
-        ));
+    if let Ok(found) = edit::find_text(bytes, search, MATCHES_SHOWN) {
+        for shown in &found.matches {
+            message.push_str(&format!(
+                "\n{}번째 (구역 {}): {}[{search}]{} / 문단 시작 \"{}\"",
+                shown.occurrence, shown.section, shown.before, shown.after, shown.paragraph
+            ));
+        }
+        let omitted = found.total - found.matches.len();
+        if omitted > 0 {
+            message.push_str(&format!("\n나머지 {omitted}군데는 생략했습니다"));
+        }
     }
     message
 }
@@ -650,7 +638,6 @@ fn default_font_paths() -> Vec<PathBuf> {
     paths
 }
 
-/// 데스크톱 앱이 주석을 두는 폴더. 두 쪽이 같은 규칙을 쓴다.
 fn notes_dir() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os(NOTES_VARIABLE).filter(|value| !value.is_empty()) {
         return Ok(PathBuf::from(dir));
@@ -737,21 +724,16 @@ impl Server {
         Ok(FontLease(cache))
     }
 
-    /// 주석마다 고른 자리를 여백과 함께 잘라 그린다. 앞에서부터 최대 [`MAX_NOTE_IMAGES`]장이다.
-    fn note_images(
-        &self,
-        bytes: &[u8],
-        notes: &[&Note],
-    ) -> Result<Vec<(u32, raster::PageImage)>, String> {
+    fn note_images(&self, bytes: &[u8], notes: &[&Note]) -> Result<Vec<(u32, NoteImage)>, String> {
         let mut fonts = self.load_fonts()?;
         let output =
             ttoryeot::to_pdf(bytes, self.password.as_deref(), &mut fonts).map_err(explain)?;
         let picked: Vec<&Note> = notes.iter().copied().take(MAX_NOTE_IMAGES).collect();
-        let requests: Vec<raster::Crop> = picked
+        let requests: Vec<ttoryeot_raster::Crop> = picked
             .iter()
             .map(|note| {
                 let [x, y, w, h] = note.bounds;
-                raster::Crop {
+                ttoryeot_raster::Crop {
                     page: note.page.saturating_sub(1),
                     rect: [
                         x - NOTE_IMAGE_MARGIN,
@@ -762,11 +744,14 @@ impl Server {
                 }
             })
             .collect();
-        let images = raster::crops(output.pdf, raster::DEFAULT_DPI, &requests)?;
-        Ok(picked.iter().map(|note| note.id).zip(images).collect())
+        let images = ttoryeot_raster::crops(output.pdf, ttoryeot_raster::DEFAULT_DPI, &requests)?;
+        Ok(picked
+            .iter()
+            .map(|note| note.id)
+            .zip(images.into_iter().map(|image| image.map_err(String::from)))
+            .collect())
     }
 
-    /// 문서 처리는 CPU만 쓰므로 비동기 실행기를 막지 않게 따로 돌린다.
     async fn run(
         &self,
         work: impl FnOnce(&Self) -> Result<Vec<ContentBlock>, String> + Send + 'static,
@@ -871,7 +856,7 @@ impl Server {
     #[tool(description = "문서의 한 쪽을 PNG 이미지로 돌려줍니다")]
     async fn render_page_png(&self, Parameters(request): Parameters<PngRequest>) -> CallToolResult {
         self.run(move |server| {
-            let dpi = request.dpi.unwrap_or(raster::DEFAULT_DPI);
+            let dpi = request.dpi.unwrap_or(ttoryeot_raster::DEFAULT_DPI);
             let pages = PageSet::parse(&request.page.to_string())?;
             let bytes = read_input(&request.path)?;
             let mut fonts = server.load_fonts()?;
@@ -882,18 +867,23 @@ impl Server {
                 return Err(no_pages_selected(selected.page_count));
             }
             let mut content = Vec::new();
-            raster::render_pages(selected.pdf, dpi, |_, image| {
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&image.png);
-                content.push(ContentBlock::image(encoded, "image/png"));
-                content.push(json_result(&PngMeta {
-                    page: request.page,
-                    page_count: selected.page_count,
-                    dpi,
-                    width: image.width,
-                    height: image.height,
-                })?);
-                Ok(())
-            })?;
+            ttoryeot_raster::render_pages::<String>(
+                selected.pdf,
+                &selected.pages,
+                dpi,
+                |_, image| {
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(&image.png);
+                    content.push(ContentBlock::image(encoded, "image/png"));
+                    content.push(json_result(&PngMeta {
+                        page: request.page,
+                        page_count: selected.page_count,
+                        dpi,
+                        width: image.width,
+                        height: image.height,
+                    })?);
+                    Ok(())
+                },
+            )?;
             Ok(content)
         })
         .await
@@ -937,14 +927,10 @@ impl Server {
                     let path = std::fs::canonicalize(&request.path).map_err(|error| {
                         format!("{}을(를) 찾지 못했습니다: {error}", request.path.display())
                     })?;
-                    if !path
-                        .extension()
-                        .is_some_and(|extension| extension.eq_ignore_ascii_case("hwpx"))
-                    {
+                    if !is_hwpx(&path) {
                         return Err("바로 고칠 수 있는 것은 .hwpx 문서뿐입니다".to_string());
                     }
-                    let backup = back_up(&path, &bytes)?;
-                    replace_file(&path, &edited)?;
+                    let backup = replace_in_place(&notes_dir()?, &path, &bytes, &edited)?;
                     (path, Some(backup.display().to_string()))
                 }
             };
@@ -965,7 +951,6 @@ impl Server {
         &self,
         Parameters(request): Parameters<ViewerRequest>,
     ) -> CallToolResult {
-        // 앱을 기다리는 동안 문서 처리 자리를 잡지 않는다.
         let outcome = tokio::task::spawn_blocking(move || open_in_viewer(request))
             .await
             .map_err(|_| "또렷 데스크톱을 여는 중 내부 오류가 났습니다".to_string())
@@ -988,6 +973,11 @@ impl Server {
             let dir = notes_dir()?;
             let book = notes::load(&dir, &request.path)?;
             let bytes = read_input(&request.path);
+            if book.notes.is_empty()
+                && let Err(error) = bytes
+            {
+                return Err(error);
+            }
             let current = bytes.as_ref().ok().map(|bytes| notes::fingerprint(bytes));
             let shown: Vec<&Note> = book
                 .notes
@@ -999,7 +989,16 @@ impl Server {
             if request.images.unwrap_or(true) && !shown.is_empty() {
                 match bytes.as_ref() {
                     Ok(bytes) => match server.note_images(bytes, &shown) {
-                        Ok(found) => images = found,
+                        Ok(found) => {
+                            let mut failed = Vec::new();
+                            for (id, image) in found {
+                                match image {
+                                    Ok(image) => images.push((id, image)),
+                                    Err(reason) => failed.push(format!("주석 {id}: {reason}")),
+                                }
+                            }
+                            images_skipped = (!failed.is_empty()).then(|| failed.join("\n"));
+                        }
                         Err(message) => images_skipped = Some(message),
                     },
                     Err(message) => images_skipped = Some(message.clone()),
@@ -1043,18 +1042,18 @@ impl Server {
     ) -> CallToolResult {
         self.run(move |_| {
             let dir = notes_dir()?;
-            let mut book = notes::load(&dir, &request.path)?;
             let resolved = request.resolved.unwrap_or(true);
-            let note = book
-                .get_mut(request.id)
-                .ok_or_else(|| format!("주석 {}이(가) 없습니다", request.id))?;
-            note.resolved = resolved;
-            note.resolution = if resolved {
-                request.resolution.filter(|text| !text.trim().is_empty())
-            } else {
-                None
-            };
-            notes::save(&dir, &book)?;
+            let (book, found) = notes::update(&dir, &request.path, |book| {
+                book.get_mut(request.id).map(|note| {
+                    note.resolved = resolved;
+                    if !resolved {
+                        note.resolution = None;
+                    } else if let Some(text) = request.resolution {
+                        note.resolution = (!text.is_empty()).then_some(text);
+                    }
+                })
+            })?;
+            found.ok_or_else(|| format!("주석 {}이(가) 없습니다", request.id))?;
             Ok(vec![json_result(&ResolveReport {
                 id: request.id,
                 resolved,
@@ -1135,7 +1134,7 @@ impl Server {
                     .map_err(|error| explain(ttoryeot::Error::Parse(error)))?;
                 book.attach_document(&parsed.document);
                 for name in view::used_fonts(&parsed.document) {
-                    let present = book.find(&name, false).is_some();
+                    let present = book.has(&name);
                     fonts.insert(name, present);
                 }
             }
@@ -1184,6 +1183,105 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_document_changed_since_it_was_read_is_kept_and_the_backup_matches_the_read() {
+        let dir =
+            std::env::temp_dir().join(format!("ttoryeot-mcp-in-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let document = dir.join("문서.hwpx");
+
+        std::fs::write(&document, b"read").unwrap();
+        let backup = replace_in_place(&dir, &document, b"read", b"edited").unwrap();
+        assert_eq!(std::fs::read(&document).unwrap(), b"edited");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"read");
+
+        std::fs::write(&document, b"saved by someone else").unwrap();
+        let error = replace_in_place(&dir, &document, b"edited", b"stale").unwrap_err();
+        assert!(error.contains("다시 읽고"), "{error}");
+        assert_eq!(std::fs::read(&document).unwrap(), b"saved by someone else");
+        assert_eq!(std::fs::read_dir(dir.join("backups")).unwrap().count(), 1);
+        assert_eq!(std::fs::read(backup).unwrap(), b"read");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_replacement_keeps_previous_backups() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ttoryeot-readonly-{}", unix_nanos()));
+        let backups = dir.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let document = dir.join("doc.hwpx");
+        std::fs::write(&document, b"before").unwrap();
+        let key = notes::file_name(&document);
+        let key = key.trim_end_matches(".json");
+        let prior = |index| backups.join(format!("{key}-{index:020}.hwpx"));
+        for i in 0..BACKUPS_KEPT {
+            std::fs::write(prior(i), b"old").unwrap();
+        }
+        let permissions = std::fs::metadata(&dir).unwrap().permissions();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::File::create_new(dir.join("probe")).is_err() {
+            assert!(replace_in_place(&dir, &document, b"before", b"after").is_err());
+            assert_eq!(std::fs::read(prior(0)).unwrap(), b"old");
+            assert_eq!(
+                std::fs::read_dir(&backups).unwrap().count(),
+                BACKUPS_KEPT + 1
+            );
+        }
+        std::fs::set_permissions(&dir, permissions).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pruning_preserves_the_new_backup_after_clock_rollback_and_unrelated_files() {
+        let dir = std::env::temp_dir().join(format!("ttoryeot-prune-{}", unix_nanos()));
+        let backups = dir.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let document = dir.join(format!("{}.hwpx", "a".repeat(230)));
+        std::fs::write(&document, b"before").unwrap();
+        let key = notes::file_name(&document);
+        let key = key.trim_end_matches(".json");
+        let future = |index| backups.join(format!("{key}-9{index:019}.hwpx"));
+        for i in 0..BACKUPS_KEPT {
+            std::fs::write(future(i), b"old").unwrap();
+        }
+        let unrelated = ["000-index.txt", "000-index.hwpx", "000.txt", ".hwpx"]
+            .map(|suffix| backups.join(format!("{key}-{suffix}")));
+        for file in &unrelated {
+            std::fs::write(file, b"keep").unwrap();
+        }
+        let backup = replace_in_place(&dir, &document, b"before", b"after").unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), b"before");
+        assert!(!future(0).exists());
+        assert!(future(1).exists());
+        assert!(unrelated.iter().all(|file| file.exists()));
+        assert_eq!(
+            std::fs::read_dir(backups).unwrap().count(),
+            BACKUPS_KEPT + unrelated.len()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_windows_viewer_is_looked_up_where_the_installer_puts_it() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../ttoryeot-desktop/packaging/windows/ttoryeot-desktop-setup.nsi");
+        let Ok(installer) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        for expected in [
+            format!(
+                "InstallDir \"$LOCALAPPDATA\\{}\"",
+                WINDOWS_VIEWER_DIR.join("\\")
+            ),
+            format!("!define EXE \"{WINDOWS_VIEWER_EXE}\""),
+        ] {
+            assert!(installer.lines().any(|line| line == expected), "{expected}");
+        }
+    }
 
     #[test]
     fn font_cache_refreshes_and_drops_embedded_fonts_after_each_request() {

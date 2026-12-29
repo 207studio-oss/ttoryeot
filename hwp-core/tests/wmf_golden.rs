@@ -1,75 +1,15 @@
+#[path = "support/mod.rs"]
+mod support;
+
 use std::fs;
-use std::io::{Cursor, Read};
-use std::path::{Component, Path, PathBuf};
 
 use hwp_core::detect::{detect, Format};
 use hwp_core::hwp5::{docinfo, record};
 use hwp_core::hwpx::zip::MiniZip;
 use hwp_core::{parse, Document, ParseOptions, Parsed, WarningKind};
-
-fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(dir).expect("read corpus directory") {
-        let entry = entry.expect("read corpus entry");
-        let kind = entry.file_type().expect("read corpus entry type");
-        if kind.is_dir() {
-            collect_files(&entry.path(), files);
-        } else if kind.is_file() {
-            let extension = entry
-                .path()
-                .extension()
-                .map(|ext| ext.to_string_lossy().to_ascii_lowercase());
-            if matches!(extension.as_deref(), Some("hwp") | Some("hwpx")) {
-                files.push(entry.path());
-            }
-        }
-    }
-}
-
-fn output_directory(repo: &Path, requested: &Path) -> Result<PathBuf, &'static str> {
-    let absolute = if requested.is_absolute() {
-        requested.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|_| "read working directory")?
-            .join(requested)
-    };
-    let mut normalized = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            _ => normalized.push(component.as_os_str()),
-        }
-    }
-    let mut existing = normalized.as_path();
-    let mut missing = Vec::new();
-    while !existing.exists() {
-        missing.push(existing.file_name().ok_or("invalid output directory")?);
-        existing = existing.parent().ok_or("invalid output directory")?;
-    }
-    let mut resolved = existing
-        .canonicalize()
-        .map_err(|_| "resolve output directory")?;
-    for name in missing.into_iter().rev() {
-        resolved.push(name);
-    }
-    let repo = repo.canonicalize().map_err(|_| "resolve repository")?;
-    if resolved.starts_with(&repo) {
-        return Err("HWP_GOLDEN_OUT must be outside the repository");
-    }
-    Ok(resolved)
-}
-
-fn read_stream(file: &mut cfb::CompoundFile<Cursor<&[u8]>>, path: &str) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    file.open_stream(path)
-        .expect("open corpus stream")
-        .read_to_end(&mut bytes)
-        .expect("read corpus stream");
-    bytes
-}
+use support::golden::{
+    corpus_dir, corpus_files, open_hwp5, read_records_stream, write_report, Depth,
+};
 
 fn check_bmp(bytes: &[u8]) {
     assert!(bytes.starts_with(b"BM"), "invalid BMP signature");
@@ -117,53 +57,27 @@ fn count_blob(
 
 #[test]
 fn golden_wmf_conversion_counts() {
-    let Some(dir) = std::env::var_os("HWP_GOLDEN_DIR") else {
-        println!("skipped: HWP_GOLDEN_DIR is unset");
+    let Some(dir) = corpus_dir() else {
         return;
     };
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("repository root");
-    let requested = std::env::var_os("HWP_GOLDEN_OUT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/hwp_golden_out"));
-    let output = output_directory(repo, &requested).expect("private golden output directory");
-    let mut files = Vec::new();
-    collect_files(Path::new(&dir), &mut files);
-    files.sort();
+    let files = corpus_files(&dir, &["hwp", "hwpx"], Depth::Recursive);
     assert!(!files.is_empty(), "corpus has no HWP files");
     let (mut total, mut converted, mut vector, mut unsupported) = (0, 0, 0, 0);
     for path in files {
         let bytes = fs::read(&path).expect("read corpus input");
         match detect(&bytes) {
             Format::Cfb => {
-                let Ok(mut file) = cfb::OpenOptions::new().open_with(Cursor::new(bytes.as_slice()))
-                else {
+                let Some((mut file, header)) = open_hwp5(&bytes) else {
                     continue;
                 };
-                if !file.is_stream("/FileHeader") || !file.is_stream("/DocInfo") {
+                if !file.is_stream("/DocInfo") {
                     continue;
                 }
-                let header = read_stream(&mut file, "/FileHeader");
-                if header.len() < 40 || !header.starts_with(b"HWP Document File") {
-                    continue;
-                }
-                let flags = u32::from_le_bytes(header[36..40].try_into().expect("flags"));
-                let version = u32::from_le_bytes(header[32..36].try_into().expect("version"));
-                let raw = read_stream(&mut file, "/DocInfo");
-                let info = if flags & 1 != 0 {
-                    let mut info = Vec::new();
-                    flate2::read::DeflateDecoder::new(raw.as_slice())
-                        .read_to_end(&mut info)
-                        .expect("inflate corpus DocInfo");
-                    info
-                } else {
-                    raw
-                };
+                let info = read_records_stream(&mut file, &header, "/DocInfo");
                 let (records, _) = record::parse_checked(&info, None);
                 let descriptors = docinfo::parse_doc_info(
                     &records,
-                    version,
+                    header.version,
                     &mut Document::default(),
                     &mut Vec::new(),
                 );
@@ -218,27 +132,9 @@ fn golden_wmf_conversion_counts() {
     let report = serde_json::json!({
         "wmf": total, "converted": converted, "vector": vector, "unsupported": unsupported
     });
-    let report_path = output_directory(repo, &output.join("wmf.json"))
-        .expect("private golden report destination");
-    fs::create_dir_all(&output).expect("create private output directory");
-    fs::write(report_path, format!("{report}\n")).expect("write numeric WMF report");
+    write_report("wmf.json", format!("{report}\n"));
     println!("{report}");
     assert_eq!(total, 8, "WMF corpus count changed");
     assert_eq!(unsupported, 0, "WMF is neither converted nor vector-only");
     assert_eq!(converted + vector, total);
-}
-
-#[test]
-fn wmf_golden_rejects_repository_output() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("repository root");
-    for path in [
-        repo.to_path_buf(),
-        repo.join("evidence/wmf"),
-        repo.join("hwp-core/../private-wmf"),
-    ] {
-        assert!(output_directory(repo, &path).is_err());
-    }
-    assert!(output_directory(repo, &std::env::temp_dir().join("hwp-f14-private-output")).is_ok());
 }

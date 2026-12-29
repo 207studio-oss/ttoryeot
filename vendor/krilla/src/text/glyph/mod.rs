@@ -100,6 +100,11 @@ pub trait Glyph {
     fn y_offset(&self, size: f32) -> f32;
     /// The advance in the y direction of the glyph, at the given font size.
     fn y_advance(&self, size: f32) -> f32;
+    /// PDF character spacing in unscaled user-space units. The encoder compensates
+    /// for it in the positioning array so it does not change glyph positions.
+    fn pdf_character_spacing(&self) -> f32 {
+        0.0
+    }
     /// A location identifying the glyph. If set, `krilla` will automatically call
     /// `set_location` before processing the glyph.
     fn location(&self) -> Option<crate::surface::Location>;
@@ -125,6 +130,7 @@ pub struct KrillaGlyph {
     pub y_advance: f32,
     /// The location of the glyph.
     pub location: Option<crate::surface::Location>,
+    pdf_character_spacing: f32,
 }
 
 impl Glyph for KrillaGlyph {
@@ -150,6 +156,10 @@ impl Glyph for KrillaGlyph {
 
     fn y_advance(&self, size: f32) -> f32 {
         self.y_advance * size
+    }
+
+    fn pdf_character_spacing(&self) -> f32 {
+        self.pdf_character_spacing
     }
 
     fn location(&self) -> Option<crate::surface::Location> {
@@ -179,7 +189,14 @@ impl KrillaGlyph {
             y_advance,
             text_range: range,
             location,
+            pdf_character_spacing: 0.0,
         }
+    }
+
+    /// Set the PDF character spacing for the run this glyph belongs to.
+    pub fn with_pdf_character_spacing(mut self, spacing: f32) -> Self {
+        self.pdf_character_spacing = spacing;
+        self
     }
 }
 

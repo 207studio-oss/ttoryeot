@@ -7,7 +7,7 @@
 | 구분 | Community Edition (공개 저장소) | Commercial Edition (기업·OEM용) |
 |---|---|---|
 | 라이선스 | **AGPL-3.0-only** | **또렷 상용 라이선스** ([COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)) |
-| 포함 구성요소 | 코어 파서·레이아웃·PDF 렌더(`hwp-*`, `ttoryeot`), 기본 CLI(PDF·PNG·평문), 읽기 MCP, C ABI v0와 iOS XCFramework(`ttoryeot-ffi`), 채점기 | Community 전 구성요소의 AGPL 면제 + **RAG 구조화 JSON/Markdown 추출(`ttoryeot-extract`)**, **폐쇄망 Linux Docker 서버(`ttoryeot-server`)**, **상용 라이선스 오프라인 검증(`ttoryeot-license`)**, **Python/Node SDK**, **C ABI v1(`ttoryeot-capi`)**, **HWP 5·HWPX·HWPML 치환 API**, **LTS·에스크로·기술지원** |
+| 포함 구성요소 | 코어 파서·레이아웃·PDF 렌더(`hwp-*`, `ttoryeot`), PDF→PNG 변환(`ttoryeot-raster`), 기본 CLI(PDF·PNG·평문), 읽기 MCP, C ABI v0와 iOS XCFramework(`ttoryeot-ffi`), 채점기 | Community 전 구성요소의 AGPL 면제 + **RAG 구조화 JSON/Markdown 추출(`ttoryeot-extract`)**, **폐쇄망 Linux Docker 서버(`ttoryeot-server`)**, **상용 라이선스 오프라인 검증(`ttoryeot-license`)**, **Python/Node SDK**, **C ABI v1(`ttoryeot-capi`)**, **HWP 5·HWPX·HWPML 치환 API**, **LTS·에스크로·기술지원** |
 | 제3자/공용 크레이트 | `ttoryeot-alloc`, `vendor/krilla` (MIT OR Apache-2.0) | 동일 (원 라이선스 고지 유지) |
 
 키 생성과 발급은 사내 전용 `ttoryeot-license-issuer`에서 수행합니다. 고객 이미지에는 발급기를 포함하지 않습니다.

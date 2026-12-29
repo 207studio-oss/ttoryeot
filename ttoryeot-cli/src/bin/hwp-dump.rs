@@ -1,8 +1,12 @@
-use hwp_core::{Document, Fatal, FormatHint, ParseOptions, SCHEMA_VERSION, Warning, parse};
+use hwp_core::{Document, Fatal, ParseOptions, SCHEMA_VERSION, Warning, parse};
 use serde::Serialize;
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+#[path = "../stdout.rs"]
+mod stdout;
 
 #[derive(Serialize)]
 struct Success<'a> {
@@ -56,12 +60,11 @@ enum OutputFormat {
 #[derive(Debug)]
 struct Args {
     format: OutputFormat,
-    hint: FormatHint,
     paths: Vec<PathBuf>,
 }
 
 fn usage() -> &'static str {
-    "usage: hwp-dump [--format model|frame|text|lines|numbering-raw|shape-fills] [--hint auto|hwp|hwpx] <file>..."
+    "usage: hwp-dump [--format model|frame|text|lines|numbering-raw|shape-fills] <file>..."
 }
 
 fn parse_format(value: &str) -> Option<OutputFormat> {
@@ -76,15 +79,6 @@ fn parse_format(value: &str) -> Option<OutputFormat> {
     }
 }
 
-fn parse_hint(value: &str) -> Option<FormatHint> {
-    match value {
-        "auto" => Some(FormatHint::Auto),
-        "hwp" => Some(FormatHint::Hwp),
-        "hwpx" => Some(FormatHint::Hwpx),
-        _ => None,
-    }
-}
-
 fn next_value<I>(args: &mut I, name: &str) -> Result<OsString, String>
 where
     I: Iterator<Item = OsString>,
@@ -93,34 +87,24 @@ where
         .ok_or_else(|| format!("{name} requires a value"))
 }
 
-fn parse_args<I>(mut args: I) -> Result<Args, String>
+fn parse_args<I>(mut args: I) -> Result<Option<Args>, String>
 where
     I: Iterator<Item = OsString>,
 {
     let mut format = OutputFormat::Model;
-    let mut hint = FormatHint::Auto;
     let mut paths = Vec::new();
     while let Some(argument) = args.next() {
         let text = argument.to_string_lossy();
         match text.as_ref() {
-            "-h" | "--help" => return Err(String::new()),
+            "-h" | "--help" => return Ok(None),
             "--format" => {
                 let value = next_value(&mut args, "--format")?;
                 format = parse_format(&value.to_string_lossy())
                     .ok_or_else(|| format!("unknown format: {}", value.to_string_lossy()))?;
             }
-            "--hint" => {
-                let value = next_value(&mut args, "--hint")?;
-                hint = parse_hint(&value.to_string_lossy())
-                    .ok_or_else(|| format!("unknown hint: {}", value.to_string_lossy()))?;
-            }
             _ if text.starts_with("--format=") => {
                 format = parse_format(&text["--format=".len()..])
                     .ok_or_else(|| format!("unknown format: {}", &text["--format=".len()..]))?;
-            }
-            _ if text.starts_with("--hint=") => {
-                hint = parse_hint(&text["--hint=".len()..])
-                    .ok_or_else(|| format!("unknown hint: {}", &text["--hint=".len()..]))?;
             }
             _ => paths.push(PathBuf::from(argument)),
         }
@@ -128,11 +112,7 @@ where
     if paths.is_empty() {
         return Err("no input files".to_string());
     }
-    Ok(Args {
-        format,
-        hint,
-        paths,
-    })
+    Ok(Some(Args { format, paths }))
 }
 
 fn read_input(path: &Path) -> Result<Vec<u8>, Fatal> {
@@ -151,7 +131,7 @@ enum Response {
     Frame(Vec<u8>),
 }
 
-fn response(bytes: &[u8], format: OutputFormat, hint: FormatHint, file: &str) -> Response {
+fn response(bytes: &[u8], format: OutputFormat, file: &str) -> Response {
     if format == OutputFormat::NumberingRaw {
         return match hwp_core::hwp5::numbering::numbering_raw(bytes) {
             Ok(heads) => {
@@ -160,11 +140,10 @@ fn response(bytes: &[u8], format: OutputFormat, hint: FormatHint, file: &str) ->
             Err(fatal) => failure(format, &fatal, file),
         };
     }
-    let options = ParseOptions {
-        hint,
-        ..ParseOptions::default()
-    };
-    match parse(bytes, &options) {
+    if format == OutputFormat::Frame {
+        return Response::Frame(hwp_core::frame::parse_frame(bytes));
+    }
+    match parse(bytes, &ParseOptions::default()) {
         Ok(mut parsed) => {
             parsed.document.sanitize_non_finite();
             if format == OutputFormat::ShapeFills {
@@ -172,14 +151,6 @@ fn response(bytes: &[u8], format: OutputFormat, hint: FormatHint, file: &str) ->
                     "file": file, "ok": true,
                     "fills": hwp_core::probe::shape_fill_distribution(&parsed.document)
                 }));
-            }
-            if format == OutputFormat::Frame {
-                return Response::Frame(
-                    hwp_core::frame::success_frame(&parsed.document, &parsed.warnings)
-                        .unwrap_or_else(|_| {
-                            hwp_core::frame::internal_frame("serialization failed")
-                        }),
-                );
             }
             if format == OutputFormat::Text {
                 let summary = hwp_core::text::text_summary(&parsed.document);
@@ -208,14 +179,6 @@ fn response(bytes: &[u8], format: OutputFormat, hint: FormatHint, file: &str) ->
                     );
                 }
                 return Response::Json(output);
-            }
-            if format != OutputFormat::Model {
-                let fatal = Fatal::Internal("output format is not implemented".to_string());
-                return json_response(Failure {
-                    schema: SCHEMA_VERSION,
-                    ok: false,
-                    fatal: &fatal,
-                });
             }
             json_response(Success {
                 schema: SCHEMA_VERSION,
@@ -263,32 +226,35 @@ fn input_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn main() {
+fn main() -> ExitCode {
     let args = match parse_args(std::env::args_os().skip(1)) {
-        Ok(args) => args,
-        Err(message) => {
-            if !message.is_empty() {
-                eprintln!("{message}");
+        Ok(Some(args)) => args,
+        Ok(None) => {
+            if let Err(error) = stdout::write(format!("{}\n", usage()).as_bytes()) {
+                return stdout::failed(&error, ExitCode::SUCCESS);
             }
+            return ExitCode::SUCCESS;
+        }
+        Err(message) => {
+            eprintln!("{message}");
             eprintln!("{}", usage());
-            std::process::exit(2);
+            return ExitCode::from(2);
         }
     };
-    let stdout = std::io::stdout();
-    let mut output = stdout.lock();
     for path in &args.paths {
         let name = input_name(path);
         let response = match read_input(path) {
-            Ok(bytes) => response(&bytes, args.format, args.hint, &name),
+            Ok(bytes) => response(&bytes, args.format, &name),
             Err(fatal) => failure(args.format, &fatal, &name),
         };
         let written = match response {
-            Response::Json(line) if line.is_empty() => true,
-            Response::Json(line) => writeln!(output, "{line}").is_ok(),
-            Response::Frame(frame) => output.write_all(&frame).is_ok(),
+            Response::Json(line) if line.is_empty() => Ok(()),
+            Response::Json(line) => stdout::write(format!("{line}\n").as_bytes()),
+            Response::Frame(frame) => stdout::write(&frame),
         };
-        if !written {
-            std::process::exit(1);
+        if let Err(error) = written {
+            return stdout::failed(&error, ExitCode::SUCCESS);
         }
     }
+    ExitCode::SUCCESS
 }

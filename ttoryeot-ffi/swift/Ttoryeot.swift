@@ -2,6 +2,8 @@ import CTtoryeot
 import Foundation
 
 public enum Ttoryeot {
+    private static let maxFontCount = 4096
+
     public struct Warning: Decodable, Equatable, Sendable {
         public let kind: String
         public let section: Int?
@@ -39,6 +41,9 @@ public enum Ttoryeot {
         guard ttoryeot_abi_version() == UInt32(TTORYEOT_ABI_VERSION) else {
             throw Failure(kind: "AbiMismatch", detail: "Renderer ABI version does not match")
         }
+        guard fonts.count <= maxFontCount else {
+            throw Failure(kind: "InvalidArgument", detail: "At most \(maxFontCount) fonts are supported")
+        }
 
         let passwordLength = password?.utf8.count ?? 0
         var passwordBytes = password.map { Array($0.utf8) } ?? []
@@ -47,7 +52,7 @@ public enum Ttoryeot {
         var result: OpaquePointer?
         let status = data.withUnsafeBytes { documentBytes in
             passwordBytes.withUnsafeBufferPointer { passwordBuffer in
-                withFontBytes(fonts[...]) { ranges in
+                withFontBytes(fonts) { ranges in
                     ranges.withUnsafeBufferPointer { fontBuffer in
                         ttoryeot_render(
                             TtoryeotBytes(
@@ -87,15 +92,18 @@ public enum Ttoryeot {
                       warnings: warnings, fontFaces: fontFaces)
     }
 
-    /// Pins each font's own storage for the call, so mapped font files are passed without copying.
     private static func withFontBytes<R>(
-        _ fonts: ArraySlice<Data>, _ ranges: [TtoryeotBytes] = [], _ body: ([TtoryeotBytes]) -> R
+        _ fonts: [Data], _ body: ([TtoryeotBytes]) -> R
     ) -> R {
-        guard let font = fonts.first else { return body(ranges) }
-        return font.withUnsafeBytes { bytes in
-            let range = TtoryeotBytes(
-                ptr: bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), len: bytes.count)
-            return withFontBytes(fonts.dropFirst(), ranges + [range], body)
+        let storage = fonts.map { $0 as NSData }
+        return withExtendedLifetime(storage) {
+            var ranges: [TtoryeotBytes] = []
+            ranges.reserveCapacity(storage.count)
+            for font in storage {
+                ranges.append(TtoryeotBytes(
+                    ptr: font.bytes.assumingMemoryBound(to: UInt8.self), len: font.length))
+            }
+            return body(ranges)
         }
     }
 

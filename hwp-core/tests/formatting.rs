@@ -81,22 +81,28 @@ fn line_spacing_type_old_and_new() {
     ] {
         let old = hwp5(0x0500_0204, &[para_shape(kind, 2000, None)], &[]);
         assert_eq!(old.para_prs[0].line_spacing_type, name);
-        assert_eq!(old.para_prs[0].line_spacing, 2000.0);
+        assert_eq!(
+            old.para_prs[0].line_spacing,
+            if kind == 0 { 2000.0 } else { 1000.0 }
+        );
         let new = hwp5(
             0x0500_0205,
             &[para_shape(2, -80, Some((kind | 0x8000_0000, 2000)))],
             &[],
         );
         assert_eq!(new.para_prs[0].line_spacing_type, name);
-        assert_eq!(new.para_prs[0].line_spacing, 2000.0);
+        assert_eq!(
+            new.para_prs[0].line_spacing,
+            if kind == 0 { 2000.0 } else { 1000.0 }
+        );
         assert!(new.sections[0].paragraphs[0].line_segs.is_empty());
     }
     let old = hwp5(0x0500_0204, &[para_shape(1, 2000, Some((0, 160)))], &[]);
     assert_eq!(old.para_prs[0].line_spacing_type, "FIXED");
-    assert_eq!(old.para_prs[0].line_spacing, 2000.0);
+    assert_eq!(old.para_prs[0].line_spacing, 1000.0);
     let short = hwp5(0x0501_0100, &[para_shape(1, 2000, None)], &[]);
     assert_eq!(short.para_prs[0].line_spacing_type, "FIXED");
-    assert_eq!(short.para_prs[0].line_spacing, 2000.0);
+    assert_eq!(short.para_prs[0].line_spacing, 1000.0);
 }
 
 #[test]
@@ -134,8 +140,7 @@ fn para_flags_keep_with_next() {
                 assert_eq!(para[flag], true, "{flag}");
             }
             assert_eq!(para["condense"], 37);
-            // 문단 여백·간격은 파일에 HWPUNIT의 두 배로 들어 있다.
-            assert_eq!(para["marginLeft"], 50.0);
+            assert_eq!(para["marginLeft"], 50.0, "margins are stored doubled");
             assert_eq!(para["marginRight"], -100.0);
             assert_eq!(para["indent"], 150.0);
             assert_eq!(para["prev"], 200.0);
@@ -165,7 +170,7 @@ fn para_flags_keep_with_next() {
 fn fixed_ls() {
     let document = hwp5(0x0500_0205, &[para_shape(0, 160, Some((1, 2000)))], &[]);
     assert_eq!(document.para_prs[0].line_spacing_type, "FIXED");
-    assert_eq!(document.para_prs[0].line_spacing, 2000.0);
+    assert_eq!(document.para_prs[0].line_spacing, 1000.0);
     assert!(document.sections[0].paragraphs[0].line_segs.is_empty());
 }
 
@@ -191,8 +196,6 @@ fn para_flags_are_independent() {
     }
 }
 
-/// 7번 비트(한글 줄 나눔 기준 글자)는 한/글이 HWPX에 쓰는 이름 KEEP_WORD로 읽는다.
-/// 같은 문서의 HWP와 HWPX에서 이 비트가 선 문단 모양이 HWPX에서 KEEP_WORD였다.
 #[test]
 fn hangul_letter_break_bit_reads_as_hwpx_keep_word() {
     let letters = hwp5(0x0500_0500, &[para_shape(1 << 7, 160, None)], &[]);
@@ -303,7 +306,7 @@ fn hwpx_char_and_para_extras() {
     }
     assert_eq!(para["condense"], 37);
     assert_eq!(para["lineSpacingType"], "FIXED");
-    assert_eq!(para["lineSpacing"], 2000.0);
+    assert_eq!(para["lineSpacing"], 1000.0);
 }
 
 #[test]
@@ -382,7 +385,7 @@ fn truncated_shape_extensions_keep_legacy_values() {
         let short = rec::record(25, 0, &payload[..length]);
         let document = hwp5(0x0500_0205, &[short], &[]);
         assert_eq!(document.para_prs[0].line_spacing_type, "FIXED");
-        assert_eq!(document.para_prs[0].line_spacing, 2000.0);
+        assert_eq!(document.para_prs[0].line_spacing, 1000.0);
         assert_eq!(document.para_prs[0].margin_left, 50.0);
     }
 }
@@ -541,4 +544,120 @@ fn hwpx_non_finite_shadow_offsets_default() {
     let document = hwpx("<head secCnt=\"1\"><charPr id=\"0\"><shadow offsetX=\"NaN\" offsetY=\"inf\"/></charPr></head>", "<p><run><t>x</t></run></p>");
     assert_eq!(document.char_prs[0].shadow_offset_x, 0.0);
     assert_eq!(document.char_prs[0].shadow_offset_y, 0.0);
+}
+
+#[test]
+fn poem_spacing_and_run_styles_match_across_formats() {
+    let header = r##"<head><charPr id="0" height="1100" textColor="#123456"><bold/><italic/><underline type="BOTTOM"/></charPr>
+<paraPr id="0"><switch><case required-namespace="other"><lineSpacing value="999"/></case>
+<case required-namespace="http://www.hancom.co.kr/hwpml/2016/HwpUnitChar"><margin>
+<intent value="960"/><prev value="25"/><next unit="CHAR" value="80"/></margin><lineSpacing type="PERCENT" value="50"/></case></switch></paraPr></head>"##;
+    let native = hwpx(
+        header,
+        r#"<p paraPrIDRef="0"><run charPrIDRef="0"><t> </t></run></p><p paraPrIDRef="0"/>"#,
+    );
+    let legacy = parse(br#"<HWPML Version="2.91"><HEAD><MAPPINGTABLE><CHARSHAPELIST>
+<CHARSHAPE Id="0" Height="1100" TextColor="5649426"><BOLD/><ITALIC/><UNDERLINE Type="Bottom"/></CHARSHAPE></CHARSHAPELIST>
+<PARASHAPELIST><PARASHAPE Id="0"><PARAMARGIN Indent="1920" Prev="50" Next="0.8ch" LineSpacing="50" LineSpacingType="Percent"/></PARASHAPE></PARASHAPELIST>
+</MAPPINGTABLE></HEAD><BODY><SECTION><P ParaShape="0"><TEXT CharShape="0"><CHAR> </CHAR></TEXT></P><P ParaShape="0"/></SECTION></BODY></HWPML>"#,&ParseOptions::default()).unwrap().document;
+    let mut para = para_shape(0, 50, None);
+    for (i, raw) in [(2usize, 1920i32), (3, 50), (4, 161)] {
+        let pos = 8 + i * 4;
+        para[pos..pos + 4].copy_from_slice(&raw.to_le_bytes());
+    }
+    let mut chars = vec![0u8; 42];
+    chars.extend(1100i32.to_le_bytes());
+    let italic_bold_bottom_underline = 7u32;
+    chars.extend(italic_bold_bottom_underline.to_le_bytes());
+    let shadow_offsets = [0, 0];
+    chars.extend(shadow_offsets);
+    chars.extend(0x0056_3412u32.to_le_bytes());
+    chars.extend([0; 18]);
+    let binary = hwp5(0x05000204, &[para, rec::record(21, 0, &chars)], &[]);
+    for doc in [&native, &legacy, &binary] {
+        let pr = &doc.para_prs[0];
+        assert_eq!(
+            (
+                pr.indent,
+                pr.prev,
+                pr.next,
+                pr.line_spacing_type.as_str(),
+                pr.line_spacing
+            ),
+            (960.0, 25.0, 400.0, "PERCENT", 50.0)
+        );
+    }
+    for doc in [&native, &legacy, &binary] {
+        let pr = &doc.char_prs[0];
+        assert_eq!(
+            (
+                pr.height,
+                pr.text_color,
+                pr.bold,
+                pr.italic,
+                pr.underline.as_str()
+            ),
+            (1100.0, 0x123456, true, true, "BOTTOM")
+        );
+    }
+    for doc in [&native, &legacy] {
+        let ps = &doc.sections[0].paragraphs;
+        assert_eq!(ps.len(), 2);
+        assert!(matches!(&ps[0].runs[0].items[..],[hwp_core::RunItem::Text(s)] if s==" "));
+        assert!(ps[1].runs.is_empty());
+    }
+}
+
+#[test]
+fn hwpx_keeps_nested_table_zone_and_empty_answer_cell() {
+    let doc = hwpx(
+        "<head/>",
+        r#"<p><run><rect><drawText><subList><p><run>
+<tbl rowCnt="1" colCnt="2" borderFillIDRef="2"><cellzoneList><cellzone startRowAddr="0" startColAddr="1" endRowAddr="0" endColAddr="1" borderFillIDRef="13"/></cellzoneList>
+<tr><tc borderFillIDRef="10"><cellAddr rowAddr="0" colAddr="0"/></tc>
+<tc borderFillIDRef="12"><cellAddr rowAddr="0" colAddr="1"/><cellSz width="2884" height="2797"/><subList><p paraPrIDRef="35"><run charPrIDRef="34"/></p></subList></tc></tr>
+</tbl></run></p></subList></drawText></rect></run></p>"#,
+    );
+    let json = value(&doc);
+    let outer = &json["sections"][0]["paragraphs"][0]["runs"][0]["items"][0]["v"];
+    let table = &outer["paragraphs"][0]["runs"][0]["items"][0]["v"];
+    assert_eq!(
+        table["cellZones"][0],
+        json!({"startRow":0,"startCol":1,"endRow":0,"endCol":1,"borderFillID":13})
+    );
+    let blank = &table["cells"][1];
+    assert_eq!(blank["borderFillID"], 12);
+    assert_eq!(blank["width"], 2884.0);
+    assert_eq!(blank["paragraphs"][0]["paraPrID"], 35);
+    assert_eq!(blank["paragraphs"][0]["runs"][0]["charPrID"], 34);
+}
+
+#[test]
+fn absolute_line_spacing_uses_hwp_units_across_formats() {
+    for (code, name, ml) in [
+        (1, "FIXED", "Fixed"),
+        (2, "BETWEEN_LINES", "BetweenLines"),
+        (3, "AT_LEAST", "AtLeast"),
+    ] {
+        let header = format!(
+            r#"<head><paraPr id="0"><switch><case required-namespace="http://www.hancom.co.kr/hwpml/2016/HwpUnitChar"><lineSpacing type="{name}" value="600" unit="HWPUNIT"/></case><default><lineSpacing type="{name}" value="1200"/></default></switch></paraPr>
+<paraPr id="1"><switch><default><margin><next value="161"/></margin><lineSpacing type="{name}" value="1200"/></default></switch></paraPr></head>"#
+        );
+        let xml = format!(
+            r#"<HWPML Version="2.91"><HEAD><MAPPINGTABLE><PARASHAPELIST><PARASHAPE Id="0"><PARAMARGIN LineSpacingType="{ml}" LineSpacing="1200"/></PARASHAPE></PARASHAPELIST></MAPPINGTABLE></HEAD><BODY><SECTION><P/></SECTION></BODY></HWPML>"#
+        );
+        let xml_doc = hwpx(&header, "<p/>");
+        assert_eq!(xml_doc.para_prs[1].next, 400.0);
+        assert_eq!(xml_doc.para_prs[1].line_spacing, 600.0);
+        for doc in [
+            xml_doc,
+            parse(xml.as_bytes(), &ParseOptions::default())
+                .unwrap()
+                .document,
+            hwp5(0x05000205, &[para_shape(0, 160, Some((code, 1200)))], &[]),
+        ] {
+            assert_eq!(doc.para_prs[0].line_spacing_type, name);
+            assert_eq!(doc.para_prs[0].line_spacing, 600.0);
+        }
+    }
 }

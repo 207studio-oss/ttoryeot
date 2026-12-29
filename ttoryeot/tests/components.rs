@@ -1,5 +1,3 @@
-//! 배치하면서 적은 구성 요소 목록: 이름, 포함 관계, 자리, 눈에 보이는 것을 그렸는지.
-
 use hwp_core::{
     Cell, Document, Equation, LineSeg, Paragraph, ParseOptions, Picture, Pos, Run, RunItem,
     Section, Shape, Table, parse,
@@ -169,11 +167,14 @@ fn dragging_over_one_cell_lists_it_and_its_ancestors_but_not_the_neighbor() {
         .map(|component| page.path(component.id))
         .collect();
     assert!(
-        listed.contains(&"표 > 1행 2열 > 문단".to_string()),
+        listed.iter().any(|item| item == "표 > 1행 2열 > 문단"),
         "{listed:?}"
     );
-    assert!(listed.contains(&"표 > 1행 2열".to_string()), "{listed:?}");
-    assert!(listed.contains(&"표".to_string()), "{listed:?}");
+    assert!(
+        listed.iter().any(|item| item == "표 > 1행 2열"),
+        "{listed:?}"
+    );
+    assert!(listed.iter().any(|item| item == "표"), "{listed:?}");
     assert!(
         !listed.iter().any(|path| path.contains("1행 1열")),
         "{listed:?}"
@@ -530,7 +531,6 @@ fn paragraphs_carry_their_whole_text_beside_the_short_summary() {
 
 #[test]
 fn paragraph_lists_every_character_box_in_order_inside_its_bounds() {
-    // 글 조각 둘 사이에 탭이 끼어도 글자 차례는 글 조각만 이은 `content` 기준이다.
     let doc = document(vec![paragraph(vec![
         RunItem::Text("AB CD".to_string()),
         RunItem::Tab,

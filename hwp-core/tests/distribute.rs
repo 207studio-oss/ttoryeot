@@ -48,7 +48,7 @@ fn view_text(text: &str, compressed: bool) -> Vec<u8> {
 fn document(flags: u32, sections: &[(u32, Vec<u8>)]) -> Vec<u8> {
     let mut header = vec![0; 40];
     header[..17].copy_from_slice(b"HWP Document File");
-    header[32..36].copy_from_slice(&[5, 0, 5, 0]);
+    header[32..36].copy_from_slice(&[0, 5, 0, 5]);
     header[36..40].copy_from_slice(&flags.to_le_bytes());
     let mut doc_info = rec::document_properties(sections.len() as u16);
     if flags & 1 != 0 {

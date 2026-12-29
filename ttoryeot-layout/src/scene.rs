@@ -10,6 +10,16 @@ pub struct Page {
     pub items: Vec<Item>,
 }
 
+impl Page {
+    pub fn content_scale(&self) -> f32 {
+        if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -58,6 +68,7 @@ pub struct GlyphRun {
     pub size: f32,
     pub origin: (f32, f32),
     pub scale_x: f32,
+    pub pdf_character_spacing: Option<f32>,
     pub italic: bool,
     pub bold_stroke: Option<f32>,
     pub color: u32,
@@ -110,4 +121,28 @@ pub fn rect_path(rect: Rect) -> Vec<PathOp> {
         PathOp::Line(rect.x, rect.bottom()),
         PathOp::Close,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Page;
+
+    #[test]
+    fn content_scale_is_finite_and_positive() {
+        for (scale, expected) in [
+            (0.8, 0.8),
+            (0.0, 1.0),
+            (-2.0, 1.0),
+            (f32::NAN, 1.0),
+            (f32::INFINITY, 1.0),
+        ] {
+            let page = Page {
+                width: 1.0,
+                height: 1.0,
+                scale,
+                items: Vec::new(),
+            };
+            assert_eq!(page.content_scale(), expected, "{scale}");
+        }
+    }
 }

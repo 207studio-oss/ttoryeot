@@ -1,4 +1,5 @@
 import Foundation
+import CoreText
 import PDFKit
 import CHWPCore
 
@@ -6,6 +7,11 @@ import CHWPCore
 struct RendererSmoke {
     static func main() throws {
         let args = CommandLine.arguments
+        if args.count == 3 && args[1] == "system-fonts" {
+            let input = try Data(contentsOf: URL(fileURLWithPath: args[2]))
+            try checkSystemFontExtraction(input)
+            return
+        }
         if args.count >= 5 && args[1] == "render" {
             let input = try Data(contentsOf: URL(fileURLWithPath: args[2]))
             let font = try Data(contentsOf: URL(fileURLWithPath: args[3]))
@@ -38,7 +44,7 @@ struct RendererSmoke {
         var parserResult = HwpCoreBuf(ptr: nil, len: 0)
         let parserStatus = hwpx.withUnsafeBytes { bytes in
             hwp_core_parse(bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), bytes.count,
-                           UInt32(HWP_CORE_HINT_AUTO), &parserResult)
+                           &parserResult)
         }
         guard parserStatus == 0, let parserBytes = parserResult.ptr, parserResult.len >= 4,
               Data(bytes: parserBytes, count: 4) == Data("HWPC".utf8) else {
@@ -48,10 +54,9 @@ struct RendererSmoke {
 
         let result = try Ttoryeot.render(data: hwpx, fonts: [font])
         let pdf = try checkPDF(result)
-        let text = pdf.string?.filter { !$0.isWhitespace } ?? ""
-        guard text.contains("SECTION_0"), text.contains("ALPHA"), text.contains("BETA"),
-              result.pages == 11, result.fontFaces.provided > 0, hasTableColors(pdf) else {
-            fatalError("HWPX PDF is missing expected table or text")
+        try checkFixtureTextOrder(pdf)
+        guard result.fontFaces.provided > 0, hasTableColors(pdf) else {
+            fatalError("HWPX PDF is missing the expected font or table")
         }
         try result.pdf.write(to: outputDirectory.appendingPathComponent("synthetic-hwpx.pdf"))
         try expectFailure("PasswordProtected") { try Ttoryeot.render(data: hwp, fonts: [font]) }
@@ -65,6 +70,65 @@ struct RendererSmoke {
         }
         try decrypted.pdf.write(to: outputDirectory.appendingPathComponent("synthetic-hwp.pdf"))
         print("HWPX pages=\(result.pages), HWP pages=\(decrypted.pages); parser, table text, passwords and unsupported encryption verified")
+    }
+
+    struct WrongTextOrder: Error {
+        let page: Int
+        let expected: String
+        let actual: String
+    }
+
+    static func checkSystemFontExtraction(_ input: Data) throws {
+        let families = ["Apple SD Gothic Neo", "AppleMyungjo", "Times New Roman", "Helvetica Neue"]
+        var seen = Set<URL>()
+        let urls = families.flatMap { family -> [URL] in
+            let descriptor = CTFontDescriptorCreateWithAttributes(
+                [kCTFontFamilyNameAttribute: family] as CFDictionary
+            )
+            let matches = CTFontDescriptorCreateMatchingFontDescriptors(descriptor, nil)
+                as? [CTFontDescriptor] ?? []
+            return matches.compactMap { CTFontDescriptorCopyAttribute($0, kCTFontURLAttribute) as? URL }
+                .sorted { $0.path < $1.path }
+                .filter { FileManager.default.isReadableFile(atPath: $0.path) && seen.insert($0).inserted }
+        }
+        guard urls.first?.lastPathComponent == "AppleSDGothicNeo.ttc" else {
+            fatalError("The Apple SD Gothic Neo fallback is required for this test")
+        }
+        let fonts = try urls.map { try Data(contentsOf: $0) }
+        let output = try Ttoryeot.render(data: input, fonts: fonts)
+        let pdf = try checkPDF(output)
+        guard pdf.pageCount == 11 else {
+            fatalError("Expected 11 HWPX pages, got \(pdf.pageCount)")
+        }
+        for index in 0..<pdf.pageCount {
+            let heading = "SECTION_\(index)"
+            let actual = pdf.page(at: index)?.string ?? ""
+            guard actual.split(whereSeparator: \.isNewline).first == Substring(heading) else {
+                throw WrongTextOrder(page: index + 1, expected: heading, actual: actual)
+            }
+        }
+        guard pdf.page(at: 0)?.string == "SECTION_0\nALP\nHA\nBET\nA",
+              pdf.page(at: 2)?.string?.precomposedStringWithCanonicalMapping.contains("나Z") == true,
+              hasTableColors(pdf) else {
+            fatalError("System-font extraction lost the wrapped table or Hangul content")
+        }
+        print("System fonts: exact headings on all 11 pages, wrapped table text and Hangul verified")
+    }
+
+    static func checkFixtureTextOrder(_ pdf: PDFDocument) throws {
+        guard pdf.pageCount == 11 else {
+            fatalError("Expected 11 HWPX pages, got \(pdf.pageCount)")
+        }
+        for index in 0..<pdf.pageCount {
+            let heading = "SECTION_\(index)"
+            let suffix = index == 0 ? "ALPHABETA" : index == 2 ? "Z" : ""
+            let expected = heading + suffix
+            let actual = pdf.page(at: index)?.string ?? ""
+            guard actual.split(whereSeparator: \.isNewline).first == Substring(heading),
+                  actual.filter({ !$0.isWhitespace }) == expected else {
+                throw WrongTextOrder(page: index + 1, expected: expected, actual: actual)
+            }
+        }
     }
 
     static func checkPDF(_ output: Ttoryeot.Output) throws -> PDFDocument {

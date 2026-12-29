@@ -126,7 +126,7 @@ fn whitespace_preserved() {
 }
 
 #[test]
-fn ctrl_header_footer_colpr_pagenum() {
+fn ctrl_header_footer_colpr_pagenum_with_header_paragraphs_counted_in_section_order() {
     let section = parse_section(&wrap(
         r#"<hp:p><hp:run>
 <hp:ctrl>
@@ -162,7 +162,6 @@ fn ctrl_header_footer_colpr_pagenum() {
                         items: vec![RunItem::Text("머리".to_string())],
                         ..Default::default()
                     }],
-                    // 머리말 문단도 구역 XML의 문단 차례를 가진다(바깥 문단이 0).
                     origin: Some(hwp_core::ParagraphOrigin {
                         section: 0,
                         ordinal: 1,
@@ -178,7 +177,6 @@ fn ctrl_header_footer_colpr_pagenum() {
                         items: vec![RunItem::Text("둘째".to_string())],
                         ..Default::default()
                     }],
-                    // 머리말 문단도 구역 XML의 문단 차례를 가진다(바깥 문단이 0).
                     origin: Some(hwp_core::ParagraphOrigin {
                         section: 0,
                         ordinal: 2,
@@ -500,11 +498,11 @@ fn pic_line_shape_is_an_outline_and_draw_text_keeps_its_vertical_align() {
     let RunItem::Picture(outlined) = &items[0] else {
         panic!("expected picture, got {:?}", items[0]);
     };
-    // 굵기 0은 한/글의 가장 가는 선(0.1mm)이다.
     let outline = outlined.outline.as_ref().expect("outline");
     assert_eq!(
         (outline.border_type.as_str(), outline.width, outline.color),
-        ("SOLID", 0.1, 0xFF0000)
+        ("SOLID", 0.1, 0xFF0000),
+        "width 0 is the thinnest 0.1mm line"
     );
     let RunItem::Picture(plain) = &items[1] else {
         panic!("expected picture, got {:?}", items[1]);

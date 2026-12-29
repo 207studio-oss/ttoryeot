@@ -1,17 +1,10 @@
-//! 문서가 열리는지 센다. 배포용·암호 문서는 따로 센다.
-
 use crate::golden::Kind;
-use hwp_core::hwpx::zip::MiniZip;
+use hwp_core::hwp5::file_header::{self, FileHeader};
+use hwp_core::hwpx;
 use hwp_core::{Fatal, ParseOptions, parse};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::Path;
-
-/// HWP5 FileHeader 속성의 비트(HWP 5.0 명세 표 3).
-const HWP5_PASSWORD: u32 = 0x2;
-const HWP5_DISTRIBUTION: u32 = 0x4;
-const HWPX_MANIFEST: &str = "META-INF/manifest.xml";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protection {
@@ -48,42 +41,18 @@ pub fn open(path: &Path, kind: Kind, password: Option<&str>) -> Opened {
     }
 }
 
-/// 파서와 따로, 파일 머리만 보고 배포용·암호 문서인지 가린다.
 fn protection(bytes: &[u8]) -> Protection {
-    if let Some(flags) = hwp5_flags(bytes) {
-        if flags & HWP5_PASSWORD != 0 {
-            return Protection::Password;
+    match FileHeader::probe(bytes) {
+        Ok(header) if header.protection == file_header::Protection::Password => {
+            Protection::Password
         }
-        if flags & HWP5_DISTRIBUTION != 0 {
-            return Protection::Distribution;
-        }
-        return Protection::None;
+        Ok(header) if header.distribution => Protection::Distribution,
+        Ok(_) => Protection::None,
+        Err(_) => match hwpx::protection(bytes) {
+            Ok(hwpx::Protection::Password | hwpx::Protection::Unsupported) => Protection::Password,
+            Ok(hwpx::Protection::None) | Err(_) => Protection::None,
+        },
     }
-    let encrypted = MiniZip::new(bytes)
-        .and_then(|zip| zip.read(HWPX_MANIFEST))
-        .is_some_and(|manifest| contains(&manifest, b"encryption-data"));
-    if encrypted {
-        Protection::Password
-    } else {
-        Protection::None
-    }
-}
-
-fn hwp5_flags(bytes: &[u8]) -> Option<u32> {
-    let mut file = hwp_core::hwp5::container::open(bytes).ok()?;
-    let mut header = Vec::new();
-    file.open_stream("FileHeader")
-        .ok()?
-        .read_to_end(&mut header)
-        .ok()?;
-    let flags = header.get(36..40)?;
-    Some(u32::from_le_bytes([flags[0], flags[1], flags[2], flags[3]]))
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
 }
 
 #[derive(Serialize, Default)]
@@ -134,5 +103,68 @@ impl Report {
             .entry(opened.kind.label())
             .or_default()
             .add(opened);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored_zip(name: &str, data: &[u8]) -> Vec<u8> {
+        let crc = !data.iter().fold(u32::MAX, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+                (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg())
+            })
+        });
+        let size = data.len() as u32;
+        let shared = [
+            &[20, 0, 0, 0, 0, 0, 0, 0, 0, 0][..],
+            &crc.to_le_bytes(),
+            &size.to_le_bytes(),
+            &size.to_le_bytes(),
+            &(name.len() as u16).to_le_bytes(),
+            &[0, 0],
+        ]
+        .concat();
+        let local = [b"PK\x03\x04", &shared[..], name.as_bytes(), data].concat();
+        let central = [
+            b"PK\x01\x02",
+            &[20, 0][..],
+            &shared,
+            &[0; 14],
+            name.as_bytes(),
+        ]
+        .concat();
+        let end = [
+            b"PK\x05\x06",
+            &[0, 0, 0, 0, 1, 0, 1, 0][..],
+            &(central.len() as u32).to_le_bytes(),
+            &(local.len() as u32).to_le_bytes(),
+            &[0, 0],
+        ]
+        .concat();
+        [local, central, end].concat()
+    }
+
+    fn manifest_protection(entry: &str) -> Protection {
+        let manifest = format!(
+            r#"<manifest><file-entry full-path="BinData/encryption-data.png">{entry}</file-entry></manifest>"#
+        );
+        protection(&stored_zip("META-INF/manifest.xml", manifest.as_bytes()))
+    }
+
+    #[test]
+    fn only_an_encryption_element_makes_a_manifest_password_protected() {
+        assert_eq!(manifest_protection(""), Protection::None);
+        assert_eq!(
+            manifest_protection("<encryption-data/>"),
+            Protection::Password
+        );
+    }
+
+    #[test]
+    fn hwp5_password_header_is_reported_as_password_protected() {
+        let bytes = include_bytes!("../../hwp-core/tests/fixtures/synthetic-password-v0.hwp");
+        assert_eq!(protection(bytes), Protection::Password);
     }
 }

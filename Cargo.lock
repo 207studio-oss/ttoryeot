@@ -345,9 +345,9 @@ dependencies = [
 
 [[package]]
 name = "crc32fast"
-version = "1.5.4"
+version = "1.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f97d3416d5337d15c4b0d78c8c91df922ca143f57ec20e2d1c188333047ef04"
+checksum = "0ba106e844045ddc02c20768ac4b0b7cb45f2cc2ecbd833ac9f5dacb183c2055"
 dependencies = [
  "cfg-if",
 ]
@@ -363,9 +363,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.7"
+version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2376ffd6f96d8a9db59875b4b6b0237d6900b5baf64279714e05493ce64828a"
+checksum = "fe3e9d21d39e6f39ff46e03d5b621424f88ee23d8a1672c6bfc9ccc7f2da4f6a"
 dependencies = [
  "cmov",
 ]
@@ -435,6 +435,16 @@ name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
+name = "errno"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
+dependencies = [
+ "libc",
+ "windows-sys",
+]
 
 [[package]]
 name = "euclid"
@@ -781,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "hwp-hwp5"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "aes",
  "cfb",
@@ -795,19 +805,22 @@ dependencies = [
 
 [[package]]
 name = "hwp-hwpml"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
+ "flate2",
  "hwp-model",
+ "quick-xml",
 ]
 
 [[package]]
 name = "hwp-hwpx"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "aes",
  "crc32fast",
  "flate2",
  "hmac",
+ "hwp-hwpml",
  "hwp-model",
  "quick-xml",
  "sha1",
@@ -816,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "hwp-model"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -965,10 +978,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
 
 [[package]]
-name = "log"
-version = "0.4.35"
+name = "linux-raw-sys"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "log"
+version = "0.4.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "memchr"
@@ -1290,6 +1309,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
 
 [[package]]
+name = "rustix"
+version = "1.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys",
+]
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1555,6 +1587,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "once_cell",
+ "rustix",
+ "windows-sys",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1673,7 +1717,7 @@ dependencies = [
 
 [[package]]
 name = "ttoryeot"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "flate2",
  "image",
@@ -1686,35 +1730,34 @@ dependencies = [
 
 [[package]]
 name = "ttoryeot-alloc"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "ttoryeot-cli"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "clap",
- "hayro",
- "png",
  "serde",
  "serde_json",
  "ttoryeot",
  "ttoryeot-alloc",
  "ttoryeot-hwp-core",
+ "ttoryeot-raster",
 ]
 
 [[package]]
 name = "ttoryeot-equation"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "hwp-model",
 ]
 
 [[package]]
 name = "ttoryeot-ffi"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "libc",
  "serde_json",
@@ -1725,7 +1768,7 @@ dependencies = [
 
 [[package]]
 name = "ttoryeot-hwp-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "aes",
  "cfb",
@@ -1773,12 +1816,13 @@ dependencies = [
 
 [[package]]
 name = "ttoryeot-layout"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "hwp-model",
  "image",
  "imagesize",
  "skrifa 0.42.1",
+ "tempfile",
  "ttoryeot-equation",
  "ttoryeot-krilla",
  "unicode-normalization",
@@ -1786,12 +1830,10 @@ dependencies = [
 
 [[package]]
 name = "ttoryeot-mcp"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "base64 0.22.1",
  "clap",
- "hayro",
- "png",
  "rmcp",
  "schemars",
  "serde",
@@ -1800,11 +1842,20 @@ dependencies = [
  "ttoryeot",
  "ttoryeot-alloc",
  "ttoryeot-hwp-core",
+ "ttoryeot-raster",
+]
+
+[[package]]
+name = "ttoryeot-raster"
+version = "0.3.4"
+dependencies = [
+ "hayro",
+ "png",
 ]
 
 [[package]]
 name = "ttoryeot-score"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "hayro",
  "libc",
@@ -1851,15 +1902,15 @@ dependencies = [
 
 [[package]]
 name = "unicode-properties"
-version = "0.1.5"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
+checksum = "7df058c713841ad818f1dc5d3fd88063241cc61f49f5fbea4b951e8cf5a8d71d"
 
 [[package]]
 name = "unicode-script"
-version = "0.5.9"
+version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
+checksum = "383ad40bb927465ec0ce7720e033cb4ca06912855fc35db31b5755d0de75b1ee"
 
 [[package]]
 name = "utf8parse"

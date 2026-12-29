@@ -21,7 +21,7 @@ fn hwp5(master_lists: &[&str]) -> Document {
     }
     let mut header = vec![0; 40];
     header[..17].copy_from_slice(b"HWP Document File");
-    header[32..36].copy_from_slice(&[5, 0, 5, 0]);
+    header[32..36].copy_from_slice(&[0, 5, 0, 5]);
     let streams = vec![
         ("FileHeader".to_string(), header),
         ("DocInfo".to_string(), rec::document_properties(1)),
@@ -60,8 +60,7 @@ fn hwpx(sec_pr: &str, master_pages: &[(&str, String)]) -> Document {
     parsed.document
 }
 
-/// 바탕쪽마다 놓일 쪽과 글.
-fn summary(document: &Document) -> Value {
+fn text_by_master_page(document: &Document) -> Value {
     let section = serde_json::to_value(&document.sections[0]).unwrap();
     let pages = section["masterPages"]
         .as_array()
@@ -87,10 +86,13 @@ fn summary(document: &Document) -> Value {
 
 #[test]
 fn hwp5_lists_under_section_definition_are_master_pages() {
-    assert_eq!(summary(&hwp5(&[])), json!([]));
-    assert_eq!(summary(&hwp5(&["바탕"])), json!([["BOTH", "바탕"]]));
+    assert_eq!(text_by_master_page(&hwp5(&[])), json!([]));
     assert_eq!(
-        summary(&hwp5(&["양", "홀", "짝"])),
+        text_by_master_page(&hwp5(&["바탕"])),
+        json!([["BOTH", "바탕"]])
+    );
+    assert_eq!(
+        text_by_master_page(&hwp5(&["양", "홀", "짝"])),
         json!([["BOTH", "양"], ["ODD", "홀"], ["EVEN", "짝"]])
     );
 }
@@ -117,9 +119,12 @@ fn hwpx_section_reads_referenced_master_pages() {
         r#"<p:masterPage idRef="masterpage1"/><p:masterPage idRef="masterpage0"/><p:masterPage idRef="none"/>"#,
         &files,
     );
-    assert_eq!(summary(&document), json!([["EVEN", "짝"], ["BOTH", "양"]]));
     assert_eq!(
-        summary(&hwpx("", &files)),
+        text_by_master_page(&document),
+        json!([["EVEN", "짝"], ["BOTH", "양"]])
+    );
+    assert_eq!(
+        text_by_master_page(&hwpx("", &files)),
         json!([]),
         "가리키지 않은 바탕쪽은 쓰지 않는다"
     );

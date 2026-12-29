@@ -11,11 +11,8 @@ pub enum WarningKind {
     DocInfoUnreadable,
     MissingBinData,
     LinkedPicture,
-    PictureWithoutRef,
     InvalidLineSegFlags,
     NestingTooDeep,
-    ExtensionMismatch,
-    UnknownControl,
     UnknownNumberFormat,
     UnsupportedObject,
     LoneSurrogate,
@@ -49,8 +46,7 @@ pub enum Fatal {
     HwpmlUnsupported,
     PasswordProtected,
     WrongPassword,
-    UnsupportedEncryption,
-    UnsupportedEncryptionDetail(String),
+    UnsupportedEncryption(String),
     CorruptDocument(String),
     NoReadableSection,
     Internal(String),
@@ -64,9 +60,7 @@ impl Fatal {
             Fatal::HwpmlUnsupported => "HwpmlUnsupported",
             Fatal::PasswordProtected => "PasswordProtected",
             Fatal::WrongPassword => "WrongPassword",
-            Fatal::UnsupportedEncryption | Fatal::UnsupportedEncryptionDetail(_) => {
-                "UnsupportedEncryption"
-            }
+            Fatal::UnsupportedEncryption(_) => "UnsupportedEncryption",
             Fatal::CorruptDocument(_) => "CorruptDocument",
             Fatal::NoReadableSection => "NoReadableSection",
             Fatal::Internal(_) => "Internal",
@@ -75,7 +69,7 @@ impl Fatal {
 
     pub fn detail(&self) -> &str {
         match self {
-            Fatal::UnsupportedEncryptionDetail(detail)
+            Fatal::UnsupportedEncryption(detail)
             | Fatal::CorruptDocument(detail)
             | Fatal::Internal(detail) => detail,
             _ => "",
@@ -98,7 +92,7 @@ impl Serialize for Fatal {
 impl std::fmt::Display for Fatal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Fatal::UnsupportedEncryptionDetail(detail)
+            Fatal::UnsupportedEncryption(detail)
             | Fatal::CorruptDocument(detail)
             | Fatal::Internal(detail) => {
                 write!(formatter, "{}: {detail}", self.kind())
@@ -113,24 +107,6 @@ impl std::error::Error for Fatal {}
 #[cfg(test)]
 mod tests {
     use super::Fatal;
-
-    #[test]
-    fn unsupported_encryption_unit_variant_stays_source_compatible() {
-        let plain = Fatal::UnsupportedEncryption;
-        assert_eq!(plain.kind(), "UnsupportedEncryption");
-        assert_eq!(plain.detail(), "");
-
-        let detailed = Fatal::UnsupportedEncryptionDetail("EncryptVersion 3".into());
-        assert_eq!(detailed.kind(), "UnsupportedEncryption");
-        assert_eq!(detailed.detail(), "EncryptVersion 3");
-        assert_eq!(
-            detailed.to_string(),
-            "UnsupportedEncryption: EncryptVersion 3"
-        );
-        let json = serde_json::to_value(&detailed).expect("serialize");
-        assert_eq!(json["kind"], "UnsupportedEncryption");
-        assert_eq!(json["detail"], "EncryptVersion 3");
-    }
 
     #[test]
     fn corruption_is_a_distinct_fatal_kind() {

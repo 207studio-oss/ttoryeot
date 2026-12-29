@@ -88,7 +88,6 @@ fn bundled(family: &str) -> Vec<u8> {
     rename_font(&renamed, "LiberationSans", &family.replace(' ', ""))
 }
 
-/// 문단 차례대로 `ABC`를 그린 얼굴. 시험 글꼴에는 한글이 없어 라틴 글자로 문단을 가린다.
 fn faces_by_paragraph(fonts: &mut FontBook) -> Vec<usize> {
     let document = parse(
         include_bytes!("../../hwp-core/tests/fixtures/synthetic-font-families.hwpx"),
@@ -100,7 +99,7 @@ fn faces_by_paragraph(fonts: &mut FontBook) -> Vec<usize> {
         .iter()
         .flat_map(|page| &page.items)
         .filter_map(|item| match item {
-            Item::Glyphs(run) if run.text.contains("ABC") => Some(run.face),
+            Item::Glyphs(run) if run.text.contains('A') => Some(run.face),
             _ => None,
         })
         .collect()

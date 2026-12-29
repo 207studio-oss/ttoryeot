@@ -1,5 +1,3 @@
-//! 한 줄 안 글자 자리: 한/글 기준 PDF에서 잰 규칙.
-
 use hwp_core::{
     Blob, BlobKind, Bullet, CharPr, Document, FontFace, ImageFill, LineSeg, Margins, ParaHead,
     ParaPr, Paragraph, Pos, Run, RunItem, Section, Shape, ShapeChild, Tab,
@@ -8,7 +6,6 @@ use std::collections::BTreeMap;
 use ttoryeot::fonts::FontBook;
 use ttoryeot::scene::{Item, Page, PathOp};
 
-/// 10pt Liberation Sans, 자간 `spacing`%인 글자 모양 하나로 쓴 한 줄.
 fn one_line(spacing: f64, items: Vec<RunItem>) -> Document {
     Document {
         font_faces: BTreeMap::from([("latin".to_string(), vec![FontFace::new("Liberation Sans")])]),
@@ -42,7 +39,6 @@ fn first_page(doc: &Document) -> Page {
     ttoryeot::render(doc, &mut book).swap_remove(0)
 }
 
-/// 첫 쪽 글자들의 (글자, 쪽 위 x).
 fn placed_chars(doc: &Document) -> Vec<(char, f32)> {
     first_page(doc)
         .items
@@ -86,7 +82,6 @@ fn dot_leader_fills_quarter_em_slots_leaving_first_and_last_two_empty() {
         .map(|(_, x)| *x)
         .collect();
     let end = chars.iter().find(|(ch, _)| *ch == 'B').unwrap().1;
-    // 36pt를 10pt 글자의 1/4em(2.5pt) 이상인 칸으로 나누면 14칸이고, 점은 둘째 칸부터 끝에서 셋째 칸까지 12개.
     let step = 36.0 / 14.0;
     assert_eq!(dots.len(), 12, "dots {dots:?}");
     for (index, x) in dots.iter().enumerate() {
@@ -100,7 +95,6 @@ fn dot_leader_fills_quarter_em_slots_leaving_first_and_last_two_empty() {
 
 #[test]
 fn fixed_space_is_a_quarter_em_and_no_break_space_ignores_letter_spacing() {
-    // 자간 +20%에서 고정폭 빈칸은 1/4em에 자간을 넣고, 묶음 빈칸은 1/2em 그대로다.
     let added = |space: char| {
         let gap = |text: String| {
             let chars = placed_chars(&one_line(20.0, vec![RunItem::Text(text)]));
@@ -117,7 +111,6 @@ fn fixed_space_is_a_quarter_em_and_no_break_space_ignores_letter_spacing() {
 
 #[test]
 fn space_inside_superscript_keeps_the_full_size_width() {
-    // 위 첨자(9.6pt)의 빈칸은 15pt 글자의 1/2em만큼 띄운다.
     let added = |text: &str| {
         let mut doc = one_line(0.0, vec![RunItem::Text(text.to_string())]);
         doc.char_prs[0].supscript = true;
@@ -131,7 +124,6 @@ fn space_inside_superscript_keeps_the_full_size_width() {
 
 #[test]
 fn subscript_shrinks_to_064_and_drops_by_012_of_the_full_size() {
-    // 15pt 글자의 아래 첨자는 9.6pt로 그리고 기준선을 1.8pt 내린다.
     let placed = |sub: bool| {
         let mut doc = one_line(0.0, vec![RunItem::Text("AB".to_string())]);
         doc.char_prs[0].sub_script = sub;
@@ -164,7 +156,6 @@ fn letter_spacing_scales_each_glyph_width_not_the_font_size() {
         chars[1].1 - chars[0].1
     };
     let (plain, tight) = (gap(0.0), gap(-10.0));
-    // 숫자 폭이 1em보다 좁으니 글자 크기(10pt)의 10%를 빼면 1pt, 숫자 폭의 10%를 빼면 그보다 적게 준다.
     assert!(
         (tight - plain * 0.9).abs() < 0.01,
         "plain {plain}, tight {tight}"
@@ -278,7 +269,6 @@ fn inline_object_sits_inside_its_outer_margins() {
     };
     let ((x0, y0), after0) = placed(0.0);
     let ((x1, y1), after1) = placed(283.0);
-    // 바깥 여백 283(1mm = 2.83pt): 개체는 왼쪽·위 여백만큼 안쪽에, 다음 글자는 좌우 여백만큼 뒤에 온다.
     let margin = 2.83;
     assert!((x1 - x0 - margin).abs() < 0.01, "left {x0} -> {x1}");
     assert!((y1 - y0 - margin).abs() < 0.01, "top {y0} -> {y1}");
@@ -290,7 +280,6 @@ fn inline_object_sits_inside_its_outer_margins() {
 
 #[test]
 fn stored_lines_get_the_paragraph_indent_when_drawn() {
-    // 줄 배치에 저장된 시작 자리는 왼쪽 여백만 담고, 첫 줄 들여쓰기·다음 줄 내어쓰기는 그릴 때 더한다.
     let line_starts = |indent: f64| {
         let line = |textpos: i32, vertpos: f64| LineSeg {
             textpos,
@@ -372,7 +361,6 @@ fn container_child_frame_is_origin_and_size() {
     assert_eq!(boxes.len(), 2, "fills {boxes:?}");
     let (ox, oy, _, _) = boxes[0];
     let (x0, y0, x1, y1) = boxes[1];
-    // 틀 [[1000, 2000], [3000, 1500]]: 묶음 왼쪽 위에서 (10pt, 20pt) 떨어진 30pt × 15pt.
     for (got, want) in [
         (x0 - ox, 10.0),
         (y0 - oy, 20.0),
@@ -410,7 +398,6 @@ fn paragraph_anchored_object_sits_at_paragraph_start_above_its_pushed_line() {
     let mut doc = one_line(0.0, vec![RunItem::Text("A".to_string())]);
     let paragraphs = &mut doc.sections[0].paragraphs;
     paragraphs[0].line_segs = vec![line(0.0)];
-    // 둘째 문단의 첫 줄은 앞 문단 끝(1600)에서 개체 높이(3000)만큼 밀려 4600에 저장돼 있다.
     paragraphs.push(Paragraph {
         runs: vec![Run {
             char_pr_id: 0,
@@ -488,12 +475,10 @@ fn horizontal_paragraph_anchor_uses_paragraph_margins() {
     let with_margins = |relative_to, align| {
         left(relative_to, align, 1500.0, 500.0) - left(relative_to, align, 0.0, 0.0)
     };
-    // 문단 기준은 왼쪽 15pt와 오른쪽 5pt 여백 사이에서 정렬한다.
     for (align, expected) in [("LEFT", 15.0), ("CENTER", 5.0), ("RIGHT", -5.0)] {
         let shift = with_margins("PARA", align);
         assert!((shift - expected).abs() < 0.01, "{align} shift {shift}");
     }
-    // 단·쪽 기준의 개체 자리는 문단 여백의 영향을 받지 않는다.
     for relative_to in ["COLUMN", "PAGE", "PAPER"] {
         let shift = with_margins(relative_to, "LEFT");
         assert!(shift.abs() < 0.01, "{relative_to} shift {shift}");
@@ -502,7 +487,6 @@ fn horizontal_paragraph_anchor_uses_paragraph_margins() {
 
 #[test]
 fn image_fill_stretches_over_the_shape_or_centres_at_natural_size() {
-    // 1×1 PNG.
     const PNG: [u8; 67] = [
         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
         0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
@@ -547,7 +531,6 @@ fn image_fill_stretches_over_the_shape_or_centres_at_natural_size() {
     let (clip, image) = drawn("TOTAL");
     assert!(clip.is_none());
     assert!((image.width - 40.0).abs() < 0.01 && (image.height - 20.0).abs() < 0.01);
-    // 가운데: 1화소 = 0.75pt 그림을 도형 가운데에 두고 도형으로 오려 낸다.
     let (clip, image) = drawn("CENTER");
     let clip = clip.expect("clipped to the shape");
     assert!((clip.width - 40.0).abs() < 0.01 && (clip.height - 20.0).abs() < 0.01);
@@ -563,7 +546,6 @@ fn centred_line_puts_the_baseline_at_the_text_height_not_the_stored_value() {
         vertpos: 0.0,
         vertsize: 1000.0,
         textheight: 1000.0,
-        // 한/글은 세로 정렬이 가운데인 줄에 글자 높이의 절반을 저장하지만 그 값으로 그리지 않는다.
         baseline: 500.0,
         spacing: 500.0,
         horzpos: 0.0,
@@ -585,7 +567,6 @@ fn centred_line_puts_the_baseline_at_the_text_height_not_the_stored_value() {
             _ => None,
         })
         .unwrap();
-    // 본문 위 99.2 + 글자 높이의 85%(8.5)
     assert!((baseline - 107.7).abs() < 0.01, "baseline {baseline}");
 }
 
@@ -617,11 +598,9 @@ fn centred_line_with_a_taller_line_box_sits_half_the_spare_height_lower() {
             _ => None,
         })
         .unwrap();
-    // 본문 위 99.2 + 남는 줄 높이 절반(5) + 글자 높이의 85%(8.5)
     assert!((baseline - 112.7).abs() < 0.01, "baseline {baseline}");
 }
 
-/// 10pt 'a'와 20pt 'B'를 한 줄(높이 20pt)에 두고 세로 정렬 `align`으로 그렸을 때 두 글자의 기준선.
 fn mixed_baselines(align: &str) -> (f32, f32) {
     let mut doc = one_line(0.0, vec![RunItem::Text("a".to_string())]);
     doc.char_prs.push(CharPr {
@@ -643,7 +622,6 @@ fn mixed_baselines(align: &str) -> (f32, f32) {
         vertpos: 0.0,
         vertsize: 2000.0,
         textheight: 2000.0,
-        // 한/글은 위 정렬에 0, 아래 정렬에 줄 높이를 저장하지만 그 값으로 그리지 않는다.
         baseline: if align == "TOP" { 0.0 } else { 2000.0 },
         spacing: 0.0,
         horzpos: 0.0,
@@ -665,7 +643,6 @@ fn mixed_baselines(align: &str) -> (f32, f32) {
 
 #[test]
 fn top_aligned_glyphs_hang_from_the_line_top_by_their_own_ascent() {
-    // Liberation Sans hhea ascent 0.905em, 본문 위 99.2
     let (small, large) = mixed_baselines("TOP");
     assert!((small - (99.2 + 9.05)).abs() < 0.02, "small {small}");
     assert!((large - (99.2 + 18.1)).abs() < 0.02, "large {large}");
@@ -673,7 +650,6 @@ fn top_aligned_glyphs_hang_from_the_line_top_by_their_own_ascent() {
 
 #[test]
 fn bottom_aligned_glyphs_stand_on_the_line_bottom_by_their_own_descent() {
-    // Liberation Sans hhea descent 0.212em, 줄 아래 99.2 + 20
     let (small, large) = mixed_baselines("BOTTOM");
     assert!((small - (119.2 - 2.12)).abs() < 0.02, "small {small}");
     assert!((large - (119.2 - 4.24)).abs() < 0.02, "large {large}");
@@ -681,14 +657,11 @@ fn bottom_aligned_glyphs_stand_on_the_line_bottom_by_their_own_descent() {
 
 #[test]
 fn centred_glyphs_of_mixed_sizes_each_centre_by_their_own_size() {
-    // 남는 줄 높이 절반 + 그 글자 크기의 85%
     let (small, large) = mixed_baselines("CENTER");
     assert!((small - (99.2 + 5.0 + 8.5)).abs() < 0.02, "small {small}");
     assert!((large - (99.2 + 17.0)).abs() < 0.02, "large {large}");
 }
 
-/// 줄 배치가 없는 문단에서 줄마다 첫 `A`의 x. 낱말은 `A`로 시작하는 한글 다섯 자이고,
-/// 시험 글꼴에 한글이 없어 한글은 그려지지 않고 반 칸씩 자리만 차지한다.
 fn first_a_per_line(break_non_latin_word: &str) -> Vec<f32> {
     let mut doc = one_line(0.0, vec![RunItem::Text("A가나다라 ".repeat(60))]);
     doc.para_prs = vec![ParaPr {
@@ -711,7 +684,6 @@ fn first_a_per_line(break_non_latin_word: &str) -> Vec<f32> {
     lines.into_iter().map(|(_, x)| x).collect()
 }
 
-/// 한/글은 한글 줄 나눔 기준이 글자(HWPX KEEP_WORD)면 낱말 가운데서도 끊고, 어절(BREAK_WORD)이면 빈칸에서만 끊는다.
 #[test]
 fn hangul_lines_break_inside_words_only_when_set_to_letters() {
     let words = first_a_per_line("BREAK_WORD");
@@ -727,8 +699,6 @@ fn hangul_lines_break_inside_words_only_when_set_to_letters() {
     );
 }
 
-/// 어울림 개체 옆 문단의 저장된 줄 폭이 개체 왼쪽 바깥 여백을 빼지 않았으면 한/글은 여백을 뺀 폭으로 줄을 다시 나눈다
-/// (그림 horzOffset 32578, 바깥 여백 566, 저장된 줄 폭 32578).
 #[test]
 fn stored_lines_beside_a_float_rebreak_when_they_ignore_its_outer_margin() {
     let baselines = |margin: f64| {
@@ -777,8 +747,6 @@ fn stored_lines_beside_a_float_rebreak_when_they_ignore_its_outer_margin() {
     assert_eq!(baselines(5000.0), 2);
 }
 
-/// 양쪽 정렬은 줄 앞 빈칸을 늘리지 않지만, 누름틀 시작 뒤의 빈칸은 줄 앞이 아니어서 함께 늘린다
-/// (누름틀 "본문" 뒤 빈칸 하나로 시작하는 첫 줄).
 #[test]
 fn justified_spaces_after_a_field_start_stretch_like_inner_spaces() {
     let first_a = |field: bool| {
@@ -802,7 +770,6 @@ fn justified_spaces_after_a_field_start_stretch_like_inner_spaces() {
             align: "JUSTIFY".to_string(),
             ..ParaPr::default()
         }];
-        // 둘째 줄은 "C"만 담아 첫 줄이 마지막 줄이 아니게 한다.
         let second = if field { 6 } else { 5 };
         doc.sections[0].paragraphs[0].line_segs = vec![line(0, 0.0), line(second, 1600.0)];
         let chars = placed_chars(&doc);
@@ -811,7 +778,6 @@ fn justified_spaces_after_a_field_start_stretch_like_inner_spaces() {
     };
     let (plain, plain_gap) = first_a(false);
     let (after_field, field_gap) = first_a(true);
-    // 줄 앞 빈칸이 사이 빈칸과 남는 폭을 반씩 나눠 가지므로, 첫 글자가 밀린 만큼 사이가 준다.
     assert!(
         field_gap < plain_gap - 1.0,
         "gap {plain_gap} -> {field_gap}"
@@ -824,7 +790,6 @@ fn justified_spaces_after_a_field_start_stretch_like_inner_spaces() {
 
 #[test]
 fn centred_and_right_lines_leave_out_the_last_glyph_spacing() {
-    // 자간 -20%·+33%인 가운데 줄은 끝 글자의 자간을 뺀 폭으로 맞춘다.
     let start = |align: &str, spacing: f64| {
         let mut doc = one_line(spacing, vec![RunItem::Text("AH".to_string())]);
         doc.para_prs = vec![ParaPr {
@@ -838,7 +803,6 @@ fn centred_and_right_lines_leave_out_the_last_glyph_spacing() {
     for (align, share) in [("CENTER", 0.5), ("RIGHT", 1.0)] {
         let (plain, _) = start(align, 0.0);
         let (spaced, a) = start(align, -20.0);
-        // 줄 폭은 A만 자간만큼 줄어든다: A의 원래 폭은 a / 0.8, 줄어든 폭은 그 20%.
         let expected = share * 0.2 * a / 0.8;
         let shift = spaced - plain;
         assert!(
@@ -850,7 +814,6 @@ fn centred_and_right_lines_leave_out_the_last_glyph_spacing() {
 
 #[test]
 fn latin_bullet_heads_take_half_an_em_whatever_the_glyph_width() {
-    // '-' 글머리표 + 본문과의 간격 50%는 글꼴·자간과 상관없이 한 글자(1em) 뒤에서 본문을 시작한다.
     for spacing in [0.0, -10.0] {
         let mut doc = one_line(spacing, vec![RunItem::Text("AH".to_string())]);
         doc.bullets = vec![Bullet {
@@ -878,9 +841,6 @@ fn latin_bullet_heads_take_half_an_em_whatever_the_glyph_width() {
 
 #[test]
 fn overflowing_lines_shrink_spaces_to_four_fifths_then_letter_spacing() {
-    // 넘치는 줄은 빈칸을 80%까지 줄이고 나머지는 글자마다 같은 폭씩 뺀다.
-    // 문단 끝 줄이 아니면 줄 앞 빈칸은 '한 줄로 입력(SQUEEZE)' 문단에서만 줄어든다.
-    // 문단 끝 줄은 빈칸만으로 모자라면 앞 빈칸도 줄어든다.
     let place_at = |line_wrap: &str, last: bool| {
         let text = if last { " AB CD" } else { " AB CD EF" };
         let mut doc = one_line(0.0, vec![RunItem::Text(text.to_string())]);
@@ -932,14 +892,11 @@ fn overflowing_lines_shrink_spaces_to_four_fifths_then_letter_spacing() {
         (break_a - squeeze_a - 1.0).abs() < 0.01,
         "leading space: {break_a} vs {squeeze_a}"
     );
-    // 남은 0.78pt(SQUEEZE)·1.78pt(BREAK)를 글자마다 같은 폭씩 뺀다. 마지막 글자 뒤 자간은
-    // 줄 폭에 들지 않으므로 마지막 글자를 뺀 셋으로 나눈다.
     let letter_cut = |a: f32, b: f32| 1366.0 / 2048.0 * 10.0 - (b - a);
     assert!((letter_cut(squeeze_a, squeeze_b) - 0.78 / 3.0).abs() < 0.01);
     assert!((letter_cut(break_a, break_b) - 1.78 / 3.0).abs() < 0.01);
 }
 
-/// 양쪽 정렬은 고정폭 빈칸을 늘리지 않고 남는 폭을 보통 빈칸에만 나눈다.
 #[test]
 fn justify_leaves_fixed_width_spaces_alone() {
     let gaps = |align: &str| {
@@ -959,7 +916,6 @@ fn justify_leaves_fixed_width_spaces_alone() {
             align: align.to_string(),
             ..ParaPr::default()
         }];
-        // 둘째 줄은 "D"만 담아 첫 줄이 마지막 줄이 아니게 한다.
         doc.sections[0].paragraphs[0].line_segs = vec![line(0, 0.0), line(6, 1600.0)];
         let chars = placed_chars(&doc);
         let x = |ch: char| chars.iter().find(|(c, _)| *c == ch).unwrap().1;
@@ -971,7 +927,6 @@ fn justify_leaves_fixed_width_spaces_alone() {
     assert!(plain > plain_left + 1.0, "{plain_left} -> {plain}");
 }
 
-/// 저장된 한 줄(폭 `horzsize` HWPUNIT)에 `font`로 적은 글자 30개를 그린 첫 글자 묶음.
 fn stored_line_run(font: &str, horzsize: f64) -> ttoryeot::scene::GlyphRun {
     let mut doc = one_line(
         0.0,
@@ -1005,7 +960,6 @@ fn stored_line_run(font: &str, horzsize: f64) -> ttoryeot::scene::GlyphRun {
 
 #[test]
 fn substituted_font_is_narrowed_to_the_stored_line_instead_of_overlapping() {
-    // 문서 글꼴이 없어 더 넓은 대체 글꼴로 그리면 저장된 줄이 크게 넘친다. 글자를 가로로 줄여 맞추고 겹치지 않게 한다.
     let run = stored_line_run("Missing Narrow Font", 10000.0);
     let wide = stored_line_run("Missing Narrow Font", 60000.0);
     assert!(run.scale_x < 0.7, "scale_x {}", run.scale_x);
@@ -1013,7 +967,6 @@ fn substituted_font_is_narrowed_to_the_stored_line_instead_of_overlapping() {
     let steps = |run: &ttoryeot::scene::GlyphRun| -> Vec<f32> {
         run.glyphs.windows(2).map(|w| w[1].1 - w[0].1).collect()
     };
-    // 글자 간격이 글자 폭과 같은 비율로 줄었으면 글자끼리 겹치지 않는다(자간으로 뺐다면 좁은 글자가 겹친다).
     for (narrowed, natural) in steps(&run).iter().zip(steps(&wide)) {
         assert!(
             (narrowed - natural * run.scale_x).abs() < 0.01,
@@ -1027,15 +980,25 @@ fn substituted_font_is_narrowed_to_the_stored_line_instead_of_overlapping() {
 
 #[test]
 fn installed_font_keeps_hancom_letter_spacing_squeeze() {
-    // 문서 글꼴이 있으면 한/글처럼 글자 모양은 그대로 두고 빈칸·자간에서 뺀다.
     let run = stored_line_run("Liberation Sans", 15000.0);
     assert_eq!(run.scale_x, 1.0);
 }
 
 #[test]
+fn missing_font_with_a_width_profile_is_placed_at_the_original_widths() {
+    let profile = ttoryeot::profile::Profiles::builtin()
+        .find("강원교육새음 Medium")
+        .expect("profile");
+    let run = stored_line_run("강원교육새음 Medium", 60000.0);
+    let steps: Vec<f32> = run.glyphs.windows(2).map(|w| w[1].1 - w[0].1).collect();
+    for (step, ch) in steps.iter().zip("ABCDEFGHIJ".chars()) {
+        let expected = profile.advance(ch).expect("latin width") * 10.0;
+        assert!((step - expected).abs() < 0.05, "{ch}: {step} vs {expected}");
+    }
+}
+
+#[test]
 fn stored_paragraph_after_a_reflowed_one_starts_below_it() {
-    // 글자 수를 바꿔 줄 배치를 지운 문단은 글자 폭으로 여러 줄이 된다. 뒤 문단의 저장된 자리는 옛 한 줄을
-    // 기준으로 하므로 그대로 쓰면 겹친다. 뒤 문단은 앞 문단의 실제 아래에서 시작해야 한다.
     let line = |vertpos: f64| LineSeg {
         textpos: 0,
         vertpos,
@@ -1070,6 +1033,5 @@ fn stored_paragraph_after_a_reflowed_one_starts_below_it() {
     assert!(first.len() >= 3, "reflowed lines {first:?}");
     let last_a = first.iter().copied().fold(f32::MIN, f32::max);
     let b = second[0];
-    // 한 줄 높이(10pt) + 줄 간격(6pt) 아래에 온다.
     assert!((b - last_a - 16.0).abs() < 0.5, "A ends {last_a}, B at {b}");
 }

@@ -27,19 +27,40 @@ fallback-serif	한컴바탕	-
 fallback-serif	바탕	-
 # Noto는 한컴 글꼴이 없는 앱이 함께 싣는 글꼴이다. 맨 뒤에 두어 설치된 한컴 글꼴을 이기지 않는다.
 fallback-serif	Noto Serif KR	-
+fallback-serif	Noto Serif CJK KR	-
+fallback-serif	NanumMyeongjo	-
+fallback-serif	AppleMyungjo	-
+fallback-serif	Liberation Serif	-
 fallback-gungseo	궁서	-
 fallback-gungseo	함초롬바탕	-
 fallback-gungseo	Noto Serif KR	-
+fallback-gungseo	Noto Serif CJK KR	-
+fallback-gungseo	AppleMyungjo	-
 fallback-gothic	함초롬돋움	-
 fallback-gothic	HCR Dotum	-
 fallback-gothic	한컴돋움	-
 fallback-gothic	맑은 고딕	-
 fallback-gothic	돋움	-
 fallback-gothic	Noto Sans KR	-
+fallback-gothic	Noto Sans CJK KR	-
+fallback-gothic	NanumGothic	-
+fallback-gothic	Apple SD Gothic Neo	-
+fallback-gothic	Liberation Sans	-
+# fallback-hand: 폭 표가 손글씨로 적은 글꼴(강원교육새음 따위)을 그릴 모양. 없으면 고딕 사슬로 간다.
+fallback-hand	Ttoryeot Hand	-
+fallback-hand	Nanum Pen	-
+fallback-hand	Gaegu	-
+fallback-hand	Hi Melody	-
+fallback-hand	Gamja Flower	-
+fallback-hand	Nanum Brush Script	-
 fallback-glyph	함초롬돋움	-
 fallback-glyph	함초롬바탕	-
 fallback-glyph	맑은 고딕	-
 fallback-glyph	바탕	-
+fallback-glyph	Noto Sans KR	-
+fallback-glyph	Noto Sans CJK KR	-
+fallback-glyph	Apple SD Gothic Neo	-
+fallback-glyph	Liberation Sans	-
 fallback-glyph	Segoe UI Symbol	-
 fallback-glyph	Cambria Math	-
 fallback-glyph	Segoe UI Emoji	-

@@ -1,11 +1,3 @@
-//! 문서 하나를 여러 번 읽어 단계별 시간(ms)과 메모리를 JSON 한 줄씩 찍는다.
-//!
-//! phases <문서> <글꼴> <회차> [pdf 출력]
-//! - 글꼴이 `files:a.ttf:b.ttc`처럼 `files:`로 시작하면 FFI `ttoryeot_render`처럼 회차마다 새
-//!   `FontBook`에 그 파일들만 `add_bytes`로 넣는다(읽기 시간 포함). 아니면 폴더들을 한 번 색인한다.
-//! - 메모리는 phys_footprint(iOS가 앱을 끊는 기준)를 단계마다 잰다.
-//! - `PHASES_FACES=1`이면 마지막 회차에서 글자에 쓴 글꼴 파일 이름과 그림 그리기 수(서로 다른 그림 수)를 찍는다.
-
 use std::time::Instant;
 
 use ttoryeot::fonts::FontBook;
@@ -14,13 +6,11 @@ fn ms(started: Instant) -> f64 {
     (started.elapsed().as_secs_f64() * 1e6).round() / 1e3
 }
 
-/// (지금 phys_footprint, 프로세스 일생 최대 phys_footprint) MB. macOS 밖에서는 -1이다.
 #[cfg(not(target_os = "macos"))]
 fn footprint() -> (f64, f64) {
     (-1.0, -1.0)
 }
 
-/// (지금 phys_footprint, 프로세스 일생 최대 phys_footprint) MB.
 #[cfg(target_os = "macos")]
 fn footprint() -> (f64, f64) {
     let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();

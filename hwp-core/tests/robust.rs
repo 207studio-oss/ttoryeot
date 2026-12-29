@@ -311,7 +311,7 @@ fn hwpx_manifest_encryption_elements_are_detected_at_any_depth() {
             assert!(
                 matches!(
                     hwp_core::parse(&bytes, &Default::default()),
-                    Err(hwp_core::Fatal::UnsupportedEncryptionDetail(detail))
+                    Err(hwp_core::Fatal::UnsupportedEncryption(detail))
                         if detail.contains("unsupported encryption scheme")
                 ),
                 "depth {depth}, {content}"
@@ -323,7 +323,7 @@ fn hwpx_manifest_encryption_elements_are_detected_at_any_depth() {
 fn hwp5_bytes(section: &[u8]) -> Vec<u8> {
     let mut header = vec![0u8; 40];
     header[..17].copy_from_slice(b"HWP Document File");
-    header[32..36].copy_from_slice(&[5, 0, 5, 0]);
+    header[32..36].copy_from_slice(&[0, 5, 0, 5]);
     let mut doc_info = support::rec::document_properties(1);
     doc_info.extend(support::rec::record(17, 0, &[]));
     support::cfbw::build(&[
@@ -485,7 +485,7 @@ fn long_lone_surrogate_run_has_bounded_warnings() {
     section.extend(support::rec::record(67, 1, &text));
     let mut header = vec![0; 40];
     header[..17].copy_from_slice(b"HWP Document File");
-    header[32..36].copy_from_slice(&[5, 0, 5, 0]);
+    header[32..36].copy_from_slice(&[0, 5, 0, 5]);
     let bytes = support::cfbw::build(&[
         ("FileHeader".to_string(), header),
         ("DocInfo".to_string(), support::rec::document_properties(1)),

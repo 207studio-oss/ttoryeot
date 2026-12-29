@@ -1,10 +1,7 @@
-//! 여러 단 구역의 단 구분선.
-
 use hwp_core::{ColumnDef, Document, LineSeg, Paragraph, Pos, Run, RunItem, Section, Shape};
 use ttoryeot::fonts::FontBook;
 use ttoryeot::scene::{Item, PathOp, Stroke};
 
-/// 기본 쪽(A4, 왼쪽 여백 85.04pt, 본문 위 99.2pt)에 2단, 단 사이 28.34pt. 첫 단에 두 줄, 둘째 단에 한 줄.
 fn two_columns(line_type: &str) -> Document {
     let line = |vertpos: f64| LineSeg {
         vertpos,
@@ -40,7 +37,6 @@ fn two_columns(line_type: &str) -> Document {
     }
 }
 
-/// 첫 쪽에서 세로로 20pt 넘게 그은 선: (x, 위, 아래, 선).
 fn vertical_lines(doc: &Document) -> Vec<(f32, f32, f32, Stroke)> {
     let pages = ttoryeot::render(doc, &mut FontBook::scan(&[]));
     pages[0]
@@ -64,7 +60,6 @@ fn dotted_column_line_runs_down_the_gap_centre_as_hancom_dashes() {
     assert_eq!(lines.len(), 1);
     let (x, top, bottom, stroke) = &lines[0];
     assert!((x - 297.64).abs() < 0.01, "x {x}");
-    // 첫 단의 첫 줄 위에서 둘째 줄 아래까지.
     assert!((top - 99.2).abs() < 0.01, "top {top}");
     assert!((bottom - 125.2).abs() < 0.01, "bottom {bottom}");
     assert!(
@@ -72,7 +67,6 @@ fn dotted_column_line_runs_down_the_gap_centre_as_hancom_dashes() {
         "width {}",
         stroke.width
     );
-    // 0.2mm는 1/600인치 격자 5칸이고, 한/글 PDF는 켜짐 7칸·꺼짐 11칸으로 긋는다.
     let unit = 72.0 / 600.0;
     assert_eq!(stroke.dash, vec![7.0 * unit, 11.0 * unit]);
 }

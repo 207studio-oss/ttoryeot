@@ -2,7 +2,9 @@ use super::record::{self, Flags};
 use super::{Renderer, mm, object_pos, pt};
 use crate::components::Kind;
 use crate::scene::{self, ImageData, Item, PathOp, Rect};
-use hwp_model::{Border, BorderFill, Caption, ImageFill, Picture, RunItem, Section, Shape};
+use hwp_model::{
+    Border, BorderFill, Caption, ImageFill, Paragraph, Picture, RunItem, Section, Shape,
+};
 use std::sync::Arc;
 
 struct Rail {
@@ -14,9 +16,9 @@ struct Rail {
 pub(crate) const DEVICE_UNIT: f32 = 72.0 / 600.0;
 
 fn hancom_dash(width: f32) -> Vec<f32> {
-    let units = (width / DEVICE_UNIT).round().max(1.0) as u32;
-    [units * 7 / 5, units * 11 / 5]
-        .map(|count| count as f32 * DEVICE_UNIT)
+    let units = (width / DEVICE_UNIT).round().max(1.0);
+    [units * 7.0 / 5.0, units * 11.0 / 5.0]
+        .map(|count| count.floor() * DEVICE_UNIT)
         .to_vec()
 }
 
@@ -331,6 +333,10 @@ impl<'a> Renderer<'a> {
             }
             RunItem::Picture(picture) => (pt(picture.width), pt(picture.height)),
             RunItem::Shape(shape) => {
+                let key = (std::ptr::from_ref(shape) as usize, self.cell_squeeze);
+                if let Some(size) = self.shape_sizes.get(&key) {
+                    return *size;
+                }
                 let mut height = shape.height;
                 if shape
                     .paragraphs
@@ -339,35 +345,21 @@ impl<'a> Renderer<'a> {
                 {
                     let margins = &shape.text_margins;
                     let width = shape.width - margins.left - margins.right;
-                    let content = self.shape_text_height(shape, width);
+                    let content = self.content_height(&shape.paragraphs, width);
                     height = height.max(content + margins.top + margins.bottom);
                 }
-                (pt(shape.width), pt(height))
+                let size = (pt(shape.width), pt(height));
+                self.shape_sizes.insert(key, size);
+                size
             }
             _ => (0.0, 0.0),
         }
     }
 
-    fn shape_text_height(&mut self, shape: &'a Shape, width: f64) -> f64 {
-        let mut content = 0.0f64;
-        let mut next_top = 0.0f64;
-        for para in &shape.paragraphs {
-            let flowed;
-            let segs = if para.line_segs.is_empty() {
-                let pp = self.para_pr(para.para_pr_id);
-                flowed = self.flow_segs(para, width, next_top + pp.prev);
-                if let Some(last) = flowed.last() {
-                    next_top = last.vertpos + last.vertsize + last.spacing + pp.next;
-                }
-                &flowed
-            } else {
-                &para.line_segs
-            };
-            for seg in segs {
-                content = content.max(seg.vertpos + seg.vertsize);
-            }
-        }
-        content
+    fn content_height(&mut self, paragraphs: &'a [Paragraph], width: f64) -> f64 {
+        self.measure_block(paragraphs, width, &[])
+            .bottom()
+            .map_or(0.0, |bottom| bottom.max(0.0))
     }
 
     pub(crate) fn inline_equation_top(
@@ -380,11 +372,7 @@ impl<'a> Renderer<'a> {
             return None;
         };
         let equation = shape.equation.as_ref()?;
-        let fraction = if equation.baseline > 0.0 && equation.baseline <= 100.0 {
-            equation.baseline as f32 / 100.0
-        } else {
-            0.85
-        };
+        let fraction = crate::equation::baseline_fraction(equation);
         Some(baseline - height * fraction)
     }
 
@@ -416,18 +404,7 @@ impl<'a> Renderer<'a> {
     }
 
     fn caption_height(&mut self, caption: &'a Caption, width: f32) -> f32 {
-        let mut bottom = 0.0;
-        for para in &caption.paragraphs {
-            let segs = if para.line_segs.is_empty() {
-                self.flow_segs(para, f64::from(width) * 100.0, bottom)
-            } else {
-                para.line_segs.clone()
-            };
-            if let Some(last) = segs.last() {
-                bottom = last.vertpos + last.vertsize;
-            }
-        }
-        pt(bottom)
+        pt(self.content_height(&caption.paragraphs, f64::from(width) * 100.0))
     }
 
     pub(crate) fn draw_caption(&mut self, item: &'a RunItem, rect: Rect, section: &'a Section) {
@@ -445,11 +422,9 @@ impl<'a> Renderer<'a> {
             }
             _ => ((rect.x, rect.bottom() + gap), rect.width),
         };
-        let mut last_vert = -1.0;
         self.rec.begin(Kind::Caption, "캡션", "", Flags::default());
-        for para in &caption.paragraphs {
-            self.layout_paragraph(para, origin, width, section, false, &mut last_vert, None);
-        }
+        let block = self.measure_block(&caption.paragraphs, f64::from(width) * 100.0, &[]);
+        self.draw_block(&caption.paragraphs, &block, origin, width, section);
         self.rec.end();
     }
 
@@ -740,8 +715,9 @@ impl<'a> Renderer<'a> {
         if !shape.paragraphs.is_empty() {
             let margins = &shape.text_margins;
             let inner = rect.height - pt(margins.top + margins.bottom);
-            let width = f64::from(rect.width - pt(margins.left + margins.right)) * 100.0;
-            let content = self.shape_text_height(shape, width);
+            let avail = rect.width - pt(margins.left + margins.right);
+            let block = self.measure_block(&shape.paragraphs, f64::from(avail) * 100.0, &[]);
+            let content = block.bottom().map_or(0.0, |bottom| bottom.max(0.0));
             let dy = match shape.text_vert_align.as_str() {
                 "CENTER" => ((inner - pt(content)) / 2.0).max(0.0),
                 "BOTTOM" => (inner - pt(content)).max(0.0),
@@ -751,11 +727,7 @@ impl<'a> Renderer<'a> {
             let saved = self.text_clip_bottom;
             let limit = rect.bottom() - pt(margins.bottom);
             self.text_clip_bottom = Some(saved.map_or(limit, |saved| saved.min(limit)));
-            let avail = rect.width - pt(margins.left + margins.right);
-            let mut last_vert = -1.0;
-            for para in &shape.paragraphs {
-                self.layout_paragraph(para, origin, avail, section, false, &mut last_vert, None);
-            }
+            self.draw_block(&shape.paragraphs, &block, origin, avail, section);
             self.text_clip_bottom = saved;
         }
     }
@@ -905,6 +877,14 @@ mod tests {
                 vec![low, high],
                 "{width}mm"
             );
+        }
+    }
+
+    #[test]
+    fn huge_border_width_dashes_without_overflow() {
+        for width in [1.0e12, f32::MAX] {
+            let dash = hancom_dash(width);
+            assert!(dash[0] > 0.0 && dash[0] <= dash[1], "{width}: {dash:?}");
         }
     }
 

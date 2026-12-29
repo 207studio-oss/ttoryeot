@@ -9,14 +9,21 @@ failed=0
 fresh() {
     rm -rf "$work/tree"
     mkdir "$work/tree"
-    (cd "$repo" && tar -cf - --exclude ./target --exclude ./dist --exclude ./.git .) | tar -xf - -C "$work/tree"
+    (cd "$repo" && tar -cf - --exclude target --exclude ./dist --exclude ./.git --exclude=node_modules .) | tar -xf - -C "$work/tree"
 }
 
 fake_module() {
     rm -rf "${work:?}/tree/$1"
     mkdir -p "$work/tree/$1/src"
-    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n%s\n' "$1" "${2:-}" > "$work/tree/$1/Cargo.toml"
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\nlicense = "AGPL-3.0-only"\n\n[dependencies]\n%s\n' "$1" "${2:-}" > "$work/tree/$1/Cargo.toml"
     : > "$work/tree/$1/src/lib.rs"
+}
+
+fake_commercial() {
+    rm -rf "${work:?}/tree/$1"
+    mkdir -p "$work/tree/$1/src"
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\nlicense-file = "../COMMERCIAL-LICENSE.md"\npublish = false\n\n[dependencies]\n%s\n' "$1" "${2:-}" > "$work/tree/$1/Cargo.toml"
+    printf '#![forbid(unsafe_code)]\n' > "$work/tree/$1/src/lib.rs"
 }
 
 expect_clean() {
@@ -52,14 +59,6 @@ P
 }
 
 expect_clean
-
-fresh
-toml_after_dependencies "$work/tree/hwp-hwpx/Cargo.toml" 'hwp-hwp5.workspace = true'
-expect_violation '형식별 파서끼리 의존' '허용되지 않은 엔진 의존.*hwp-hwp5'
-
-fresh
-toml_after_dependencies "$work/tree/ttoryeot-equation/Cargo.toml" 'hwp-core.workspace = true'
-expect_violation '수식 엔진이 파서에 의존' '허용되지 않은 엔진 의존.*ttoryeot-hwp-core'
 
 fresh
 fake_module ttoryeot-fake-a
@@ -134,8 +133,87 @@ fake_module ttoryeot-fake-a
 fake_module ttoryeot-fake-b 'ttoryeot-fake-a = { path = "../ttoryeot-fake-a" }'
 expect_violation '새 모듈도 플랫폼 모듈끼리 의존하지 못함' '플랫폼 모듈끼리'
 
+if [ -d "$repo/ttoryeot-desktop/core" ]; then
+    fresh
+    fake_module ttoryeot-fake-a 'ttoryeot-desktop-core = { path = "../ttoryeot-desktop/core" }'
+    expect_violation '다른 모듈이 데스크톱 내부에 의존' '플랫폼 모듈끼리'
+
+    fresh
+    toml_after_dependencies "$work/tree/hwp-model/Cargo.toml" 'ttoryeot-desktop-core = { path = "../ttoryeot-desktop/core" }'
+    expect_violation '문서 모델이 데스크톱 내부에 의존' '플랫폼 모듈에 의존'
+fi
+
 fresh
 fake_module ttoryeot-alloc 'ttoryeot = { path = "../ttoryeot" }'
 expect_violation '공용 크레이트가 엔진에 의존' '공용 크레이트'
+
+extract='ttoryeot-extract = { path = "../ttoryeot-extract" }'
+license='ttoryeot-license = { path = "../ttoryeot-license" }'
+
+fresh
+fake_commercial ttoryeot-extract
+fake_module ttoryeot-fake-a "$extract"
+expect_violation 'OSS 플랫폼의 상용 의존' 'OSS 크레이트는 상용'
+
+fresh
+fake_commercial ttoryeot-extract
+toml_after_dependencies "$work/tree/ttoryeot/Cargo.toml" "$extract"
+expect_violation '엔진의 상용 의존' 'OSS 크레이트는 상용'
+
+fresh
+fake_commercial ttoryeot-extract
+fake_module ttoryeot-fake-a 'x = { package = "ttoryeot-extract", path = "../ttoryeot-extract" }'
+expect_violation '이름을 바꾼 상용 의존' 'OSS 크레이트는 상용'
+
+fresh
+fake_commercial ttoryeot-extract
+fake_module ttoryeot-fake-a
+printf '\n[dev-dependencies]\n%s\n' "$extract" >> "$work/tree/ttoryeot-fake-a/Cargo.toml"
+expect_violation '개발 단계의 상용 의존' 'OSS 크레이트는 상용'
+
+fresh
+fake_commercial ttoryeot-license
+fake_commercial ttoryeot-extract "$license"
+expect_violation '상용 모듈 간 무단 의존' '무단 의존'
+
+fresh
+fake_commercial ttoryeot-license "$extract"
+fake_commercial ttoryeot-extract "$license"
+expect_violation '상용 모듈 순환' '순환 의존'
+
+fresh
+fake_module ttoryeot-fake-a
+fake_commercial ttoryeot-extract 'ttoryeot-fake-a = { path = "../ttoryeot-fake-a" }'
+expect_violation '상용 모듈의 플랫폼 의존' '상용 크레이트는 플랫폼'
+
+fresh
+fake_commercial ttoryeot-fake-c
+expect_violation '상용 모듈 미등록' '등록되지 않은 상용'
+
+fresh
+fake_commercial ttoryeot-extract
+sed -i.bak '/^publish = false/d' "$work/tree/ttoryeot-extract/Cargo.toml"
+expect_violation '게시 가능한 상용 크레이트' 'publish = false'
+
+fresh
+fake_module ttoryeot-fake-a
+sed -i.bak '/^license = /d' "$work/tree/ttoryeot-fake-a/Cargo.toml"
+expect_violation 'OSS 라이선스 누락' 'OSS 라이선스가 아니다'
+
+fresh
+printf '\n// ../ttoryeot-capi/include\n' >> "$work/tree/hwp-core/src/lib.rs"
+expect_violation 'OSS 파일의 상용 경로' '상용 참조'
+
+fresh
+fake_commercial ttoryeot-extract
+sed -i.bak '/^\[workspace.dependencies\]/a\
+ttoryeot-extract = { path = "ttoryeot-extract" }
+' "$work/tree/Cargo.toml"
+expect_violation '루트 상용 선언' '루트 Cargo.toml'
+
+fresh
+fake_commercial ttoryeot-extract
+printf '\npub fn read() -> Option<String> { std::env::var("X").ok() }\n' >> "$work/tree/ttoryeot-extract/src/lib.rs"
+expect_violation '상용 라이브러리의 환경 변수' '환경 변수'
 
 exit "$failed"

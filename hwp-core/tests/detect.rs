@@ -37,7 +37,7 @@ fn unsupported_formats_are_specific_fatals() {
     );
     assert_eq!(
         parse(b"<?xml version=\"1.0\"?><HWPML/>", &options),
-        Err(Fatal::HwpmlUnsupported)
+        Err(Fatal::NoReadableSection)
     );
     assert_eq!(parse(b"PK\x03\x04rest", &options), Err(Fatal::NotHwp));
 }

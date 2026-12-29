@@ -1,5 +1,9 @@
+#[path = "support/mod.rs"]
+mod support;
+
 use hwp_core::probe::{shape_fill_distribution, ShapeFillDistribution};
 use hwp_core::*;
+use support::zipw::{self, Entry};
 
 fn paragraphs(item: RunItem) -> Vec<Paragraph> {
     vec![Paragraph {
@@ -91,7 +95,11 @@ fn fill_distribution_visits_every_shape_location_and_combined_fills() {
                 ..Paragraph::default()
             }],
             header: nested.clone(),
-            footer: nested,
+            footer: nested.clone(),
+            master_pages: vec![MasterPage {
+                applies: "BOTH".into(),
+                paragraphs: nested,
+            }],
             ..Section::default()
         }],
         ..Document::default()
@@ -99,11 +107,38 @@ fn fill_distribution_visits_every_shape_location_and_combined_fills() {
     assert_eq!(
         shape_fill_distribution(&document),
         ShapeFillDistribution {
-            shapes: 13,
-            solid: 12,
-            gradient: 12,
-            image: 12,
+            shapes: 12,
+            solid: 11,
+            gradient: 11,
+            image: 11,
             unfilled: 1,
         }
     );
+}
+
+#[test]
+fn parsed_header_rectangle_is_counted_once() {
+    let section = r#"<hs:sec xmlns:hs="urn:hs" xmlns:hp="urn:hp"><hp:p><hp:run><hp:ctrl><hp:header applyPageType="BOTH"><hp:subList><hp:p><hp:run><hp:rect/></hp:run></hp:p></hp:subList></hp:header></hp:ctrl></hp:run></hp:p></hs:sec>"#;
+    let entry = |name, data| Entry {
+        name,
+        data,
+        deflate: true,
+    };
+    let bytes = zipw::build(&[
+        entry("mimetype", b"application/hwp+zip".as_slice()),
+        entry(
+            "Contents/header.xml",
+            br#"<hh:head xmlns:hh="urn:hh" secCnt="1"/>"#,
+        ),
+        entry("Contents/section0.xml", section.as_bytes()),
+        entry(
+            "Contents/content.hpf",
+            br#"<opf:package xmlns:opf="http://www.idpf.org/2007/opf/"><opf:manifest><opf:item id="section0" href="Contents/section0.xml"/></opf:manifest></opf:package>"#,
+        ),
+    ]);
+    let document = parse(&bytes, &ParseOptions::default())
+        .expect("parse hwpx header shape")
+        .document;
+    assert_eq!(document.sections[0].header.len(), 1);
+    assert_eq!(shape_fill_distribution(&document).shapes, 1);
 }
