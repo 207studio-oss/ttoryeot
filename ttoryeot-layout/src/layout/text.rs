@@ -1,12 +1,61 @@
-use super::object::DEVICE_UNIT;
+use super::object::Edge;
+use super::object::{DEVICE_UNIT, multi_rail};
 use super::{Renderer, object_pos, pt};
 use crate::fonts::{FaceId, GlyphInfo};
-use crate::profile::Profiles;
+use crate::profile::{Profile, Profiles};
 use crate::scene::{self, GlyphRun, Item, PathOp};
 use hwp_model::{
-    CharPr, Compose, FIXED_SPACE, FontFace, LineSeg, NO_BREAK_SPACE, Note, ParaPr, Paragraph,
-    RunItem, TabPr,
+    Border, CharPr, Compose, FIXED_SPACE, FontFace, LineSeg, NO_BREAK_SPACE, Note, ParaPr,
+    Paragraph, RunItem, TabPr,
 };
+use std::collections::HashSet;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Lang {
+    Hangul,
+    Latin,
+    Hanja,
+    Japanese,
+    Other,
+    Symbol,
+    #[allow(dead_code)]
+    User,
+}
+
+impl Lang {
+    pub const COUNT: usize = 7;
+
+    pub fn of(ch: char) -> Self {
+        match u32::from(ch) {
+            0xAC00..=0xD7A3
+            | 0x1100..=0x11FF
+            | 0x3130..=0x318F
+            | 0xA960..=0xA97F
+            | 0xD7B0..=0xD7FF => Self::Hangul,
+            0x0020..=0x007E | 0x00A0..=0x024F | 0x2005 | 0x2007 => Self::Latin,
+            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x2E80..=0x2FDF => Self::Hanja,
+            0x3040..=0x30FF | 0x31F0..=0x31FF => Self::Japanese,
+            0x2000..=0x2BFF | 0x3000..=0x303F | 0xFF00..=0xFFEF => Self::Symbol,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        [
+            "hangul", "latin", "hanja", "japanese", "other", "symbol", "user",
+        ][self as usize]
+    }
+}
+
+const HAS_UNDERLINE: u8 = 1;
+const HAS_STRIKEOUT: u8 = 1 << 1;
+const HAS_TRACK: u8 = 1 << 2;
+const HAS_COMPOSE: u8 = 1 << 3;
+const HAS_TAB_LEADER: u8 = 1 << 4;
+const HAS_BG_SHADE: u8 = 1 << 5;
+const HAS_CHAR_BORDER: u8 = 1 << 6;
+const MULTI_RAIL_UNDERLINE_SCALE: f64 = 3.0;
 
 pub(crate) struct Atom<'a> {
     pub ch: char,
@@ -59,6 +108,7 @@ pub(crate) struct Style {
     pub face: Option<FaceId>,
     pub size: f32,
     pub ratio: f32,
+    pub ascii_scale: f32,
     pub bold_stroke: Option<f32>,
     pub italic: bool,
     pub ascent: f32,
@@ -66,14 +116,17 @@ pub(crate) struct Style {
     pub x_height: f32,
     pub hft: Option<usize>,
     pub substituted: bool,
-    pub profile: Option<usize>,
+    pub known_profile: bool,
+    pub profile: Option<&'static Profile>,
+    pub spacing_scale: f32,
+    pub dy: f32,
 }
 
 fn line_text(line: &Line<'_>) -> String {
     let mut text = String::new();
     for glyph in &line.glyphs {
         match glyph.kind {
-            Kind::Text | Kind::Space => text.push(glyph.ch),
+            Kind::Text | Kind::Space if !invisible(glyph.ch) => text.push(glyph.ch),
             Kind::Tab | Kind::FixedTab => text.push('\t'),
             _ => {}
         }
@@ -130,6 +183,31 @@ struct Glyph<'a> {
     source: Option<u32>,
 }
 
+impl Glyph<'_> {
+    fn flags(&self) -> u8 {
+        let cp = self.char_pr;
+        let leader = matches!(self.kind, Kind::Tab | Kind::FixedTab) && self.leader != "NONE";
+        [
+            (
+                cp.underline != "NONE" && !cp.underline.is_empty(),
+                HAS_UNDERLINE,
+            ),
+            (cp.strikeout, HAS_STRIKEOUT),
+            (self.track.is_some(), HAS_TRACK),
+            (self.compose.is_some(), HAS_COMPOSE),
+            (leader, HAS_TAB_LEADER),
+            (cp.shade_color.is_some(), HAS_BG_SHADE),
+            (
+                cp.border_fill_id_ref != 0 && self.kind != Kind::Object,
+                HAS_CHAR_BORDER,
+            ),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .fold(0, |flags, (_, flag)| flags | flag)
+    }
+}
+
 pub(crate) struct Placed<'a> {
     pub item: &'a RunItem,
     pub x: f32,
@@ -140,6 +218,7 @@ pub(crate) struct Line<'a> {
     pub width: f32,
     pub full_width: f32,
     last_spacing: f32,
+    flags: u8,
     pub objects: Vec<Placed<'a>>,
 }
 
@@ -185,10 +264,15 @@ impl Line<'_> {
             pen += glyph.advance;
         }
         self.full_width = pen;
-        let last = self
-            .glyphs
-            .iter()
-            .rposition(|glyph| !matches!(glyph.kind, Kind::Space | Kind::Tab));
+        let last = self.glyphs.iter().rposition(|glyph| match glyph.kind {
+            Kind::Space => false,
+            Kind::Tab => {
+                glyph.leader != "NONE"
+                    || (glyph.char_pr.underline != "NONE" && !glyph.char_pr.underline.is_empty())
+                    || glyph.char_pr.strikeout
+            }
+            _ => true,
+        });
         self.width = last.map_or(0.0, |index| {
             self.glyphs[index].x + self.glyphs[index].advance
         });
@@ -201,17 +285,55 @@ impl Line<'_> {
     }
 }
 
-pub fn lang_of(ch: char) -> &'static str {
-    match u32::from(ch) {
-        0xAC00..=0xD7A3 | 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xD7B0..=0xD7FF => {
-            "hangul"
-        }
-        0x0020..=0x007E | 0x00A0..=0x024F | 0x2005 | 0x2007 => "latin",
-        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x2E80..=0x2FDF => "hanja",
-        0x3040..=0x30FF | 0x31F0..=0x31FF => "japanese",
-        0x2000..=0x2BFF | 0x3000..=0x303F | 0xFF00..=0xFFEF => "symbol",
-        _ => "other",
+fn is_pua(ch: char) -> bool {
+    matches!(ch, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}')
+}
+
+fn fallback_chars(ch: char) -> &'static [char] {
+    match ch {
+        '\u{30FB}' | '\u{2027}' => &['·', '.'],
+        '\u{275A}' => &['│', '|'],
+        '\u{223C}' => &['~', '∼'],
+        '\u{2600}' => &['★', '*'],
+        '\u{2611}' => &['✓', '□', 'v'],
+        '\u{2610}' => &['□'],
+        '\u{2612}' => &['×', '□'],
+        '\u{F02D}' => &['−', '-'],
+        '\u{F046}' => &['☞', '→', '>'],
+        '\u{F06C}' => &['●', '•'],
+        '\u{F06D}' => &['○', '◦'],
+        '\u{F06E}' => &['■', '▪'],
+        '\u{F06F}' | '\u{F070}' | '\u{F071}' | '\u{F072}' => &['☐', '□', '▫'],
+        '\u{F073}' | '\u{F074}' | '\u{F075}' | '\u{F076}' => &['◆', '◇'],
+        '\u{F077}' | '\u{F0A8}' => &['◇', '◆'],
+        '\u{F09E}' => &['·', '•'],
+        '\u{F09F}' | '\u{F0B7}' => &['•', '·'],
+        '\u{F0A1}' => &['○', '◦'],
+        '\u{F0A4}' => &['◎', '○'],
+        '\u{F0A7}' => &['▪', '■'],
+        '\u{F0AB}' => &['★', '*'],
+        '\u{F0D7}' => &['×'],
+        '\u{F0D8}' => &['▶', '→', '>'],
+        '\u{F0FC}' => &['✓', 'v'],
+        '\u{F0FD}' => &['☒', '×', '□'],
+        '\u{F0FE}' => &['☑', '✓', '■'],
+        '\u{F02B1}' => &['①', '1'],
+        '\u{F02B2}' => &['②', '2'],
+        '\u{F02B3}' => &['③', '3'],
+        '\u{F02B4}' => &['④', '4'],
+        '\u{F02B5}' => &['⑤', '5'],
+        '\u{F02B6}' => &['⑥', '6'],
+        '\u{F02B7}' => &['⑦', '7'],
+        '\u{F02B8}' => &['⑧', '8'],
+        '\u{F02B9}' => &['⑨', '9'],
+        '\u{F02BA}' => &['⑩', '0'],
+        '\u{F0854}'..='\u{F085F}' => &['●', '•'],
+        _ => &[],
     }
+}
+
+pub fn lang_of(ch: char) -> &'static str {
+    Lang::of(ch).name()
 }
 
 fn no_line_start(ch: char) -> bool {
@@ -247,7 +369,7 @@ fn no_line_start(ch: char) -> bool {
 }
 
 fn wide(ch: char) -> bool {
-    matches!(lang_of(ch), "hangul" | "hanja" | "japanese")
+    matches!(Lang::of(ch), Lang::Hangul | Lang::Hanja | Lang::Japanese)
 }
 
 const SCRIPT_SCALE: f32 = 0.64;
@@ -268,7 +390,7 @@ fn is_field_start(id: &str) -> bool {
 
 const EXACT_TAB_SEGMENT: usize = 256;
 
-struct TabStops<'a> {
+pub(crate) struct TabStops<'a> {
     stops: Vec<(f32, &'a str, &'a str)>,
     interval: f32,
 }
@@ -339,7 +461,7 @@ impl AlignedTab<'_> {
 }
 
 struct RunningLine<'a> {
-    stops: TabStops<'a>,
+    stops: Arc<TabStops<'a>>,
     pen: f32,
     ink: f32,
     spacing: f32,
@@ -347,7 +469,7 @@ struct RunningLine<'a> {
 }
 
 impl<'a> RunningLine<'a> {
-    fn new(stops: TabStops<'a>) -> Self {
+    fn new(stops: Arc<TabStops<'a>>) -> Self {
         Self {
             stops,
             pen: 0.0,
@@ -426,7 +548,16 @@ pub(crate) struct Head<'a> {
 impl<'a> Renderer<'a> {
     pub(crate) fn atoms(&mut self, para: &'a Paragraph) -> Vec<Atom<'a>> {
         let wide = self.doc.wchar_positions;
-        let mut out: Vec<Atom<'a>> = Vec::new();
+        let expected = para
+            .runs
+            .iter()
+            .flat_map(|run| &run.items)
+            .map(|item| match item {
+                RunItem::Text(text) => text.len(),
+                _ => 8,
+            })
+            .sum();
+        let mut out: Vec<Atom<'a>> = Vec::with_capacity(expected);
         let mut source = 0u32;
         let pad = |out: &mut Vec<Atom<'a>>, width: usize, start: usize, char_pr: i32| {
             if wide {
@@ -581,10 +712,33 @@ impl<'a> Renderer<'a> {
             .unwrap_or_else(|| DEFAULT.get_or_init(|| FontFace::new("함초롬돋움".to_string())))
     }
 
-    pub(crate) fn style(&mut self, char_pr: i32, lang: &'static str, note_ref: bool) -> Style {
-        if let Some(style) = self.styles.get(&(char_pr, lang, note_ref)) {
-            return *style;
+    pub(crate) fn style(&mut self, char_pr: i32, lang: Lang, note_ref: bool) -> Style {
+        let key = (char_pr, lang, note_ref);
+        if let Some((held, style)) = self.last_style
+            && held == key
+        {
+            return style;
         }
+        let cached = self
+            .styles
+            .get(&(char_pr, note_ref))
+            .and_then(|langs| langs[lang as usize]);
+        let style = match cached {
+            Some(style) => style,
+            None => {
+                let style = self.resolve_style(char_pr, lang, note_ref);
+                self.styles
+                    .entry((char_pr, note_ref))
+                    .or_insert([None; Lang::COUNT])[lang as usize] = Some(style);
+                style
+            }
+        };
+        self.last_style = Some((key, style));
+        style
+    }
+
+    fn resolve_style(&mut self, char_pr: i32, lang: Lang, note_ref: bool) -> Style {
+        let lang = lang.name();
         let cp = self.char_pr(char_pr);
         let id = cp
             .font_ref
@@ -606,17 +760,55 @@ impl<'a> Renderer<'a> {
                 1.0
             };
         let ratio = (cp.ratio.get(lang).copied().unwrap_or(100.0) as f32 / 100.0).max(0.2);
-        let substituted = !self
-            .rules
-            .candidates(face, lang)
-            .iter()
-            .any(|name| self.fonts.find(name, cp.bold).is_some());
-        let profile = substituted
-            .then(|| self.rules.profile_for(face, lang))
+        let hft = (lang == "latin" && face.face_type == 2)
+            .then(|| self.fonts.hft_latin(&face.name, cp.bold, cp.italic))
             .flatten();
-        let bold = cp.bold || profile.is_some_and(|index| Profiles::builtin().get(index).bold());
-        let resolved = self.rules.resolve(self.fonts, face, lang, bold);
-        let mut metrics = resolved.map(|(id, _)| self.fonts.metrics(id));
+        let direct = self
+            .rules
+            .direct_match(self.fonts, face, lang, cp.bold, cp.italic);
+        let substituted = direct.is_none();
+        let (profile, known_profile) = if substituted {
+            if let Some(index) = self.rules.profile_for_style(face, lang, cp.bold, cp.italic) {
+                (Some(index), true)
+            } else if !self
+                .rules
+                .primary_fallback_installed(self.fonts, face, cp.bold, cp.italic)
+            {
+                (
+                    self.rules
+                        .fallback_profile_for_style(face, lang, cp.bold, cp.italic),
+                    false,
+                )
+            } else {
+                (None, false)
+            }
+        } else if lang == "latin" && face.face_type == 2 && hft.is_none() {
+            let p = Profiles::builtin().index_styled(&face.name, lang, cp.bold, cp.italic);
+            (p, p.is_some())
+        } else {
+            let (_, real_bold, real_italic) = direct.unwrap();
+            let missing_bold = cp.bold && !real_bold;
+            let missing_italic = cp.italic && !real_italic;
+            if missing_bold || missing_italic {
+                let p = self
+                    .rules
+                    .profile_for_style(face, lang, cp.bold, cp.italic)
+                    .filter(|&index| {
+                        let p = Profiles::builtin().get(index);
+                        (missing_bold && p.weight >= 600) || (missing_italic && p.italic)
+                    });
+                (p, p.is_some())
+            } else {
+                (None, false)
+            }
+        };
+        let bold = cp.bold
+            || (known_profile
+                && profile.is_some_and(|index| Profiles::builtin().get(index).bold()));
+        let resolved = self
+            .rules
+            .resolve_styled(self.fonts, face, lang, bold, cp.italic);
+        let mut metrics = resolved.map(|(id, _, _)| self.fonts.metrics(id));
         if let Some((ascent, descent, x_height)) =
             profile.and_then(|index| Profiles::builtin().get(index).vertical)
             && let Some(metrics) = metrics.as_mut()
@@ -625,23 +817,54 @@ impl<'a> Renderer<'a> {
             metrics.descent = descent;
             metrics.x_height = x_height;
         }
-        let style = Style {
-            face: resolved.map(|(id, _)| id),
+        let ascii_scale = if known_profile
+            && lang == "latin"
+            && let Some(index) = profile
+            && let Some(target_mean) = Profiles::builtin().get(index).ascii_mean()
+            && let Some((id, _, _)) = resolved
+            && let Some(fallback_mean) = self.fonts.ascii_mean(id)
+            && fallback_mean > 0.0
+            && target_mean < fallback_mean * 0.96
+        {
+            (((target_mean / fallback_mean).clamp(0.5, 1.0)) * 10000.0).round() / 10000.0
+        } else {
+            1.0
+        };
+        let full = (pt(cp.height) * relative / 100.0).max(1.0);
+        let base = full
+            * if cp.supscript || cp.sub_script {
+                SCRIPT_SCALE
+            } else {
+                1.0
+            };
+        let offset = cp.offset.get(lang).copied().unwrap_or(0.0) as f32 / 100.0 * size;
+        let dy = if note_ref {
+            -0.85 * (base - size) + offset
+        } else if cp.supscript {
+            -0.44 * full + offset
+        } else if cp.sub_script {
+            0.12 * full + offset
+        } else {
+            offset
+        };
+        Style {
+            face: resolved.map(|(id, _, _)| id),
             size,
             ratio,
-            bold_stroke: (bold && !resolved.is_some_and(|(_, bold)| bold)).then_some(size * 0.02),
-            italic: cp.italic,
+            ascii_scale,
+            bold_stroke: (bold && !resolved.is_some_and(|(_, is_bold, _)| is_bold))
+                .then_some(size * 0.02),
+            italic: cp.italic && !resolved.is_some_and(|(_, _, is_italic)| is_italic),
             ascent: metrics.map_or(0.85, |metrics| metrics.ascent) * size,
             descent: metrics.map_or(0.15, |metrics| metrics.descent) * size,
             x_height: metrics.map_or(0.5, |metrics| metrics.x_height) * size,
-            hft: (lang == "latin" && face.face_type == 2)
-                .then(|| self.fonts.hft_latin(&face.name, cp.bold, cp.italic))
-                .flatten(),
+            hft,
             substituted,
-            profile,
-        };
-        self.styles.insert((char_pr, lang, note_ref), style);
-        style
+            known_profile,
+            profile: profile.map(|index| Profiles::builtin().get(index)),
+            spacing_scale: 1.0 + cp.spacing.get(lang).copied().unwrap_or(0.0) as f32 / 100.0,
+            dy,
+        }
     }
 
     fn glyph_fallbacks(&mut self) -> Vec<FaceId> {
@@ -649,6 +872,7 @@ impl<'a> Renderer<'a> {
             return faces;
         }
         let rules = self.rules;
+        let mut seen = HashSet::new();
         let mut faces: Vec<_> = rules
             .fallback_glyph
             .iter()
@@ -656,19 +880,34 @@ impl<'a> Renderer<'a> {
             .chain(&rules.fallback_serif)
             .filter_map(|name| self.fonts.find(name, false).map(|(id, _)| id))
             .collect();
-        for id in self.fonts.embeddable_faces() {
-            if !faces.contains(&id) {
-                faces.push(id);
-            }
-        }
+        seen.extend(faces.iter().copied());
+        faces.extend(self.fonts.embeddable_faces().filter(|id| seen.insert(*id)));
         faces
     }
 
     fn glyph_for(&mut self, face: Option<FaceId>, ch: char) -> Option<(FaceId, GlyphInfo)> {
+        if let Some(found) = self.glyph_for_raw(face, ch) {
+            return Some(found);
+        }
+        for alt in fallback_chars(ch) {
+            if let Some(found) = self.glyph_for_raw(face, *alt) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn glyph_for_raw(&mut self, face: Option<FaceId>, ch: char) -> Option<(FaceId, GlyphInfo)> {
         if let Some(face) = face
             && let Some(info) = self.fonts.glyph(face, ch).filter(|info| info.glyph != 0)
         {
             return Some((face, info));
+        }
+        if is_pua(ch) {
+            return None;
+        }
+        if let Some(found) = self.fallback_glyphs.get(&(face, ch)) {
+            return *found;
         }
         let fallbacks = self.glyph_fallbacks();
         let found = fallbacks.iter().find_map(|&fallback| {
@@ -681,6 +920,7 @@ impl<'a> Renderer<'a> {
                 .map(|info| (fallback, info))
         });
         self.glyph_fallbacks = Some(fallbacks);
+        self.fallback_glyphs.insert((face, ch), found);
         found
     }
 
@@ -695,7 +935,9 @@ impl<'a> Renderer<'a> {
             .filter_map(|atom| self.glyph(atom, advances))
             .collect();
         self.place_tabs(&mut glyphs, tab_pr);
+        let flags = glyphs.iter().fold(0, |flags, glyph| flags | glyph.flags());
         let mut line = Line {
+            flags,
             glyphs,
             width: 0.0,
             full_width: 0.0,
@@ -768,23 +1010,11 @@ impl<'a> Renderer<'a> {
             return None;
         }
         let tab = fixed_tab.is_some() || atom.ch == '\t';
-        let lang = lang_of(if tab { LEADER_DOT } else { atom.ch });
+        let lang = Lang::of(if tab { LEADER_DOT } else { atom.ch });
         let style = self.style(atom.char_pr, lang, atom.note_ref);
         let size = style.size;
-        let spacing_scale = 1.0 + cp.spacing.get(lang).copied().unwrap_or(0.0) as f32 / 100.0;
-        let offset = cp.offset.get(lang).copied().unwrap_or(0.0) as f32 / 100.0 * size;
-        let dy = if atom.note_ref {
-            let base = self.style(atom.char_pr, lang, false).size;
-            -0.85 * (base - size) + offset
-        } else if cp.supscript {
-            let relative = cp.rel_sz.get(lang).copied().unwrap_or(100.0) as f32;
-            -0.44 * (pt(cp.height) * relative / 100.0).max(1.0) + offset
-        } else if cp.sub_script {
-            let relative = cp.rel_sz.get(lang).copied().unwrap_or(100.0) as f32;
-            0.12 * (pt(cp.height) * relative / 100.0).max(1.0) + offset
-        } else {
-            offset
-        };
+        let spacing_scale = style.spacing_scale;
+        let dy = style.dy;
         let styled = Glyph {
             size,
             scale_x: style.ratio,
@@ -817,17 +1047,54 @@ impl<'a> Renderer<'a> {
         }
         Some(match atom.ch {
             ' ' | '\u{3000}' | '\u{00A0}' | FIXED_SPACE | NO_BREAK_SPACE => {
+                let mut profiled = false;
                 let em = match atom.ch {
                     FIXED_SPACE => 0.25,
                     ' ' | NO_BREAK_SPACE if !cp.use_font_space => 0.5,
-                    NO_BREAK_SPACE => self
-                        .glyph_for(style.face, ' ')
-                        .map_or(0.5, |(_, info)| info.advance),
+                    ' ' | NO_BREAK_SPACE => {
+                        if let Some(w) = style
+                            .hft
+                            .and_then(|table| self.fonts.hft_advance(table, ' '))
+                        {
+                            profiled = true;
+                            w
+                        } else if let Some(w) =
+                            style.profile.and_then(|profile| profile.advance(' '))
+                        {
+                            profiled = true;
+                            w
+                        } else {
+                            self.glyph_for(style.face, ' ')
+                                .map_or(0.5, |(_, info)| info.advance)
+                        }
+                    }
+                    '\u{00A0}' => {
+                        if let Some(w) = style
+                            .profile
+                            .and_then(|p| p.advance('\u{00A0}').or_else(|| p.advance(' ')))
+                        {
+                            profiled = true;
+                            w
+                        } else {
+                            self.glyph_for(style.face, '\u{00A0}')
+                                .map_or(0.5, |(_, info)| info.advance)
+                        }
+                    }
+                    '\u{3000}' => {
+                        if let Some(w) = style
+                            .profile
+                            .and_then(|p| p.advance('\u{3000}').or_else(|| p.advance('漢')))
+                        {
+                            profiled = true;
+                            w
+                        } else {
+                            self.glyph_for(style.face, '\u{3000}')
+                                .map_or(1.0, |(_, info)| info.advance)
+                        }
+                    }
                     ch => self
                         .glyph_for(style.face, ch)
-                        .map_or(if ch == '\u{3000}' { 1.0 } else { 0.5 }, |(_, info)| {
-                            info.advance
-                        }),
+                        .map_or(0.5, |(_, info)| info.advance),
                 };
                 let spacing = if atom.ch == NO_BREAK_SPACE {
                     1.0
@@ -842,30 +1109,56 @@ impl<'a> Renderer<'a> {
                 Glyph {
                     kind: Kind::Space,
                     advance: em * size * style.ratio * spacing,
+                    substituted: style.substituted && !(style.known_profile && profiled),
                     ..styled
                 }
             }
             ch => {
-                let (face, glyph, em) = match self.glyph_for(style.face, ch) {
-                    Some((face, info)) => (Some(face), info.glyph, info.advance),
-                    None => (style.face, 0, 0.5),
+                let raw = if is_pua(ch) && style.substituted && !fallback_chars(ch).is_empty() {
+                    None
+                } else {
+                    self.glyph_for_raw(style.face, ch)
                 };
-                let em = style
-                    .hft
-                    .and_then(|table| self.fonts.hft_advance(table, ch))
-                    .unwrap_or(em);
-                let target = style
-                    .profile
-                    .and_then(|index| Profiles::builtin().get(index).advance(ch));
-                let pdf_character_spacing = target
-                    .filter(|_| ch.is_ascii())
-                    .map(|target| ((target - em) * size).max(0.0));
-                let (em, draw_scale) = match target {
-                    Some(target) if em > 0.0 && glyph != 0 && !ch.is_ascii() => {
-                        (target, ((target / em) * 200.0).round() / 200.0)
+                let (face, glyph, em, used_fallback_char) = match raw {
+                    Some((face, info)) => (Some(face), info.glyph, info.advance, false),
+                    None => {
+                        let mut found = None;
+                        for alt in fallback_chars(ch) {
+                            if let Some((face, info)) = self.glyph_for_raw(style.face, *alt) {
+                                found = Some((Some(face), info.glyph, info.advance, true));
+                                break;
+                            }
+                        }
+                        found.unwrap_or((style.face, 0, 0.5, false))
                     }
-                    Some(target) => (target, 1.0),
-                    None => (em, 1.0),
+                };
+                let hft_em = style
+                    .hft
+                    .and_then(|table| self.fonts.hft_advance(table, ch));
+                let em = hft_em.unwrap_or(em);
+                let target = if hft_em.is_some() {
+                    None
+                } else {
+                    style
+                        .profile
+                        .and_then(|profile| profile.advance(ch))
+                        .or_else(|| {
+                            (used_fallback_char || (style.substituted && !ch.is_ascii()))
+                                .then(|| self.rules.fallback_glyph_advance(ch))
+                                .flatten()
+                        })
+                };
+                let (em, draw_scale, pdf_character_spacing) = match target {
+                    Some(target) if ch.is_ascii() => {
+                        let draw_scale = style.ascii_scale;
+                        let cs = ((target - em * draw_scale) * size).max(0.0);
+                        (target, draw_scale, Some(cs))
+                    }
+                    Some(target) if em > 0.0 && glyph != 0 => {
+                        (target, ((target / em) * 10000.0).round() / 10000.0, None)
+                    }
+                    Some(target) => (target, 1.0, None),
+                    None => (em, 1.0, None),
                 };
                 let advance = em * size * style.ratio;
                 let placed = match advances {
@@ -879,17 +1172,28 @@ impl<'a> Renderer<'a> {
                     spacing: placed - advance,
                     pdf_character_spacing,
                     scale_x: style.ratio * draw_scale,
+                    substituted: style.substituted
+                        && !(style.known_profile && target.is_some())
+                        && hft_em.is_none(),
                     ..styled
                 }
             }
         })
     }
 
-    fn place_tabs(&self, glyphs: &mut [Glyph<'a>], tab_pr: Option<&'a TabPr>) {
+    fn tab_stops(&mut self, tab_pr: Option<&'a TabPr>) -> Arc<TabStops<'a>> {
+        let held = tab_pr.map_or(0, |tab_pr| std::ptr::from_ref(tab_pr) as usize);
+        self.tab_stops
+            .entry((held, self.tab_interval.to_bits()))
+            .or_insert_with(|| Arc::new(TabStops::new(tab_pr, self.tab_interval)))
+            .clone()
+    }
+
+    fn place_tabs(&mut self, glyphs: &mut [Glyph<'a>], tab_pr: Option<&'a TabPr>) {
         if !glyphs.iter().any(|glyph| glyph.kind == Kind::Tab) {
             return;
         }
-        let stops = TabStops::new(tab_pr, self.tab_interval);
+        let stops = self.tab_stops(tab_pr);
         let mut pen = 0.0f32;
         for index in 0..glyphs.len() {
             if glyphs[index].kind == Kind::Tab {
@@ -914,19 +1218,23 @@ impl<'a> Renderer<'a> {
     }
 
     pub(crate) fn emit(&mut self, line: &Line<'a>, x: f32, baseline: f32, right: f32) {
-        for group in groups(&line.glyphs, |glyph| {
-            glyph
-                .char_pr
-                .shade_color
-                .filter(|_| glyph.kind != Kind::Object)
-        }) {
-            let (color, glyphs) = group;
-            let (ascent, descent, left, right) = extent(glyphs);
-            self.fill(
-                scene::Rect::new(x + left, baseline - ascent, right - left, ascent + descent),
-                color,
-                1.0,
-            );
+        if line.flags & HAS_BG_SHADE != 0 {
+            for (color, glyphs) in groups(&line.glyphs, |glyph| {
+                glyph
+                    .char_pr
+                    .shade_color
+                    .filter(|_| glyph.kind != Kind::Object)
+            }) {
+                let (ascent, descent, left, right) = extent(glyphs);
+                self.fill(
+                    scene::Rect::new(x + left, baseline - ascent, right - left, ascent + descent),
+                    color,
+                    1.0,
+                );
+            }
+        }
+        if line.flags & HAS_CHAR_BORDER != 0 {
+            self.char_borders(line, x, baseline);
         }
         if self.records_text {
             self.record_text(line_text(line));
@@ -958,7 +1266,7 @@ impl<'a> Renderer<'a> {
             self.rec.chars(page, &boxes);
         }
         let mut run: Option<GlyphRun> = None;
-        for glyph in &line.glyphs {
+        for (position, glyph) in line.glyphs.iter().enumerate() {
             if glyph.kind != Kind::Text || glyph.glyph == 0 {
                 if run
                     .as_ref()
@@ -972,34 +1280,32 @@ impl<'a> Renderer<'a> {
             let Some(face) = glyph.face else {
                 continue;
             };
-            let color = glyph
-                .track
-                .map_or(glyph.char_pr.text_color, |_| TRACK_COLOR);
-            let same = run.as_ref().is_some_and(|run| {
-                run.face == face
-                    && run.size == glyph.size
-                    && run.pdf_character_spacing.is_some() == glyph.pdf_character_spacing.is_some()
-                    && run.scale_x == glyph.scale_x
-                    && run.italic == glyph.italic
-                    && run.bold_stroke == glyph.bold_stroke
-                    && run.color == color
-                    && run.origin.1 == baseline + glyph.dy
-            });
+            let color = glyph.color();
+            let same = run
+                .as_ref()
+                .is_some_and(|run| continues(run, glyph, face, baseline));
             if !same && let Some(done) = run.take() {
                 self.add(Item::Glyphs(done));
             }
-            let run = run.get_or_insert_with(|| GlyphRun {
-                face,
-                size: glyph.size,
-                origin: (x, baseline + glyph.dy),
-                scale_x: glyph.scale_x,
-                pdf_character_spacing: glyph.pdf_character_spacing,
-                italic: glyph.italic,
-                bold_stroke: glyph.bold_stroke,
-                color,
-                glyphs: Vec::new(),
-                text: String::new(),
-                ranges: Vec::new(),
+            let run = run.get_or_insert_with(|| {
+                let mut run = GlyphRun {
+                    face,
+                    size: glyph.size,
+                    origin: (x, baseline + glyph.dy),
+                    scale_x: glyph.scale_x,
+                    pdf_character_spacing: glyph.pdf_character_spacing,
+                    italic: glyph.italic,
+                    bold_stroke: glyph.bold_stroke,
+                    color,
+                    glyphs: Vec::new(),
+                    text: String::new(),
+                    ranges: Vec::new(),
+                };
+                let (count, bytes) = run_size(&run, &line.glyphs[position..], baseline);
+                run.glyphs.reserve_exact(count);
+                run.text.reserve_exact(bytes);
+                run.ranges.reserve_exact(count);
+                run
             });
             if let (Some(spacing), Some(glyph_spacing)) =
                 (&mut run.pdf_character_spacing, glyph.pdf_character_spacing)
@@ -1014,19 +1320,63 @@ impl<'a> Renderer<'a> {
         if let Some(done) = run {
             self.add(Item::Glyphs(done));
         }
-        for glyph in &line.glyphs {
-            if let Some(compose) = glyph.compose {
-                self.compose_overlay(glyph, compose, x, baseline);
+        if line.flags & HAS_COMPOSE != 0 {
+            for glyph in &line.glyphs {
+                if let Some(compose) = glyph.compose {
+                    self.compose_overlay(glyph, compose, x, baseline);
+                }
             }
         }
+        if line.flags & HAS_UNDERLINE != 0 {
+            self.underlines(line, x, baseline);
+        }
+        if line.flags & HAS_STRIKEOUT != 0 {
+            self.strikeouts(line, x, baseline);
+        }
+        if line.flags & HAS_TRACK != 0 {
+            self.track_marks(line, x, baseline);
+        }
+        if line.flags & HAS_TAB_LEADER != 0 {
+            for glyph in &line.glyphs {
+                if matches!(glyph.kind, Kind::Tab | Kind::FixedTab)
+                    && glyph.leader != "NONE"
+                    && glyph.advance > 0.0
+                {
+                    self.tab_leader(glyph, x, baseline, right);
+                }
+            }
+        }
+    }
+
+    fn char_borders(&mut self, line: &Line<'a>, x: f32, baseline: f32) {
+        for (id, glyphs) in groups(&line.glyphs, |glyph| {
+            Some(glyph.char_pr.border_fill_id_ref)
+                .filter(|&id| id != 0 && glyph.kind != Kind::Object)
+        }) {
+            let Some(fill) = self.visible_fill(id) else {
+                continue;
+            };
+            let (ascent, descent, left, right) = extent(glyphs);
+            let rect =
+                scene::Rect::new(x + left, baseline - ascent, right - left, ascent + descent);
+            self.box_fill(fill, rect, (Edge::Drawn, Edge::Drawn));
+        }
+    }
+
+    fn underlines(&mut self, line: &Line<'a>, x: f32, baseline: f32) {
         let underline = |glyph: &Glyph<'a>| {
             (glyph.char_pr.underline != "NONE"
                 && !glyph.char_pr.underline.is_empty()
                 && glyph.kind != Kind::Object)
                 .then(|| {
+                    let shape = match glyph.char_pr.underline_shape.as_str() {
+                        "" | "NONE" => "SOLID",
+                        shape => shape,
+                    };
                     (
                         glyph.char_pr.underline_color,
                         glyph.char_pr.underline == "TOP",
+                        shape,
                     )
                 })
         };
@@ -1035,7 +1385,7 @@ impl<'a> Renderer<'a> {
             .iter()
             .rposition(|glyph| glyph.kind != Kind::Space)
             .map_or(0, |last| last + 1);
-        for ((color, top), glyphs) in groups(&line.glyphs[..content], underline) {
+        for ((color, top, shape), glyphs) in groups(&line.glyphs[..content], underline) {
             let (ascent, descent, left, right) = extent(glyphs);
             let thickness = (ascent * 0.05).max(0.6);
             let y = if top {
@@ -1043,12 +1393,27 @@ impl<'a> Renderer<'a> {
             } else {
                 baseline + descent * 0.6
             };
-            self.fill(
-                scene::Rect::new(x + left, y, right - left + DEVICE_UNIT, thickness),
+            let width = right - left + DEVICE_UNIT;
+            if shape == "SOLID" {
+                self.fill(scene::Rect::new(x + left, y, width, thickness), color, 1.0);
+                continue;
+            }
+            let scale = if multi_rail(shape) {
+                MULTI_RAIL_UNDERLINE_SCALE
+            } else {
+                1.0
+            };
+            let border = Border {
+                border_type: shape.to_string(),
+                width: f64::from(thickness) * 25.4 / 72.0 * scale,
                 color,
-                1.0,
-            );
+            };
+            let center = y + thickness / 2.0;
+            self.border_line(&border, (x + left, center), (x + left + width, center));
         }
+    }
+
+    fn strikeouts(&mut self, line: &Line<'a>, x: f32, baseline: f32) {
         let strike = |glyph: &Glyph<'a>| {
             (glyph.char_pr.strikeout && glyph.kind != Kind::Object)
                 .then_some(glyph.char_pr.strikeout_color)
@@ -1066,6 +1431,9 @@ impl<'a> Renderer<'a> {
                 1.0,
             );
         }
+    }
+
+    fn track_marks(&mut self, line: &Line<'a>, x: f32, baseline: f32) {
         let tracked = |glyph: &Glyph<'a>| glyph.track.filter(|_| glyph.kind != Kind::Object);
         for (insert, glyphs) in groups(&line.glyphs, tracked) {
             if glyphs.iter().all(|glyph| glyph.kind != Kind::Text) {
@@ -1084,25 +1452,33 @@ impl<'a> Renderer<'a> {
                 1.0,
             );
         }
-        for glyph in &line.glyphs {
-            if matches!(glyph.kind, Kind::Tab | Kind::FixedTab)
-                && glyph.leader != "NONE"
-                && glyph.advance > 0.0
-            {
-                self.tab_leader(glyph, x, baseline, right);
-            }
-        }
     }
 
     fn compose_overlay(&mut self, frame: &Glyph<'a>, compose: &'a Compose, x: f32, baseline: f32) {
         let char_pr = frame.char_pr.id;
         let mut inner = Vec::new();
         for ch in compose.text.chars() {
-            let style = self.style(char_pr, lang_of(ch), false);
+            let style = self.style(char_pr, Lang::of(ch), false);
             let size = (style.size + compose.char_size as f32).max(1.0);
             let scale = size / style.size;
             let Some((face, info)) = self.glyph_for(style.face, ch) else {
                 continue;
+            };
+            let hft_em = style
+                .hft
+                .and_then(|table| self.fonts.hft_advance(table, ch));
+            let base_em = hft_em.unwrap_or(info.advance);
+            let target = if hft_em.is_some() {
+                None
+            } else {
+                style.profile.and_then(|profile| profile.advance(ch))
+            };
+            let (em, draw_scale) = match target {
+                Some(t) if !ch.is_ascii() && base_em > 0.0 => {
+                    (t, ((t / base_em) * 10000.0).round() / 10000.0)
+                }
+                Some(t) => (t, style.ascii_scale),
+                None => (base_em, 1.0),
             };
             let middle = (style.ascent - style.descent) * scale / 2.0;
             inner.push((
@@ -1110,20 +1486,15 @@ impl<'a> Renderer<'a> {
                 face,
                 info,
                 size,
-                style.ratio,
-                info.advance * size * style.ratio,
+                style.ratio * draw_scale,
+                em * size * style.ratio,
                 middle,
             ));
         }
         let frame_width = if frame.glyph == 0 {
             frame.advance
         } else {
-            frame
-                .face
-                .and_then(|face| self.fonts.glyph(face, frame.ch))
-                .map_or(frame.advance, |info| {
-                    info.advance * frame.size * frame.scale_x
-                })
+            (frame.advance - frame.spacing).max(0.0)
         };
         let width: f32 = if compose.overlap {
             inner.iter().map(|item| item.5).fold(0.0, f32::max)
@@ -1290,7 +1661,7 @@ impl<'a> Renderer<'a> {
             pt(head.text_offset)
         };
         let text_width =
-            if pp.heading_type == "BULLET" && text.chars().all(|ch| lang_of(ch) == "latin") {
+            if pp.heading_type == "BULLET" && text.chars().all(|ch| Lang::of(ch) == Lang::Latin) {
                 text.chars().count() as f32 * size / 2.0
             } else {
                 line.full_width
@@ -1309,8 +1680,19 @@ impl<'a> Renderer<'a> {
         width: f64,
         start: f64,
     ) -> Vec<LineSeg> {
-        let pp = self.para_pr(para.para_pr_id);
         let atoms = self.atoms(para);
+        self.flow_atoms(para, &atoms, width, start, 0)
+    }
+
+    pub(crate) fn flow_atoms(
+        &mut self,
+        para: &'a Paragraph,
+        atoms: &[Atom<'a>],
+        width: f64,
+        start: f64,
+        from: usize,
+    ) -> Vec<LineSeg> {
+        let pp = self.para_pr(para.para_pr_id);
         let tab_pr = self.tab_prs.get(&pp.tab_pr_id_ref).copied();
         let first_char_pr = atoms
             .iter()
@@ -1328,7 +1710,7 @@ impl<'a> Renderer<'a> {
             .map_or(0.0, |head| f64::from(head.width) * 100.0);
         let auto_indent = head.as_ref().is_some_and(|head| head.auto_indent);
         let split_words = pp.break_non_latin_word == "KEEP_WORD";
-        let bands: Vec<(f64, f64)> = atoms
+        let bands: Vec<(f64, f64)> = atoms[from..]
             .iter()
             .filter_map(|atom| atom.object.filter(|_| !atom.filler))
             .filter(|item| !matches!(item, RunItem::Table(_)))
@@ -1349,17 +1731,54 @@ impl<'a> Renderer<'a> {
                 ))
             })
             .collect();
+        let squares: Vec<(f64, f64, f64, f64)> = atoms[from..]
+            .iter()
+            .filter_map(|atom| atom.object.filter(|_| !atom.filler))
+            .filter(|item| !matches!(item, RunItem::Table(_)))
+            .filter_map(|item| {
+                let pos = object_pos(item);
+                if pos.treat_as_char || pos.vert_rel_to != "PARA" || pos.text_wrap != "SQUARE" {
+                    return None;
+                }
+                let (w, h) = self.object_size(item);
+                let margins = super::object_margins(item);
+                let ow = f64::from(w) * 100.0 + margins.left + margins.right;
+                let oh = f64::from(h) * 100.0 + margins.top + margins.bottom;
+                let f_left = match pos.horz_align.as_str() {
+                    "CENTER" => (width - ow) / 2.0 + pos.horz_offset,
+                    "RIGHT" => width - ow - pos.horz_offset,
+                    _ => pos.horz_offset,
+                };
+                let f_right = f_left + ow;
+                let f_top = start - pp.prev + pos.vert_offset;
+                let f_bottom = f_top + oh;
+                (ow > 0.0 && ow < width * 0.75).then_some((f_left, f_top, f_right, f_bottom))
+            })
+            .collect();
         let ink_end = atoms
             .iter()
             .rposition(|atom| !atom.filler && !atom.ch.is_whitespace())
             .map_or(0, |index| index + 1);
         let mut segs = Vec::new();
-        let mut start_index = 0;
+        let mut start_index = from;
         let mut vert = start;
         loop {
-            let first = segs.is_empty();
-            let left = pp.margin_left;
-            let horzsize = (width - left - pp.margin_right).max(100.0);
+            let first = from == 0 && segs.is_empty();
+            let mut left = pp.margin_left;
+            let mut right_edge = (width - pp.margin_right).max(left + 100.0);
+            let est_h = self.char_pr(first_char_pr).height.max(800.0);
+            for &(f_left, f_top, f_right, f_bottom) in &squares {
+                if vert < f_bottom && vert + est_h > f_top {
+                    let room_left = (f_left - left).max(0.0);
+                    let room_right = (right_edge - f_right).max(0.0);
+                    if room_right >= room_left {
+                        left = left.max(f_right);
+                    } else {
+                        right_edge = right_edge.min(f_left);
+                    }
+                }
+            }
+            let horzsize = (right_edge - left).max(100.0);
             let usable = horzsize
                 - indent(pp, first)
                 - if first || auto_indent {
@@ -1374,7 +1793,7 @@ impl<'a> Renderer<'a> {
                     .map_or(atoms.len(), |offset| start_index + offset + 1)
             } else {
                 self.line_end(
-                    &atoms,
+                    atoms,
                     start_index,
                     ink_end,
                     usable / 100.0,
@@ -1426,6 +1845,8 @@ impl<'a> Renderer<'a> {
                     let (_, height) = self.object_size(item);
                     let margins = super::object_margins(item);
                     object = object.max(f64::from(height) * 100.0 + margins.top + margins.bottom);
+                    let cp = self.char_pr(atom.char_pr);
+                    text = text.max(cp.height);
                 }
                 continue;
             }
@@ -1453,7 +1874,7 @@ impl<'a> Renderer<'a> {
     ) -> usize {
         let mut end = start;
         let mut last_break: Option<usize> = None;
-        let mut line = RunningLine::new(TabStops::new(tab_pr, self.tab_interval));
+        let mut line = RunningLine::new(self.tab_stops(tab_pr));
         let mut has_content = false;
         let mut previous = None;
         while end < atoms.len() {
@@ -1465,7 +1886,7 @@ impl<'a> Renderer<'a> {
                 + 1
                 + atoms[end + 1..]
                     .iter()
-                    .take_while(|atom| atom.filler)
+                    .take_while(|atom| atom.filler && atom.object.is_none())
                     .count();
             let prev_full = line.full_width();
             for added in &atoms[end..next] {
@@ -1473,8 +1894,9 @@ impl<'a> Renderer<'a> {
                     line.push(&glyph);
                 }
             }
+            let next_real = atoms[next..].iter().find(|a| !a.filler);
             let mid_word =
-                !atom.ch.is_whitespace() && atoms.get(next).is_some_and(|a| !a.ch.is_whitespace());
+                !atom.ch.is_whitespace() && next_real.is_some_and(|a| !a.ch.is_whitespace());
             let room = if mid_word { MID_WORD_ROOM } else { -0.01 };
             let (width, spacing) = line.ink();
             if f64::from(width - spacing.max(0.0)) > limit - room && has_content {
@@ -1484,19 +1906,21 @@ impl<'a> Renderer<'a> {
                 return end;
             }
             if !atom.filler
-                && atom.ch == ' '
-                && f64::from(prev_full) > limit + 0.01
-                && previous == Some(' ')
-                && next < ink_end
+                && ((atom.ch == ' '
+                    && f64::from(prev_full) > limit + 0.01
+                    && previous == Some(' ')
+                    && next < ink_end)
+                    || (atom.ch == '\t'
+                        && f64::from(line.full_width()) > limit + 0.01
+                        && previous == Some('\t')))
             {
                 return end;
             }
             let space = matches!(atom.ch, ' ' | '\t' | FIXED_SPACE);
             let inside_word = split_words
                 && wide(atom.ch)
-                && atoms.get(next).is_some_and(|after| {
-                    !after.filler
-                        && !after.ch.is_whitespace()
+                && next_real.is_some_and(|after| {
+                    !after.ch.is_whitespace()
                         && after.ch != FIXED_SPACE
                         && after.ch != NO_BREAK_SPACE
                         && !no_line_start(after.ch)
@@ -1647,25 +2071,59 @@ fn spread(line: &mut Line, extra: f32, spaces_first: bool) {
         .iter()
         .position(|glyph| glyph.kind != Kind::Space)
         .unwrap_or(0);
-    let spaces: Vec<usize> = (begin..end)
-        .filter(|index| {
-            let glyph = &line.glyphs[*index];
-            glyph.kind == Kind::Space && glyph.ch != FIXED_SPACE
-        })
-        .collect();
-    let targets: Vec<usize> = if spaces_first && !spaces.is_empty() {
-        spaces
-    } else {
-        (begin..end).collect()
-    };
-    if targets.is_empty() {
+    let range = &mut line.glyphs[begin..end];
+    let stretches = |glyph: &Glyph| glyph.kind == Kind::Space && glyph.ch != FIXED_SPACE;
+    let spaces = range.iter().filter(|glyph| stretches(glyph)).count();
+    let only_spaces = spaces_first && spaces > 0;
+    let targets = if only_spaces { spaces } else { range.len() };
+    if targets == 0 {
         return;
     }
-    let each = extra / targets.len() as f32;
-    for index in targets {
-        line.glyphs[index].advance += each;
+    let each = extra / targets as f32;
+    for glyph in range {
+        if !only_spaces || stretches(glyph) {
+            glyph.advance += each;
+        }
     }
     line.measure();
+}
+
+impl Glyph<'_> {
+    fn color(&self) -> u32 {
+        self.track.map_or(self.char_pr.text_color, |_| TRACK_COLOR)
+    }
+}
+
+fn continues(run: &GlyphRun, glyph: &Glyph, face: FaceId, baseline: f32) -> bool {
+    run.face == face
+        && run.size == glyph.size
+        && run.pdf_character_spacing.is_some() == glyph.pdf_character_spacing.is_some()
+        && run.scale_x == glyph.scale_x
+        && run.italic == glyph.italic
+        && run.bold_stroke == glyph.bold_stroke
+        && run.color == glyph.color()
+        && run.origin.1 == baseline + glyph.dy
+}
+
+fn run_size(run: &GlyphRun, glyphs: &[Glyph], baseline: f32) -> (usize, usize) {
+    let (mut count, mut bytes) = (0, 0);
+    for glyph in glyphs {
+        if glyph.kind != Kind::Text || glyph.glyph == 0 {
+            if run.pdf_character_spacing.is_some() {
+                break;
+            }
+            continue;
+        }
+        let Some(face) = glyph.face else {
+            continue;
+        };
+        if !continues(run, glyph, face, baseline) {
+            break;
+        }
+        count += 1;
+        bytes += glyph.ch.len_utf8();
+    }
+    (count, bytes)
 }
 
 fn groups<'g, 'a, K: PartialEq + Copy>(
@@ -1774,7 +2232,7 @@ mod tests {
                     + 1
                     + atoms[end + 1..]
                         .iter()
-                        .take_while(|atom| atom.filler)
+                        .take_while(|atom| atom.filler && atom.object.is_none())
                         .count();
                 let line = self.shape(&atoms[start..next], tab_pr, Advances::Exact);
                 let mid_word = !atom.ch.is_whitespace()
@@ -1788,27 +2246,31 @@ mod tests {
                 {
                     return last_break.unwrap_or(end);
                 }
+                let prev_ch = atoms[start..end]
+                    .iter()
+                    .rev()
+                    .find(|a| !a.filler)
+                    .map(|a| a.ch);
                 if !atom.filler
-                    && atom.ch == ' '
-                    && f64::from(prev_full) > limit + 0.01
-                    && atoms[start..end]
-                        .iter()
-                        .rev()
-                        .find(|a| !a.filler)
-                        .is_some_and(|a| a.ch == ' ')
-                    && atoms[next..]
-                        .iter()
-                        .any(|a| !a.filler && !a.ch.is_whitespace())
+                    && ((atom.ch == ' '
+                        && f64::from(prev_full) > limit + 0.01
+                        && prev_ch == Some(' ')
+                        && atoms[next..]
+                            .iter()
+                            .any(|a| !a.filler && !a.ch.is_whitespace()))
+                        || (atom.ch == '\t'
+                            && f64::from(line.full_width) > limit + 0.01
+                            && prev_ch == Some('\t')))
                 {
                     return end;
                 }
                 prev_full = line.full_width;
                 let space = matches!(atom.ch, ' ' | '\t' | FIXED_SPACE);
+                let next_real = atoms[next..].iter().find(|a| !a.filler);
                 let inside_word = split_words
                     && wide(atom.ch)
-                    && atoms.get(next).is_some_and(|after| {
-                        !after.filler
-                            && !after.ch.is_whitespace()
+                    && next_real.is_some_and(|after| {
+                        !after.ch.is_whitespace()
                             && after.ch != FIXED_SPACE
                             && after.ch != NO_BREAK_SPACE
                             && !no_line_start(after.ch)
@@ -2026,5 +2488,29 @@ mod tests {
                 "{size}pt: {advance} vs {expected}"
             );
         }
+    }
+
+    #[test]
+    fn line_text_omits_invisible_control_placeholders() {
+        let mut doc = Document::default();
+        let mut section = hwp_model::Section::default();
+        let mut shape = hwp_model::Shape::default();
+        shape.pos.treat_as_char = false;
+        let para = Paragraph {
+            runs: vec![Run {
+                items: vec![
+                    RunItem::Shape(shape),
+                    RunItem::Text("\u{FFF9}hello\u{200B} world".into()),
+                ],
+                ..Run::default()
+            }],
+            ..Paragraph::default()
+        };
+        section.paragraphs.push(para);
+        doc.sections.push(section);
+        let mut fonts = FontBook::default();
+        let text = crate::render_with_text(&doc, &mut fonts).text;
+        let joined: String = text.into_iter().flatten().collect();
+        assert_eq!(joined, "hello world");
     }
 }

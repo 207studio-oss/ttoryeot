@@ -1,4 +1,5 @@
 use crate::fonts::{FaceId, FontBook, key};
+use crate::key::KeyBuf;
 use crate::profile::{Class, Profiles};
 use hwp_model::FontFace;
 use std::collections::HashMap;
@@ -20,6 +21,7 @@ pub struct Rules {
     pub fallback_gothic: Vec<String>,
     pub fallback_hand: Vec<String>,
     pub fallback_glyph: Vec<String>,
+    glyph_profiles: OnceLock<Vec<usize>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -82,39 +84,44 @@ impl Rules {
     }
 
     pub fn target(&self, name: &str, kind: i32, lang: &str) -> Option<&str> {
-        let name = key(name);
+        let name = KeyBuf::new(name);
+        self.target_key(name.as_str(), kind, lang)
+    }
+
+    fn target_key(&self, name: &str, kind: i32, lang: &str) -> Option<&str> {
         if lang == "latin"
-            && let Some(target) = self.legacy_latin.get(&name)
+            && let Some(target) = self.legacy_latin.get(name)
         {
             return Some(target);
         }
         if kind == 2
-            && let Some((target, latin_only)) = self.hft.get(&name)
+            && let Some((target, latin_only)) = self.hft.get(name)
             && (!latin_only || lang == "latin")
         {
             return Some(target);
         }
-        self.ttf.get(&name).map(String::as_str)
+        self.ttf.get(name).map(String::as_str)
     }
 
     pub fn candidates(&self, face: &FontFace, lang: &str) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let mut add = |name: Option<&str>| {
-            if let Some(name) = name
-                && !name.is_empty()
-                && !out.iter().any(|seen| key(seen) == key(name))
-            {
-                out.push(name.to_string());
-            }
-        };
-        add(Some(&face.name));
-        add(face.default_name.as_deref());
-        add(self.alias.get(&key(&face.name)).map(String::as_str));
-        add(self.missing.get(&key(&face.name)).map(String::as_str));
-        add(self.target(&face.name, face.face_type, lang));
-        add(face.alt_name.as_deref());
+        self.candidate_names(face, lang)
+            .into_iter()
+            .map(|(name, _)| name.to_string())
+            .collect()
+    }
+
+    fn candidate_names<'a>(&'a self, face: &'a FontFace, lang: &str) -> Vec<(&'a str, KeyBuf)> {
+        let mut out = Vec::new();
+        let face_key = KeyBuf::new(&face.name);
+        let face_key = face_key.as_str();
+        add_name(&mut out, Some(&face.name));
+        add_name(&mut out, face.default_name.as_deref());
+        add_name(&mut out, self.alias.get(face_key).map(String::as_str));
+        add_name(&mut out, self.missing.get(face_key).map(String::as_str));
+        add_name(&mut out, self.target_key(face_key, face.face_type, lang));
+        add_name(&mut out, face.alt_name.as_deref());
         if let Some(alt) = &face.alt_name {
-            add(self.target(alt, face.alt_type, lang));
+            add_name(&mut out, self.target(alt, face.alt_type, lang));
         }
         out
     }
@@ -140,10 +147,96 @@ impl Rules {
     }
 
     pub fn profile_for(&self, face: &FontFace, lang: &str) -> Option<usize> {
+        self.profile_for_style(face, lang, false, false)
+    }
+
+    pub fn profile_for_style(
+        &self,
+        face: &FontFace,
+        lang: &str,
+        bold: bool,
+        italic: bool,
+    ) -> Option<usize> {
+        profile_of(&self.candidate_names(face, lang), lang, bold, italic)
+    }
+
+    pub fn fallback_profile_for_style(
+        &self,
+        face: &FontFace,
+        lang: &str,
+        bold: bool,
+        italic: bool,
+    ) -> Option<usize> {
         let profiles = Profiles::builtin();
-        self.candidates(face, lang)
+        let family = self.family(&face.name);
+        self.fallbacks(family)
             .iter()
-            .find_map(|name| profiles.index(name))
+            .find_map(|name| profiles.index_styled(name, lang, bold, italic))
+    }
+
+    pub fn fallback_glyph_advance(&self, ch: char) -> Option<f32> {
+        let profiles = Profiles::builtin();
+        self.glyph_profiles
+            .get_or_init(|| {
+                self.fallback_glyph
+                    .iter()
+                    .map(String::as_str)
+                    .chain(["한컴바탕", "한컴돋움"])
+                    .filter_map(|name| profiles.index(name))
+                    .collect()
+            })
+            .iter()
+            .find_map(|&index| profiles.get(index).advance(ch))
+    }
+
+    pub fn primary_fallback_installed(
+        &self,
+        fonts: &FontBook,
+        face: &FontFace,
+        bold: bool,
+        italic: bool,
+    ) -> bool {
+        let primary: &[&str] = match self.family(&face.name) {
+            Family::Serif => &["함초롬바탕", "HCR Batang"],
+            Family::Gothic | Family::Hand => &["함초롬돋움", "HCR Dotum"],
+            Family::Gungseo => &["궁서"],
+        };
+        primary
+            .iter()
+            .any(|name| fonts.find_styled(name, bold, italic).is_some())
+    }
+
+    pub fn direct_match(
+        &self,
+        fonts: &FontBook,
+        face: &FontFace,
+        lang: &str,
+        bold: bool,
+        italic: bool,
+    ) -> Option<(FaceId, bool, bool)> {
+        let profiles = Profiles::builtin();
+        let mut names = Vec::new();
+        let face_key = KeyBuf::new(&face.name);
+        add_name(&mut names, Some(&face.name));
+        add_name(&mut names, face.default_name.as_deref());
+        add_name(
+            &mut names,
+            self.alias.get(face_key.as_str()).map(String::as_str),
+        );
+        let face_prof = profiles.index_key(&face_key, lang, bold, italic);
+        if let Some(ttf_target) = self.ttf.get(face_key.as_str()) {
+            let target_prof = profiles.index_styled(ttf_target, lang, bold, italic);
+            if face_prof.is_none() || face_prof == target_prof {
+                add_name(&mut names, Some(ttf_target));
+            }
+        }
+        if face_prof.is_none() {
+            add_name(
+                &mut names,
+                self.missing.get(face_key.as_str()).map(String::as_str),
+            );
+        }
+        find_named(fonts, &names, bold, italic)
     }
 
     pub fn resolve(
@@ -153,41 +246,79 @@ impl Rules {
         lang: &str,
         bold: bool,
     ) -> Option<(FaceId, bool)> {
-        let candidates = self.candidates(face, lang);
-        if let Some(hit) = candidates
-            .iter()
-            .find_map(|name| fonts.find_embedded(name, bold))
-        {
+        self.resolve_styled(fonts, face, lang, bold, false)
+            .map(|(id, is_bold, _)| (id, is_bold))
+    }
+
+    pub fn resolve_styled(
+        &self,
+        fonts: &FontBook,
+        face: &FontFace,
+        lang: &str,
+        bold: bool,
+        italic: bool,
+    ) -> Option<(FaceId, bool, bool)> {
+        let candidates = self.candidate_names(face, lang);
+        if let Some(hit) = find_named(fonts, &candidates, bold, italic) {
             return Some(hit);
         }
-        if let Some(hit) = candidates
-            .iter()
-            .find_map(|name| fonts.find_installed(name, bold))
-        {
-            return Some(hit);
-        }
-        let family = match self
-            .profile_for(face, lang)
+        let family = match profile_of(&candidates, lang, bold, italic)
             .map(|index| Profiles::builtin().get(index).class)
         {
             Some(Class::Hand) => Family::Hand,
             _ => self.family(&face.name),
         };
-        let mut fallbacks: Vec<&String> = self.fallbacks(family).iter().collect();
-        if family == Family::Hand {
-            fallbacks.extend(&self.fallback_gothic);
-        }
-        fallbacks.extend(&self.fallback_glyph);
-        fallbacks
+        let gothic: &[String] = if family == Family::Hand {
+            &self.fallback_gothic
+        } else {
+            &[]
+        };
+        let fallbacks = self
+            .fallbacks(family)
             .iter()
-            .find_map(|name| fonts.find_embedded(name, bold))
-            .or_else(|| {
-                fallbacks
-                    .iter()
-                    .find_map(|name| fonts.find_installed(name, bold))
+            .chain(gothic)
+            .chain(&self.fallback_glyph);
+        [true, false].into_iter().find_map(|embedded| {
+            fallbacks.clone().find_map(|name| {
+                if embedded {
+                    fonts.find_embedded_styled(name, bold, italic)
+                } else {
+                    fonts.find_installed_styled(name, bold, italic)
+                }
             })
-            .or_else(|| fonts.any_face().map(|id| (id, false)))
+        })
     }
+}
+
+fn add_name<'a>(out: &mut Vec<(&'a str, KeyBuf)>, name: Option<&'a str>) {
+    if let Some(name) = name
+        && !name.is_empty()
+    {
+        let key = KeyBuf::new(name);
+        if !out.iter().any(|(_, seen)| seen.as_str() == key.as_str()) {
+            out.push((name, key));
+        }
+    }
+}
+
+fn profile_of(names: &[(&str, KeyBuf)], lang: &str, bold: bool, italic: bool) -> Option<usize> {
+    let profiles = Profiles::builtin();
+    names
+        .iter()
+        .find_map(|(_, key)| profiles.index_key(key, lang, bold, italic))
+}
+
+fn find_named(
+    fonts: &FontBook,
+    names: &[(&str, KeyBuf)],
+    bold: bool,
+    italic: bool,
+) -> Option<(FaceId, bool, bool)> {
+    [true, false].into_iter().find_map(|embedded| {
+        names
+            .iter()
+            .find_map(|(_, key)| fonts.pick_key(key.as_str(), bold, italic, embedded))
+    })
 }
 
 #[cfg(test)]

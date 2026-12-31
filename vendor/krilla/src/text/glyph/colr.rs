@@ -19,10 +19,12 @@ use crate::text::Font;
 use crate::text::GlyphId;
 
 pub(crate) fn has_colr_data(font: &Font, glyph: GlyphId) -> bool {
-    font.font_ref()
-        .color_glyphs()
-        .get(glyph.to_skrifa())
-        .is_some()
+    font.has_colr()
+        && font
+            .font_ref()
+            .color_glyphs()
+            .get(glyph.to_skrifa())
+            .is_some()
 }
 
 /// Draw a COLR-based glyph on a surface.

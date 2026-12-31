@@ -1,6 +1,8 @@
 ENGINE = {
-    "hwp-model", "hwp-hwp5", "hwp-hwpx", "hwp-hwpml", "ttoryeot-hwp-core",
-    "ttoryeot-equation", "ttoryeot-layout", "ttoryeot", "ttoryeot-raster",
+    "hwp-model", "hwp-hwp3", "hwp-hwp5", "hwp-hwpx", "hwp-hwpml",
+    "ttoryeot-doc", "ttoryeot-docx", "ttoryeot-rtf", "ttoryeot-hwp-core",
+    "ttoryeot-metafile", "ttoryeot-fonts", "ttoryeot-equation", "ttoryeot-layout",
+    "ttoryeot", "ttoryeot-raster",
 }
 SHARED = {"ttoryeot-alloc"}
 COMMERCIAL_EDGES = {

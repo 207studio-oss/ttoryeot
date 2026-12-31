@@ -26,7 +26,37 @@ struct Frame {
     content: String,
     origin: Option<ParagraphOrigin>,
     flags: Flags,
-    nodes: HashMap<usize, usize>,
+    nodes: Slots,
+}
+
+#[derive(Default)]
+struct Slots {
+    first: Option<(usize, usize)>,
+    rest: HashMap<usize, usize>,
+}
+
+impl Slots {
+    fn get(&self, page: usize) -> Option<usize> {
+        match self.first {
+            Some((first, id)) if first == page => Some(id),
+            _ => self.rest.get(&page).copied(),
+        }
+    }
+
+    fn insert(&mut self, page: usize, id: usize) {
+        if self.first.is_none() {
+            self.first = Some((page, id));
+        } else {
+            self.rest.insert(page, id);
+        }
+    }
+
+    fn earliest(&self) -> Option<(usize, usize)> {
+        self.first
+            .into_iter()
+            .chain(self.rest.iter().map(|(page, id)| (*page, *id)))
+            .min_by_key(|(page, _)| *page)
+    }
 }
 
 #[derive(Clone)]
@@ -87,7 +117,9 @@ fn visible(item: &Item) -> bool {
     match item {
         Item::Glyphs(run) if run.text.is_empty() => !run.glyphs.is_empty(),
         Item::Glyphs(run) => !run.text.trim().is_empty(),
-        Item::Fill { color, alpha, .. } => *alpha > 0.0 && *color != WHITE,
+        Item::Fill { color, alpha, .. } | Item::FillEvenOdd { color, alpha, .. } => {
+            *alpha > 0.0 && *color != WHITE
+        }
         Item::Stroke { stroke, .. } => stroke.width > 0.0 && stroke.color != WHITE,
         Item::LinearFill { .. } | Item::Image { .. } => true,
         Item::Clip(_) | Item::Transform(_) | Item::Pop => false,
@@ -259,7 +291,7 @@ impl Recorder {
                 content: String::new(),
                 origin: None,
                 flags,
-                nodes: HashMap::new(),
+                nodes: Slots::default(),
             });
         }
     }
@@ -277,6 +309,10 @@ impl Recorder {
             frame.content = content;
             frame.origin = origin;
         }
+    }
+
+    pub(crate) fn is_on(&self) -> bool {
+        self.on
     }
 
     pub(crate) fn inside_object(&self) -> bool {
@@ -317,7 +353,7 @@ impl Recorder {
     }
 
     fn ensure(&mut self, page: usize, depth: usize) -> Option<usize> {
-        if let Some(&id) = self.stack[depth].nodes.get(&page) {
+        if let Some(id) = self.stack[depth].nodes.get(page) {
             return Some(id);
         }
         let parent = if depth == 0 {
@@ -399,6 +435,9 @@ impl Recorder {
     }
 
     pub(crate) fn paint(&mut self, page: usize, item: &Item) {
+        if !self.on {
+            return;
+        }
         if visible(item) {
             self.ink(page);
         }
@@ -410,8 +449,10 @@ impl Recorder {
         }
         let mut depth = self.stack.len() - 1;
         loop {
-            if let Some(id) = self.ensure(page, depth) {
-                self.pages[page].nodes[id].ink = true;
+            if let Some(id) = self.ensure(page, depth)
+                && std::mem::replace(&mut self.pages[page].nodes[id].ink, true)
+            {
+                break;
             }
             if depth == 0
                 || (self.stack[depth - 1].kind == Kind::Paragraph
@@ -430,7 +471,7 @@ impl Recorder {
         let Some(frame) = self.stack.last() else {
             return;
         };
-        let Some((&page, &id)) = frame.nodes.iter().min_by_key(|(page, _)| **page) else {
+        let Some((page, id)) = frame.nodes.earliest() else {
             return;
         };
         let Some(anchor) = self.pages[page].nodes[id].bounds else {

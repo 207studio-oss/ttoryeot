@@ -1,19 +1,19 @@
 use hwp_model::model::{
-    Caption, Compose, Document, HwpUnit, MasterPage, Note, NoteShape, Page, Paragraph, Picture,
-    RunItem, Section, Shape,
+    Caption, Compose, Document, HwpUnit, MasterPage, Note, NoteShape, Page, Paragraph, RunItem,
+    Section,
 };
 use hwp_model::normalize::GridBudget;
 use hwp_model::num;
 use hwp_model::report::Warning;
 
 use super::columns::read_columns;
-use super::para::parse_paragraph;
+use super::para::parse_paragraph_record;
 use super::reader::BinReader;
 use super::record::Record;
 pub(super) use super::shape::Common;
 use super::shape::{
-    apply_geometry, equation_info, group_children, is_container, parse_common, read_picture,
-    read_text_box, shape_component,
+    apply_geometry, blank_picture, blank_shape, equation_info, group_children, is_container,
+    parse_common, read_picture, read_text_box, shape_component,
 };
 use super::table::{parse_table, table_record};
 use super::tags::{
@@ -24,6 +24,20 @@ use super::tags::{
 pub(super) const BORDER_WIDTHS: [HwpUnit; 16] = [
     0.1, 0.12, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0,
 ];
+const TBL: u32 = u32::from_be_bytes(*b"tbl ");
+const GSO: u32 = u32::from_be_bytes(*b"gso ");
+const EQED: u32 = u32::from_be_bytes(*b"eqed");
+const SECD: u32 = u32::from_be_bytes(*b"secd");
+const COLD: u32 = u32::from_be_bytes(*b"cold");
+const HEAD: u32 = u32::from_be_bytes(*b"head");
+const FOOT: u32 = u32::from_be_bytes(*b"foot");
+const PGNP: u32 = u32::from_be_bytes(*b"pgnp");
+const PGHD: u32 = u32::from_be_bytes(*b"pghd");
+const ATNO: u32 = u32::from_be_bytes(*b"atno");
+const NWNO: u32 = u32::from_be_bytes(*b"nwno");
+const FN: u32 = u32::from_be_bytes(*b"fn  ");
+const EN: u32 = u32::from_be_bytes(*b"en  ");
+const TCMP: u32 = u32::from_be_bytes(*b"tcmp");
 const APPLIES: [&str; 4] = ["BOTH", "EVEN", "ODD", "UNKNOWN"];
 const PAGE_NUMBER_POSITIONS: [&str; 11] = [
     "NONE",
@@ -158,40 +172,50 @@ impl ParseState {
     }
 }
 
-pub(super) struct ListGroup<'a> {
-    pub header: &'a Record,
-    pub paragraphs: Vec<&'a Record>,
+pub(super) struct ListGroup<'a, D> {
+    pub header: &'a Record<D>,
+    following: &'a [Record<D>],
 }
 
-pub(super) fn list_groups(children: &[Record]) -> Vec<ListGroup<'_>> {
-    let mut groups = Vec::new();
-    for child in children {
-        if child.tag == T_LIST_HEADER {
-            groups.push(ListGroup {
-                header: child,
-                paragraphs: child
-                    .children
-                    .iter()
-                    .filter(|paragraph| paragraph.tag == T_PARA_HEADER)
-                    .collect(),
-            });
-        } else if child.tag == T_PARA_HEADER {
-            if let Some(group) = groups.last_mut() {
-                group.paragraphs.push(child);
-            }
-        }
+impl<'a, D> ListGroup<'a, D> {
+    pub(super) fn paragraphs(&self) -> impl Iterator<Item = &'a Record<D>> {
+        self.header
+            .children
+            .iter()
+            .chain(self.following)
+            .filter(|child| child.tag == T_PARA_HEADER)
     }
-    groups
 }
 
-pub(super) fn list_header(header: &Record) -> (u32, BinReader<'_>) {
+pub(super) fn list_groups<D>(children: &[Record<D>]) -> impl Iterator<Item = ListGroup<'_, D>> {
+    children
+        .iter()
+        .enumerate()
+        .filter(|(_, child)| child.tag == T_LIST_HEADER)
+        .map(move |(index, header)| {
+            let rest = &children[index + 1..];
+            let end = rest
+                .iter()
+                .position(|child| child.tag == T_LIST_HEADER)
+                .unwrap_or(rest.len());
+            ListGroup {
+                header,
+                following: &rest[..end],
+            }
+        })
+}
+
+pub(super) fn list_header<D: AsRef<[u8]>>(header: &Record<D>) -> (u32, BinReader<'_>) {
     let mut reader = header.reader();
     reader.skip(4);
     let attr = reader.u32();
     (attr, reader)
 }
 
-pub(super) fn parse_caption(group: &ListGroup<'_>, context: &mut ParseContext<'_>) -> Caption {
+pub(super) fn parse_caption<D: AsRef<[u8]>>(
+    group: &ListGroup<'_, D>,
+    context: &mut ParseContext<'_>,
+) -> Caption {
     let (_, mut reader) = list_header(group.header);
     let props = reader.u32();
     let width = HwpUnit::from(reader.u32());
@@ -208,18 +232,20 @@ pub(super) fn parse_caption(group: &ListGroup<'_>, context: &mut ParseContext<'_
         gap,
         width,
         full_size: props & 4 != 0,
-        paragraphs: parse_nested(&group.paragraphs, context),
+        paragraphs: parse_nested(group.paragraphs(), context),
     }
 }
 
-pub(super) fn parse_nested(records: &[&Record], context: &mut ParseContext<'_>) -> Vec<Paragraph> {
+pub(super) fn parse_nested<'r, D: AsRef<[u8]> + 'r>(
+    records: impl Iterator<Item = &'r Record<D>>,
+    context: &mut ParseContext<'_>,
+) -> Vec<Paragraph> {
     let section = context.section_index;
     if !context.state.enter(context.warnings, section) {
         return Vec::new();
     }
     let paragraphs = records
-        .iter()
-        .map(|record| parse_paragraph(record, context))
+        .map(|record| parse_paragraph_record(record, context))
         .collect();
     context.state.leave();
     paragraphs
@@ -294,7 +320,7 @@ pub fn note_shape(data: &[u8]) -> NoteShape {
     shape
 }
 
-pub(super) fn auto_number_supscript(record: &Record) -> bool {
+pub(super) fn auto_number_supscript<D: AsRef<[u8]>>(record: &Record<D>) -> bool {
     let mut reader = record.reader();
     if reader.u32() != u32::from_be_bytes(*b"atno") {
         return false;
@@ -304,15 +330,21 @@ pub(super) fn auto_number_supscript(record: &Record) -> bool {
 }
 
 pub fn parse_control(record: &Record, context: &mut ParseContext<'_>) -> Option<RunItem> {
+    parse_control_record(record, context)
+}
+
+pub(super) fn parse_control_record<D: AsRef<[u8]>>(
+    record: &Record<D>,
+    context: &mut ParseContext<'_>,
+) -> Option<RunItem> {
     let mut reader = record.reader();
-    let id = fourcc(reader.u32());
-    match id.as_str() {
-        "tbl " => {
+    let id = reader.u32();
+    match id {
+        TBL => {
             let common = parse_common(&mut reader);
             let _ = reader.u32();
             let table_index = table_record(&record.children)?;
             let caption = list_groups(&record.children[..table_index])
-                .into_iter()
                 .next()
                 .map(|group| parse_caption(&group, context));
             let table = parse_table(
@@ -324,14 +356,13 @@ pub fn parse_control(record: &Record, context: &mut ParseContext<'_>) -> Option<
             );
             Some(RunItem::Table(table))
         }
-        "gso " => {
+        GSO => {
             let common = parse_common(&mut reader);
             let component_record = record
                 .children
                 .iter()
                 .find(|child| child.tag == T_SHAPE_COMPONENT)?;
             let caption = list_groups(&record.children)
-                .into_iter()
                 .next()
                 .map(|group| parse_caption(&group, context));
             if let Some(picture_record) = component_record
@@ -339,29 +370,21 @@ pub fn parse_control(record: &Record, context: &mut ParseContext<'_>) -> Option<
                 .iter()
                 .find(|child| child.tag == T_SC_PICTURE)
             {
-                let mut picture = Picture {
-                    pos: common.pos,
-                    width: common.width,
-                    height: common.height,
-                    out_margins: common.margins,
-                    z_order: common.z_order,
-                    caption,
-                    ..Picture::default()
-                };
+                let mut picture = blank_picture(common.pos, common.margins);
+                picture.width = common.width;
+                picture.height = common.height;
+                picture.z_order = common.z_order;
+                picture.caption = caption;
                 read_picture(&mut picture, picture_record, context.state.max_bin);
                 return Some(RunItem::Picture(picture));
             }
-            let mut shape = Shape {
-                pos: common.pos,
-                width: common.width,
-                height: common.height,
-                out_margins: common.margins,
-                z_order: common.z_order,
-                caption,
-                ..Shape::default()
-            };
+            let mut shape = blank_shape(common.pos, common.margins);
+            shape.width = common.width;
+            shape.height = common.height;
+            shape.z_order = common.z_order;
+            shape.caption = caption;
             let container = is_container(component_record);
-            let component = shape_component(&component_record.data, container);
+            let component = shape_component(component_record.data.as_ref(), container);
             [shape.width, shape.height] = component.layout_size([common.width, common.height]);
             if container {
                 shape.kind = "container".to_string();
@@ -370,28 +393,25 @@ pub fn parse_control(record: &Record, context: &mut ParseContext<'_>) -> Option<
                 return Some(RunItem::Shape(shape));
             }
             apply_geometry(&mut shape, component_record, &component, [0.0, 0.0]);
-            if let Some(group) = list_groups(&component_record.children).into_iter().next() {
+            if let Some(group) = list_groups(&component_record.children).next() {
                 read_text_box(&mut shape, &group, context);
             }
             Some(RunItem::Shape(shape))
         }
-        "eqed" => {
+        EQED => {
             let common = parse_common(&mut reader);
             let equation_record = record.children.iter().find(|child| child.tag == T_EQEDIT)?;
-            let equation = equation_info(&equation_record.data)?;
-            Some(RunItem::Shape(Shape {
-                kind: "equation".to_string(),
-                pos: common.pos,
-                width: common.width,
-                height: common.height,
-                out_margins: common.margins,
-                z_order: common.z_order,
-                line_type: "NONE".to_string(),
-                equation: Some(equation),
-                ..Shape::default()
-            }))
+            let equation = equation_info(equation_record.data.as_ref())?;
+            let mut shape = blank_shape(common.pos, common.margins);
+            shape.kind = "equation".to_string();
+            shape.width = common.width;
+            shape.height = common.height;
+            shape.z_order = common.z_order;
+            shape.line_type = "NONE".to_string();
+            shape.equation = Some(equation);
+            Some(RunItem::Shape(shape))
         }
-        "secd" => {
+        SECD => {
             if reader.remaining() >= 14 {
                 reader.skip(10);
                 let tab_default = reader.u32();
@@ -408,18 +428,17 @@ pub fn parse_control(record: &Record, context: &mut ParseContext<'_>) -> Option<
                 context.warnings,
             );
             if let Some(page_def) = record.children.iter().find(|child| child.tag == T_PAGE_DEF) {
-                context.section.page = parse_page_def(&page_def.data);
+                context.section.page = parse_page_def(page_def.data.as_ref());
             }
             if let Some(footnote) = record
                 .children
                 .iter()
                 .find(|child| child.tag == T_FOOTNOTE_SHAPE)
             {
-                context.section.footnote_shape = note_shape(&footnote.data);
+                context.section.footnote_shape = note_shape(footnote.data.as_ref());
             }
-            let groups = list_groups(&record.children);
-            let count = groups.len();
-            for (index, group) in groups.into_iter().enumerate() {
+            let count = list_groups(&record.children).count();
+            for (index, group) in list_groups(&record.children).enumerate() {
                 let applies = if count == 1 {
                     "BOTH"
                 } else {
@@ -428,7 +447,7 @@ pub fn parse_control(record: &Record, context: &mut ParseContext<'_>) -> Option<
                         .copied()
                         .unwrap_or("BOTH")
                 };
-                let paragraphs = parse_nested(&group.paragraphs, context);
+                let paragraphs = parse_nested(group.paragraphs(), context);
                 context.section.master_pages.push(MasterPage {
                     applies: applies.to_string(),
                     paragraphs,
@@ -436,7 +455,7 @@ pub fn parse_control(record: &Record, context: &mut ParseContext<'_>) -> Option<
             }
             None
         }
-        "cold" => {
+        COLD => {
             if context.state.is_top_level() && !context.state.columns_defined {
                 if let Some(columns) = read_columns(&mut reader) {
                     context.section.columns = columns.count;
@@ -446,16 +465,17 @@ pub fn parse_control(record: &Record, context: &mut ParseContext<'_>) -> Option<
             }
             None
         }
-        "head" | "foot" => {
-            let group = list_groups(&record.children).into_iter().next()?;
-            let paragraphs = parse_nested(&group.paragraphs, context);
+        HEAD | FOOT => {
+            let group = list_groups(&record.children).next()?;
+            let mut paragraphs = parse_nested(group.paragraphs(), context);
+            normalize_header_footer_pos(&mut paragraphs);
             let attr = if reader.remaining() >= 4 {
                 reader.u32()
             } else {
                 u32::MAX
             };
             let applies = APPLIES[(attr & 3) as usize].to_string();
-            if id == "head" {
+            if id == HEAD {
                 Some(RunItem::Header {
                     paragraphs,
                     applies,
@@ -467,7 +487,7 @@ pub fn parse_control(record: &Record, context: &mut ParseContext<'_>) -> Option<
                 })
             }
         }
-        "pgnp" => {
+        PGNP => {
             let attr = reader.u32();
             let _ = reader.u16();
             let _ = reader.u16();
@@ -484,7 +504,7 @@ pub fn parse_control(record: &Record, context: &mut ParseContext<'_>) -> Option<
                 side: decoration(reader.u16()),
             })
         }
-        "pghd" => {
+        PGHD => {
             let attr = reader.u32();
             Some(RunItem::PageHiding {
                 header: attr & 1 != 0,
@@ -492,11 +512,11 @@ pub fn parse_control(record: &Record, context: &mut ParseContext<'_>) -> Option<
                 page_num: attr & (1 << 5) != 0,
             })
         }
-        "atno" | "nwno" => {
+        ATNO | NWNO => {
             let attr = reader.u32();
             let kind = attr & 0xF;
             let number = i32::from(reader.u16());
-            if id == "nwno" {
+            if id == NWNO {
                 return (kind == 0).then(|| RunItem::NewNum(number.max(1)));
             }
             if kind == 0 {
@@ -511,9 +531,9 @@ pub fn parse_control(record: &Record, context: &mut ParseContext<'_>) -> Option<
                 RunItem::Text(format!("{prefix}{number}{suffix}"))
             })
         }
-        "fn  " | "en  " => {
+        FN | EN => {
             let mut note = Note {
-                endnote: id == "en  ",
+                endnote: id == EN,
                 number: reader.u32() as i32,
                 prefix: decoration(reader.u16()),
                 suffix: decoration(reader.u16()),
@@ -524,12 +544,12 @@ pub fn parse_control(record: &Record, context: &mut ParseContext<'_>) -> Option<
             if !note.endnote {
                 note.format = context.section.footnote_shape.format;
             }
-            if let Some(group) = list_groups(&record.children).into_iter().next() {
-                note.paragraphs = parse_nested(&group.paragraphs, context);
+            if let Some(group) = list_groups(&record.children).next() {
+                note.paragraphs = parse_nested(group.paragraphs(), context);
             }
             Some(RunItem::Note(note))
         }
-        "tcmp" => {
+        TCMP => {
             let text = reader.hwp_string();
             let shape = COMPOSE_SHAPES
                 .get(usize::from(reader.u8()))
@@ -545,7 +565,32 @@ pub fn parse_control(record: &Record, context: &mut ParseContext<'_>) -> Option<
                 overlap,
             }))
         }
-        _ => Some(RunItem::Control(id)),
+        _ => Some(RunItem::Control(fourcc(id))),
+    }
+}
+
+fn normalize_header_footer_pos(paragraphs: &mut [Paragraph]) {
+    let fix_pos = |pos: &mut hwp_model::model::Pos| {
+        if !pos.treat_as_char {
+            if pos.vert_rel_to == "PAPER" {
+                pos.vert_rel_to = "PARA".to_string();
+            }
+            if pos.horz_rel_to == "PAPER" {
+                pos.horz_rel_to = "PAGE".to_string();
+            }
+        }
+    };
+    for para in paragraphs {
+        for run in &mut para.runs {
+            for item in &mut run.items {
+                match item {
+                    RunItem::Shape(shape) => fix_pos(&mut shape.pos),
+                    RunItem::Picture(picture) => fix_pos(&mut picture.pos),
+                    RunItem::Table(table) => fix_pos(&mut table.pos),
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -631,5 +676,46 @@ mod tests {
         assert_eq!(warnings[0].kind, hwp_model::WarningKind::NestingTooDeep);
         state.leave();
         assert!(state.enter(&mut warnings, Some(0)));
+    }
+
+    #[test]
+    fn header_footer_paper_pos_is_normalized_to_para_and_page() {
+        let mut paras = vec![hwp_model::Paragraph {
+            runs: vec![hwp_model::Run {
+                items: vec![
+                    hwp_model::RunItem::Shape(hwp_model::Shape {
+                        pos: hwp_model::Pos {
+                            treat_as_char: false,
+                            vert_rel_to: "PAPER".into(),
+                            horz_rel_to: "PAPER".into(),
+                            ..hwp_model::Pos::default()
+                        },
+                        ..hwp_model::Shape::default()
+                    }),
+                    hwp_model::RunItem::Shape(hwp_model::Shape {
+                        pos: hwp_model::Pos {
+                            treat_as_char: true,
+                            vert_rel_to: "PAPER".into(),
+                            horz_rel_to: "PAPER".into(),
+                            ..hwp_model::Pos::default()
+                        },
+                        ..hwp_model::Shape::default()
+                    }),
+                ],
+                ..hwp_model::Run::default()
+            }],
+            ..hwp_model::Paragraph::default()
+        }];
+        super::normalize_header_footer_pos(&mut paras);
+        let items = &paras[0].runs[0].items;
+        match (&items[0], &items[1]) {
+            (hwp_model::RunItem::Shape(floating), hwp_model::RunItem::Shape(inline)) => {
+                assert_eq!(floating.pos.vert_rel_to, "PARA");
+                assert_eq!(floating.pos.horz_rel_to, "PAGE");
+                assert_eq!(inline.pos.vert_rel_to, "PAPER");
+                assert_eq!(inline.pos.horz_rel_to, "PAPER");
+            }
+            _ => panic!("expected shapes"),
+        }
     }
 }

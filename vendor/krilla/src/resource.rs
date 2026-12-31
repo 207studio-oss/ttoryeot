@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::fmt::Debug;
+use std::fmt::{self, Debug, Write};
 use std::hash::Hash;
 use std::marker::PhantomData;
 
@@ -20,6 +20,42 @@ pub(crate) trait Resource {
 
 pub(crate) trait Resourceable: Cacheable {
     type Resource: Resource;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ResourceName {
+    bytes: [u8; 16],
+    len: u8,
+}
+
+impl ResourceName {
+    fn new(prefix: &str, number: ResourceNumber) -> Self {
+        let mut name = Self {
+            bytes: [0; 16],
+            len: 0,
+        };
+        write!(name, "{prefix}{number}").expect("resource name fits inline");
+        name
+    }
+}
+
+impl Write for ResourceName {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let start = usize::from(self.len);
+        let end = start + s.len();
+        self.bytes
+            .get_mut(start..end)
+            .ok_or(fmt::Error)?
+            .copy_from_slice(s.as_bytes());
+        self.len = end as u8;
+        Ok(())
+    }
+}
+
+impl NameExt for ResourceName {
+    fn to_pdf_name(&self) -> Name<'_> {
+        Name(&self.bytes[..usize::from(self.len)])
+    }
 }
 
 #[derive(Debug, Eq, PartialEq, Hash, Clone)]
@@ -194,7 +230,7 @@ impl ResourceDictionaryBuilder {
         }
     }
 
-    pub(crate) fn register_resource<T>(&mut self, obj: T) -> String
+    pub(crate) fn register_resource<T>(&mut self, obj: T) -> ResourceName
     where
         T: Resource,
     {
@@ -322,11 +358,11 @@ where
         self.entries.len() as u32
     }
 
-    fn name_from_number(num: ResourceNumber) -> String {
-        format!("{}{}", T::get_prefix(), num)
+    fn name_from_number(num: ResourceNumber) -> ResourceName {
+        ResourceName::new(T::get_prefix(), num)
     }
 
-    pub(crate) fn get_entries(&self) -> impl Iterator<Item = (String, Ref)> + '_ {
+    pub(crate) fn get_entries(&self) -> impl Iterator<Item = (ResourceName, Ref)> + '_ {
         self.entries
             .iter()
             .enumerate()
@@ -364,12 +400,12 @@ where
         })
     }
 
-    pub(crate) fn remap_with_name(&mut self, ref_: Ref) -> String {
+    pub(crate) fn remap_with_name(&mut self, ref_: Ref) -> ResourceName {
         Self::name_from_number(self.remap(ref_))
     }
 
-    fn name_from_number(num: ResourceNumber) -> String {
-        format!("{}{}", T::get_prefix(), num)
+    fn name_from_number(num: ResourceNumber) -> ResourceName {
+        ResourceName::new(T::get_prefix(), num)
     }
 
     pub(crate) fn into_resource_list(self) -> ResourceList<T> {

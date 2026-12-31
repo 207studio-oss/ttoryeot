@@ -37,31 +37,47 @@ impl RecordHeader {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Record {
+pub struct Record<D = Vec<u8>> {
     pub tag: u16,
     pub level: u16,
-    pub data: Vec<u8>,
-    pub children: Vec<Record>,
+    pub data: D,
+    pub children: Vec<Record<D>>,
 }
 
-impl Record {
+impl<D: AsRef<[u8]>> Record<D> {
     pub fn reader(&self) -> BinReader<'_> {
-        BinReader::new(&self.data)
+        BinReader::new(self.data.as_ref())
     }
 }
 
 pub fn parse_checked(data: &[u8], section: Option<u32>) -> (Vec<Record>, Vec<Warning>) {
     let mut warnings = Vec::new();
-    let records = parse_within(data, section, &Cell::new(MAX_RECORDS), &mut warnings);
-    (records, warnings)
+    let flat = parse_flat(data, section, &Cell::new(MAX_RECORDS), &mut warnings)
+        .into_iter()
+        .map(|record| Record {
+            tag: record.tag,
+            level: record.level,
+            data: record.data.to_vec(),
+            children: Vec::new(),
+        });
+    (build_tree(flat), warnings)
 }
 
-pub(crate) fn parse_within(
-    data: &[u8],
+pub(crate) fn parse_within<'a>(
+    data: &'a [u8],
     section: Option<u32>,
     budget: &Cell<usize>,
     warnings: &mut Vec<Warning>,
-) -> Vec<Record> {
+) -> Vec<Record<&'a [u8]>> {
+    build_tree(parse_flat(data, section, budget, warnings).into_iter())
+}
+
+pub(crate) fn parse_flat<'a>(
+    data: &'a [u8],
+    section: Option<u32>,
+    budget: &Cell<usize>,
+    warnings: &mut Vec<Warning>,
+) -> Vec<Record<&'a [u8]>> {
     let mut flat = Vec::new();
     let mut reader = BinReader::new(data);
     let mut truncated = |detail: String| {
@@ -93,7 +109,7 @@ pub(crate) fn parse_within(
         flat.push(Record {
             tag: header.tag,
             level: header.level,
-            data: reader.bytes(header.size).to_vec(),
+            data: reader.bytes(header.size),
             children: Vec::new(),
         });
         if header.size > available {
@@ -104,12 +120,23 @@ pub(crate) fn parse_within(
             break;
         }
     }
-    build_tree(flat)
+    flat
 }
 
-fn build_tree(flat: Vec<Record>) -> Vec<Record> {
+pub(crate) fn roots<D>(records: &[Record<D>]) -> impl Iterator<Item = &Record<D>> {
+    let mut floor = u16::MAX;
+    records.iter().filter(move |record| {
+        let root = record.level <= floor;
+        if root {
+            floor = record.level;
+        }
+        root
+    })
+}
+
+fn build_tree<D>(flat: impl Iterator<Item = Record<D>>) -> Vec<Record<D>> {
     let mut roots = Vec::new();
-    let mut stack: Vec<Record> = Vec::new();
+    let mut stack: Vec<Record<D>> = Vec::new();
     for record in flat {
         while stack
             .last()
@@ -127,7 +154,7 @@ fn build_tree(flat: Vec<Record>) -> Vec<Record> {
     roots
 }
 
-fn attach(roots: &mut Vec<Record>, stack: &mut [Record], record: Record) {
+fn attach<D>(roots: &mut Vec<Record<D>>, stack: &mut [Record<D>], record: Record<D>) {
     if let Some(parent) = stack.last_mut() {
         parent.children.push(record);
     } else {

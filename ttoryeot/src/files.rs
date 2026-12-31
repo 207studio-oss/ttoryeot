@@ -46,7 +46,7 @@ pub fn replace_file_if_unchanged(path: &Path, bytes: &[u8], expected: &[u8]) -> 
     })
 }
 
-pub(crate) fn replace_file_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn replace_file_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_over(path, bytes, false, || Ok(()))
 }
 

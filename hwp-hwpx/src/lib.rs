@@ -41,13 +41,13 @@ pub fn parse(bytes: &[u8], options: &ParseOptions) -> Result<Parsed, Fatal> {
     let mut warnings = Vec::new();
     let opened = crypt::unlock(&zip, options.password.as_deref(), &mut warnings)?;
     let encrypted = !opened.is_empty();
-    let zip = Package::new(zip, opened);
+    let zip = Package::transient(zip, opened);
     let mut document = Document {
         wchar_positions: true,
         ..Document::default()
     };
     let mut declared_sections = None;
-    match zip.read(HEADER_PATH).map(|data| dom::parse(&data)) {
+    match zip.part(HEADER_PATH).map(|data| dom::parse(&data)) {
         Some(Some(root)) => {
             if root.depth_limited {
                 warnings.push(Warning::new(
@@ -86,7 +86,7 @@ pub fn parse(bytes: &[u8], options: &ParseOptions) -> Result<Parsed, Fatal> {
     let mut parsed_sections = Vec::new();
     for (index, name) in &sections {
         let section = Some(*index);
-        let Some(data) = zip.read(name) else {
+        let Some(data) = zip.part(name) else {
             warnings.push(Warning::new(
                 WarningKind::SectionUnreadable,
                 section,
@@ -133,7 +133,7 @@ pub fn parse(bytes: &[u8], options: &ParseOptions) -> Result<Parsed, Fatal> {
 }
 
 fn read_version(zip: &Package<'_>) -> Option<String> {
-    let data = zip.read(VERSION_PATH)?;
+    let data = zip.part(VERSION_PATH)?;
     let root = dom::parse(&data)?;
     let part = |name: &str| root.attr(name).unwrap_or("0").to_string();
     root.attr("major")?;
@@ -172,6 +172,7 @@ fn read_metadata(root: &dom::Node) -> Metadata {
 struct Package<'a> {
     zip: zip::MiniZip<'a>,
     parts: RefCell<BTreeMap<String, Option<Arc<Vec<u8>>>>>,
+    transient: bool,
 }
 
 impl<'a> Package<'a> {
@@ -183,17 +184,40 @@ impl<'a> Package<'a> {
         Self {
             zip,
             parts: RefCell::new(parts),
+            transient: false,
         }
     }
 
-    fn read(&self, name: &str) -> Option<Arc<Vec<u8>>> {
-        let limit = if [HEADER_PATH, CONTENT_PATH, VERSION_PATH].contains(&name)
+    fn transient(zip: zip::MiniZip<'a>, opened: BTreeMap<String, Option<Vec<u8>>>) -> Self {
+        Self {
+            transient: true,
+            ..Self::new(zip, opened)
+        }
+    }
+
+    fn limit(name: &str) -> u64 {
+        if [HEADER_PATH, CONTENT_PATH, VERSION_PATH].contains(&name)
             || name.starts_with(MASTER_PAGE_PREFIX)
         {
             MAX_XML_PART_SIZE
         } else {
             u64::MAX
-        };
+        }
+    }
+
+    fn part(&self, name: &str) -> Option<Arc<Vec<u8>>> {
+        if !self.transient {
+            return self.read(name);
+        }
+        let limit = Self::limit(name);
+        let opened = self.parts.borrow_mut().remove(name);
+        opened
+            .unwrap_or_else(|| self.zip.read_within(name, limit).map(Arc::new))
+            .filter(|data| data.len() as u64 <= limit)
+    }
+
+    fn read(&self, name: &str) -> Option<Arc<Vec<u8>>> {
+        let limit = Self::limit(name);
         self.parts
             .borrow_mut()
             .entry(name.to_string())
@@ -275,7 +299,7 @@ struct Content {
 }
 
 fn read_content(zip: &Package<'_>) -> Content {
-    let Some(root) = zip.read(CONTENT_PATH).and_then(|data| dom::parse(&data)) else {
+    let Some(root) = zip.part(CONTENT_PATH).and_then(|data| dom::parse(&data)) else {
         return Content::default();
     };
     let mut nodes = Vec::new();
@@ -432,6 +456,9 @@ fn shared_picture(
     pictures
         .entry(href.to_string())
         .or_insert_with(|| {
+            if !is_metafile(href, &data) {
+                return data;
+            }
             let picture = hwp_model::wmf::picture_data((*data).clone(), href, id, warnings);
             if picture == *data {
                 data
@@ -440,6 +467,17 @@ fn shared_picture(
             }
         })
         .clone()
+}
+
+fn is_metafile(href: &str, data: &[u8]) -> bool {
+    let named = href.rsplit_once('.').is_some_and(|(_, extension)| {
+        extension.eq_ignore_ascii_case("wmf") || extension.eq_ignore_ascii_case("emf")
+    });
+    named
+        || data.starts_with(&[0xd7, 0xcd, 0xc6, 0x9a])
+        || data.starts_with(&[0x01, 0x00, 0x09, 0x00])
+        || data.starts_with(&[0x02, 0x00, 0x09, 0x00])
+        || (data.starts_with(&[0x01, 0x00, 0x00, 0x00]) && data.get(40..44) == Some(b" EMF"))
 }
 
 pub(crate) fn narrow(value: i64) -> i32 {

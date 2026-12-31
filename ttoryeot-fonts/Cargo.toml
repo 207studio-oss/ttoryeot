@@ -1,0 +1,19 @@
+[package]
+name = "ttoryeot-fonts"
+version.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license = "AGPL-3.0-only"
+repository.workspace = true
+homepage.workspace = true
+description = "Font index, width profiles and substitution rules for HWP documents"
+readme = "../README.md"
+
+[dependencies]
+hwp-model.workspace = true
+krilla = { package = "ttoryeot-krilla", path = "../vendor/krilla", version = "=0.8.2" }
+skrifa = "0.42"
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+tempfile = { version = "3", default-features = false }

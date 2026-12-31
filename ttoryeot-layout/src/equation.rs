@@ -3,21 +3,46 @@ use crate::scene::{self, GlyphRun, Item, PathOp, Rect, Stroke};
 use crate::subst::Rules;
 use hwp_model::Equation;
 use hwp_model::FontFace;
+use std::collections::HashMap;
 pub(crate) use ttoryeot_equation::baseline_fraction;
 use ttoryeot_equation::{Face, FaceKind, Frame, Metrics, typeset};
 
-pub(crate) fn items(fonts: &mut FontBook, equation: &Equation, rect: Rect) -> Vec<Item> {
-    let Some(faces) = Faces::resolve(fonts, Rules::builtin(), &equation.font) else {
-        return Vec::new();
-    };
-    let size = crate::layout::pt(equation.size).max(1.0);
-    let mut painter = Painter::new(fonts, faces);
-    let Some(frame) = typeset(equation, size, painter.faces.pua, &mut painter) else {
-        return Vec::new();
-    };
-    painter.ops(&frame, rect, baseline_fraction(equation), equation.color)
+type EquationKey = (String, String, u64, u64, u32);
+
+#[derive(Default)]
+pub(crate) struct EquationCache {
+    frames: HashMap<EquationKey, Option<(Faces, Frame)>>,
 }
 
+impl EquationCache {
+    pub(crate) fn items(
+        &mut self,
+        fonts: &mut FontBook,
+        equation: &Equation,
+        rect: Rect,
+    ) -> Vec<Item> {
+        let key = (
+            equation.script.clone(),
+            equation.font.clone(),
+            equation.size.to_bits(),
+            equation.baseline.to_bits(),
+            equation.color,
+        );
+        let laid_out = self.frames.entry(key).or_insert_with(|| {
+            let faces = Faces::resolve(fonts, Rules::builtin(), &equation.font)?;
+            let size = crate::layout::pt(equation.size).max(1.0);
+            let mut painter = Painter::new(fonts, faces);
+            let frame = typeset(equation, size, faces.pua, &mut painter)?;
+            Some((faces, frame))
+        });
+        let Some((faces, frame)) = laid_out else {
+            return Vec::new();
+        };
+        Painter::new(fonts, *faces).ops(frame, rect, baseline_fraction(equation), equation.color)
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Faces {
     pua: bool,
     math: (FaceId, bool),

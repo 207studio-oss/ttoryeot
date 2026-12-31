@@ -107,7 +107,7 @@ printf '\npub fn read() -> Option<String> { std::env::var("X").ok() }\n' >> "$wo
 expect_violation '엔진의 환경 변수' '환경 변수'
 
 fresh
-printf '\npub const FONTS: &str = "/System/Library/Fonts";\n' >> "$work/tree/ttoryeot-layout/src/fonts.rs"
+printf '\npub const FONTS: &str = "/System/Library/Fonts";\n' >> "$work/tree/ttoryeot-fonts/src/fonts.rs"
 expect_violation '엔진의 운영체제 경로' '운영체제 경로'
 
 fresh

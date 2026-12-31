@@ -1,9 +1,14 @@
 mod block;
+#[cfg(test)]
+mod border_tests;
+#[cfg(test)]
+mod decor_tests;
 mod incremental;
 pub use incremental::ParagraphCache;
 mod index;
 mod object;
 mod page_border;
+mod para_border;
 mod record;
 #[cfg(test)]
 mod regressions;
@@ -11,17 +16,18 @@ mod table;
 pub(crate) mod text;
 
 use crate::components::{Kind, PageComponents};
-use crate::fonts::{FaceId, FontBook};
+use crate::fonts::{FaceId, FontBook, GlyphInfo};
 use crate::scene::{self, Item, PathOp};
 use crate::subst::Rules;
 use hwp_model::{
-    Bullet, CharPr, Document, LineSeg, Note, Numbering, ParaPr, Paragraph, RunItem, Section, TabPr,
-    line_ranges,
+    Blob, Border, Bullet, CharPr, ColumnDef, Document, LineSeg, Note, Numbering, ParaPr, Paragraph,
+    RunItem, Section, TabPr, line_ranges,
 };
+use para_border::PendingParaBorder;
 use record::Flags;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
-use text::{Atom, Style};
+use text::{Atom, Lang, Style};
 
 pub(crate) fn pt(value: f64) -> f32 {
     (value / 100.0) as f32
@@ -54,6 +60,128 @@ fn default_para_pr() -> &'static ParaPr {
     VALUE.get_or_init(ParaPr::default)
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct ColumnTrack {
+    pub slots: Vec<(f32, f32)>,
+    pub dividers: Vec<f32>,
+}
+
+impl ColumnTrack {
+    fn resolve(
+        def: Option<&ColumnDef>,
+        fallback_count: usize,
+        fallback_gap: f32,
+        body: scene::Rect,
+        odd_page: bool,
+    ) -> Self {
+        let count = def
+            .map_or(fallback_count, |def| def.count.max(1) as usize)
+            .max(1);
+        if count == 1 {
+            return Self {
+                slots: vec![(0.0, body.width)],
+                dividers: Vec::new(),
+            };
+        }
+        let spans = def
+            .and_then(|def| uneven_spans(def, count, fallback_gap, body.width))
+            .unwrap_or_else(|| {
+                let gap = def.map_or(fallback_gap, |def| pt(def.gap).max(0.0));
+                let width = ((body.width - gap * (count - 1) as f32) / count as f32).max(0.0);
+                vec![(width, gap); count]
+            });
+        let mut slots = Vec::with_capacity(count);
+        let mut dividers = Vec::with_capacity(count - 1);
+        let mut offset = 0.0;
+        for (index, (width, gap)) in spans.into_iter().enumerate() {
+            slots.push((offset, width));
+            if index + 1 < count {
+                dividers.push(body.x + offset + width + gap / 2.0);
+            }
+            offset += width + gap;
+        }
+        if def.is_some_and(|def| match def.direction.as_str() {
+            "RIGHT" => true,
+            "MIRROR" => !odd_page,
+            _ => false,
+        }) {
+            slots.reverse();
+        }
+        Self { slots, dividers }
+    }
+
+    fn is_uneven(&self) -> bool {
+        self.slots
+            .windows(2)
+            .any(|pair| (pair[0].1 - pair[1].1).abs() > 0.01)
+    }
+}
+
+fn uneven_spans(
+    def: &ColumnDef,
+    count: usize,
+    fallback_gap: f32,
+    body_width: f32,
+) -> Option<Vec<(f32, f32)>> {
+    if def.same_width || def.widths.len() != count {
+        return None;
+    }
+    let widths: f64 = def.widths.iter().sum();
+    let gaps = def
+        .gaps
+        .get(..count - 1)
+        .filter(|gaps| gaps.iter().any(|&gap| gap > 0.0));
+    if let Some(gaps) = gaps {
+        let total = widths + gaps.iter().sum::<f64>();
+        let scale = body_width / total as f32;
+        return (total > 0.0).then(|| {
+            def.widths
+                .iter()
+                .enumerate()
+                .map(|(index, &width)| {
+                    let gap = gaps.get(index).copied().unwrap_or(0.0);
+                    (
+                        (width as f32 * scale).max(0.0),
+                        (gap as f32 * scale).max(0.0),
+                    )
+                })
+                .collect()
+        });
+    }
+    let gap = if def.gap > 0.0 {
+        pt(def.gap)
+    } else {
+        fallback_gap
+    };
+    let available = (body_width - gap * (count - 1) as f32).max(0.0);
+    (widths > 0.0).then(|| {
+        def.widths
+            .iter()
+            .map(|&width| (available * (width / widths) as f32, gap))
+            .collect()
+    })
+}
+
+struct ColumnZone<'a> {
+    page: usize,
+    def: &'a ColumnDef,
+    top: f32,
+    bottom: f32,
+}
+
+fn first_column_run_height(para: &Paragraph) -> f64 {
+    let mut prev = -1.0;
+    let mut bottom = 0.0f64;
+    for seg in &para.line_segs {
+        if prev >= 0.0 && seg.vertpos < prev - 0.5 {
+            break;
+        }
+        prev = seg.vertpos;
+        bottom = bottom.max(seg.vertpos + seg.vertsize);
+    }
+    bottom
+}
+
 struct PageOut {
     width: f32,
     height: f32,
@@ -61,6 +189,7 @@ struct PageOut {
     back: Vec<Item>,
     items: Vec<Item>,
     text: Vec<String>,
+    decor: usize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -78,6 +207,8 @@ struct FootnoteSpot<'a> {
     width: f32,
 }
 type Decoded = (Arc<scene::ImageData>, (u32, u32));
+type FoundGlyph = Option<(FaceId, GlyphInfo)>;
+pub(crate) type Grid = Arc<(Vec<f64>, Vec<f64>)>;
 
 pub struct Layout {
     pub pages: Vec<scene::Page>,
@@ -106,6 +237,7 @@ pub(crate) struct Renderer<'a> {
     pages: Vec<PageOut>,
     paragraph_spans: Vec<ParagraphSpan>,
     records_text: bool,
+    discards_items: bool,
     rec: record::Recorder,
     page: Option<usize>,
     behind: bool,
@@ -115,12 +247,15 @@ pub(crate) struct Renderer<'a> {
     floats: Vec<scene::Rect>,
     column: usize,
     column_count: usize,
-    column_width: f32,
-    column_step: f32,
+    columns: ColumnTrack,
+    column_def: Option<&'a ColumnDef>,
+    column_fallback: (usize, f32),
+    para_border: Option<PendingParaBorder<'a>>,
     text_clip_bottom: Option<f32>,
     in_body: bool,
     total_pages: Option<usize>,
     saw_early_total: bool,
+    lowest_early_total: usize,
     tab_interval: f32,
     page_hide: HashMap<usize, Hiding>,
     page_num_spec: HashMap<usize, (&'a str, &'a str, &'a str)>,
@@ -131,15 +266,27 @@ pub(crate) struct Renderer<'a> {
     placed_footnotes: HashSet<usize>,
     endnotes: Vec<&'a Note>,
     collected_endnotes: HashSet<usize>,
-    styles: HashMap<(i32, &'static str, bool), Style>,
+    styles: HashMap<(i32, bool), [Option<Style>; Lang::COUNT]>,
+    last_style: Option<((i32, Lang, bool), Style)>,
     glyph_fallbacks: Option<Vec<FaceId>>,
+    fallback_glyphs: HashMap<(Option<FaceId>, char), FoundGlyph>,
+    metafile_glyphs: HashMap<char, FoundGlyph>,
+    tab_stops: HashMap<(usize, u32), Arc<text::TabStops<'a>>>,
+    bins: HashMap<&'a str, &'a Blob>,
+    equations: crate::equation::EquationCache,
+    cell_blocks: HashMap<(usize, u64, bool), block::Block<'a>>,
     images: HashMap<String, Option<Decoded>>,
-    grids: HashMap<usize, (Vec<f64>, Vec<f64>)>,
+    filtered_images: HashMap<(String, scene::ImageEffect), Arc<scene::ImageData>>,
+    metafiles: HashMap<String, Option<Arc<hwp_model::metafile::Metafile>>>,
+    grids: HashMap<usize, Grid>,
     table_indexes: HashMap<usize, Arc<index::TableIndex>>,
     shape_sizes: HashMap<(usize, bool), (f32, f32)>,
     current_note: Option<String>,
     para_bottom: f64,
-    column_extents: BTreeMap<usize, (f32, f32)>,
+    column_zones: Vec<ColumnZone<'a>>,
+    active_zone: Option<usize>,
+    zone_top: f64,
+    zone_bottom: f64,
     stack_shift: f64,
     stacked_bottom: Option<f64>,
     #[cfg(test)]
@@ -168,6 +315,7 @@ impl<'a> Renderer<'a> {
             pages: Vec::new(),
             paragraph_spans: Vec::new(),
             records_text: false,
+            discards_items: false,
             rec: record::Recorder::default(),
             page: None,
             behind: false,
@@ -177,12 +325,15 @@ impl<'a> Renderer<'a> {
             floats: Vec::new(),
             column: 0,
             column_count: 1,
-            column_width: 0.0,
-            column_step: 0.0,
+            columns: ColumnTrack::default(),
+            column_def: None,
+            column_fallback: (1, 0.0),
+            para_border: None,
             text_clip_bottom: None,
             in_body: false,
             total_pages: None,
             saw_early_total: false,
+            lowest_early_total: usize::MAX,
             tab_interval: 40.0,
             page_hide: HashMap::new(),
             page_num_spec: HashMap::new(),
@@ -194,14 +345,32 @@ impl<'a> Renderer<'a> {
             endnotes: Vec::new(),
             collected_endnotes: HashSet::new(),
             styles: HashMap::new(),
+            last_style: None,
             glyph_fallbacks: None,
+            fallback_glyphs: HashMap::new(),
+            metafile_glyphs: HashMap::new(),
+            tab_stops: HashMap::new(),
+            bins: {
+                let mut bins = HashMap::new();
+                for blob in &doc.bins {
+                    bins.entry(blob.id.as_str()).or_insert(blob);
+                }
+                bins
+            },
+            equations: Default::default(),
+            cell_blocks: HashMap::new(),
             images: HashMap::new(),
+            filtered_images: HashMap::new(),
+            metafiles: HashMap::new(),
             grids: HashMap::new(),
             table_indexes: HashMap::new(),
             shape_sizes: HashMap::new(),
             current_note: None,
             para_bottom: 0.0,
-            column_extents: BTreeMap::new(),
+            column_zones: Vec::new(),
+            active_zone: None,
+            zone_top: 0.0,
+            zone_bottom: 0.0,
             stack_shift: 0.0,
             stacked_bottom: None,
             #[cfg(test)]
@@ -227,11 +396,23 @@ impl<'a> Renderer<'a> {
         self
     }
 
+    pub(crate) fn discarding_items(mut self) -> Self {
+        self.discards_items = true;
+        self
+    }
+
+    fn needs_total_pass(&self) -> bool {
+        self.total_pages.is_none()
+            && self.saw_early_total
+            && self.lowest_early_total != self.pages.len()
+    }
+
     pub(crate) fn layout(mut self) -> Layout {
         self.total_pages = None;
         self.saw_early_total = false;
+        self.lowest_early_total = usize::MAX;
         self.layout_pass(None);
-        if self.saw_early_total {
+        if self.needs_total_pass() {
             self.total_pages = Some(self.pages.len());
             self.layout_pass(None);
         }
@@ -258,8 +439,13 @@ impl<'a> Renderer<'a> {
             .zip(scales)
             .map(|(page, scale)| {
                 text.push(page.text);
-                let mut items = page.back;
-                items.extend(page.items);
+                let items = if page.back.is_empty() {
+                    page.items
+                } else {
+                    let mut items = page.back;
+                    items.extend(page.items);
+                    items
+                };
                 scene::Page {
                     width: page.width,
                     height: page.height,
@@ -303,30 +489,37 @@ impl<'a> Renderer<'a> {
         self.endnotes.clear();
         self.collected_endnotes.clear();
         self.shape_sizes.clear();
-        self.column_extents.clear();
+        self.column_zones.clear();
+        self.active_zone = None;
+        self.zone_top = 0.0;
+        self.zone_bottom = 0.0;
+        self.cell_blocks.clear();
         self.in_body = true;
+        self.para_border = None;
         let doc = self.doc;
         for (index, section) in doc.sections.iter().enumerate() {
             self.set_tab_interval(section);
+            let page = &section.page;
+            let body = body_rect(page);
+            let origin = (body.x, body.y);
+            let fallback_count = section.columns.max(1) as usize;
+            let fallback_gap = if fallback_count > 1 {
+                pt(section.column_gap)
+            } else {
+                0.0
+            };
+            self.column_fallback = (fallback_count, fallback_gap);
+            self.column_def = section
+                .paragraphs
+                .first()
+                .and_then(|para| para.columns.as_ref());
+            self.column = 0;
             self.new_page(section, index);
             let first_page = self.pages.len() - 1;
             self.object_bottom = 0.0;
             self.object_top = 0.0;
             self.stack_shift = 0.0;
             self.stacked_bottom = None;
-            let page = &section.page;
-            let body = body_rect(page);
-            let origin = (body.x, body.y);
-            self.column_count = section.columns.max(1) as usize;
-            self.column = 0;
-            let gap = if self.column_count > 1 {
-                pt(section.column_gap)
-            } else {
-                0.0
-            };
-            self.column_width =
-                (body.width - gap * (self.column_count - 1) as f32) / self.column_count as f32;
-            self.column_step = self.column_width + gap;
             let mut last_vert = -1.0;
             self.para_bottom = 0.0;
             let mut after_flowed = false;
@@ -335,6 +528,35 @@ impl<'a> Renderer<'a> {
                     self.stacked_bottom = Some(self.para_bottom + self.stack_shift);
                 }
                 after_flowed = para.line_segs.is_empty();
+                if paragraph > 0
+                    && let Some(def) = para.columns.as_ref()
+                {
+                    self.flush_para_border();
+                    let pp = self.para_pr(para.para_pr_id);
+                    let body_h = body_height(&section.page);
+                    let first_run = first_column_run_height(para);
+                    let next_top = self.zone_top + self.zone_bottom;
+                    let needs_page = (para.page_break || pp.page_break_before)
+                        || (self.zone_bottom > 0.0
+                            && (next_top + first_run > body_h + 0.5
+                                || (first_run == 0.0 && next_top >= body_h - 0.5)));
+                    self.column_def = Some(def);
+                    self.column = 0;
+                    if needs_page {
+                        self.new_page(section, index);
+                    } else {
+                        self.zone_top = next_top;
+                        self.zone_bottom = 0.0;
+                        self.active_zone = None;
+                        self.resolve_columns(section);
+                    }
+                    last_vert = -1.0;
+                    self.para_bottom = 0.0;
+                    self.object_bottom = 0.0;
+                    self.object_top = 0.0;
+                    self.stack_shift = 0.0;
+                    self.stacked_bottom = None;
+                }
                 let start = self.pages.len() - 1;
                 let drawn = self.drawn_items(start);
                 if let Some(cache) = cache.as_deref_mut() {
@@ -347,7 +569,13 @@ impl<'a> Renderer<'a> {
                         &mut last_vert,
                     );
                 } else {
-                    self.layout_paragraph(para, origin, self.column_width, section, &mut last_vert);
+                    self.layout_paragraph(
+                        para,
+                        origin,
+                        self.col_width(self.column),
+                        section,
+                        &mut last_vert,
+                    );
                 }
                 let last_page = self.pages.len() - 1;
                 let moved = last_page > start && self.drawn_items(start) == drawn;
@@ -358,14 +586,21 @@ impl<'a> Renderer<'a> {
                     last_page,
                 });
             }
+            self.flush_para_border();
             if index + 1 == doc.sections.len() {
                 self.layout_endnotes(origin, section, &mut last_vert);
+                self.flush_para_border();
             }
-            self.draw_column_lines(section, first_page, origin.0);
+            self.draw_column_lines(first_page, body);
             self.column_count = 1;
             self.column = 0;
+            self.columns = ColumnTrack::default();
+            self.column_def = None;
         }
         self.in_body = false;
+        if self.needs_total_pass() {
+            return;
+        }
         self.draw_footnotes();
         self.draw_page_furniture();
     }
@@ -382,7 +617,7 @@ impl<'a> Renderer<'a> {
                     renderer.layout_paragraph(
                         para,
                         origin,
-                        renderer.column_width,
+                        renderer.col_width(renderer.column),
                         section,
                         last_vert,
                     );
@@ -408,10 +643,12 @@ impl<'a> Renderer<'a> {
     }
 
     fn drawn_items(&self, page: usize) -> usize {
-        self.pages[page].back.len() + self.pages[page].items.len()
+        let page = &self.pages[page];
+        page.back.len() + page.items.len() - page.decor
     }
 
     fn new_page(&mut self, section: &Section, index: usize) {
+        self.flush_para_border();
         self.pages.push(PageOut {
             width: pt(section.page.width),
             height: pt(section.page.height),
@@ -419,16 +656,56 @@ impl<'a> Renderer<'a> {
             back: Vec::new(),
             items: Vec::new(),
             text: Vec::new(),
+            decor: 0,
         });
         let index = self.pages.len() - 1;
         self.page = Some(index);
         self.floats.clear();
+        self.zone_top = 0.0;
+        self.zone_bottom = 0.0;
+        self.active_zone = None;
+        self.resolve_columns(section);
         let out = &self.pages[index];
         self.rec
             .new_page(index, out.width, out.height, body_rect(&section.page));
     }
 
+    fn column_track(&self, section: &Section, page: usize) -> ColumnTrack {
+        let (count, gap) = self.column_fallback;
+        ColumnTrack::resolve(
+            self.column_def,
+            count,
+            gap,
+            body_rect(&section.page),
+            self.page_number(page).rem_euclid(2) == 1,
+        )
+    }
+
+    fn resolve_columns(&mut self, section: &Section) {
+        let Some(page) = self.page else {
+            return;
+        };
+        self.columns = self.column_track(section, page);
+        self.column_count = self.columns.slots.len();
+        if self.column >= self.column_count {
+            self.column = 0;
+        }
+    }
+
+    fn col_offset(&self, col: usize) -> f32 {
+        self.columns.slots.get(col).map_or(0.0, |slot| slot.0)
+    }
+
+    fn col_width(&self, col: usize) -> f32 {
+        self.columns.slots.get(col).map_or(0.0, |slot| slot.1)
+    }
+
+    fn col_dividers(&self) -> &[f32] {
+        &self.columns.dividers
+    }
+
     fn next_column(&mut self, section: &Section, same_page: bool) {
+        self.flush_para_border();
         if same_page && self.column + 1 < self.column_count {
             self.column += 1;
         } else {
@@ -453,6 +730,9 @@ impl<'a> Renderer<'a> {
         if let Some(page) = self.page {
             self.rec.observe(&item);
             self.rec.paint(page, &item);
+        }
+        if self.discards_items {
+            return;
         }
         if let Some(page) = self.page.and_then(|index| self.pages.get_mut(index)) {
             if behind {
@@ -542,40 +822,51 @@ impl<'a> Renderer<'a> {
         if self.column_count < 2 || !self.in_body {
             return;
         }
-        if let Some(page) = self.page {
-            let extent = self.column_extents.entry(page).or_insert((top, bottom));
-            extent.0 = extent.0.min(top);
-            extent.1 = extent.1.max(bottom);
+        let (Some(page), Some(def)) = (self.page, self.column_def) else {
+            return;
+        };
+        if let Some(index) = self.active_zone
+            && let Some(zone) = self.column_zones.get_mut(index)
+            && zone.page == page
+            && std::ptr::eq(zone.def, def)
+        {
+            zone.top = zone.top.min(top);
+            zone.bottom = zone.bottom.max(bottom);
+        } else {
+            self.active_zone = Some(self.column_zones.len());
+            self.column_zones.push(ColumnZone {
+                page,
+                def,
+                top,
+                bottom,
+            });
         }
     }
 
-    fn draw_column_lines(&mut self, section: &Section, first_page: usize, left: f32) {
-        let Some(columns) = section
-            .paragraphs
+    fn draw_column_lines(&mut self, first_page: usize, body: scene::Rect) {
+        let (count, gap) = self.column_fallback;
+        let zones: Vec<(usize, &'a ColumnDef, f32, f32)> = self
+            .column_zones
             .iter()
-            .find_map(|para| para.columns.as_ref())
-        else {
-            return;
-        };
-        let border = hwp_model::Border {
-            border_type: match columns.line_type.as_str() {
-                "DOT" => "DASH".to_string(),
-                other => other.to_string(),
-            },
-            width: columns.line_width,
-            color: columns.line_color,
-        };
-        let gap = self.column_step - self.column_width;
-        let extents: Vec<(usize, (f32, f32))> = self
-            .column_extents
-            .range(first_page..)
-            .map(|(page, extent)| (*page, *extent))
+            .filter(|zone| zone.page >= first_page && zone.def.count > 1)
+            .map(|zone| (zone.page, zone.def, zone.top, zone.bottom))
             .collect();
+        if zones.is_empty() {
+            return;
+        }
         let page = self.page;
-        for (index, (top, bottom)) in extents {
+        for (index, columns, top, bottom) in zones {
+            let border = Border {
+                border_type: match columns.line_type.as_str() {
+                    "DOT" => "DASH".to_string(),
+                    other => other.to_string(),
+                },
+                width: columns.line_width,
+                color: columns.line_color,
+            };
+            let odd = self.page_number(index).rem_euclid(2) == 1;
             self.page = Some(index);
-            for column in 1..self.column_count {
-                let x = left + column as f32 * self.column_step - gap / 2.0;
+            for x in ColumnTrack::resolve(Some(columns), count, gap, body, odd).dividers {
                 self.border_line(&border, (x, top), (x, bottom));
             }
         }
@@ -793,9 +1084,9 @@ impl<'a> Renderer<'a> {
         let spot = FootnoteSpot {
             note,
             column: self.column,
-            x: body.x + self.column as f32 * self.column_step,
-            width: if self.column_width > 0.0 {
-                self.column_width
+            x: body.x + self.col_offset(self.column),
+            width: if self.col_width(self.column) > 0.0 {
+                self.col_width(self.column)
             } else {
                 body.width
             },
@@ -857,21 +1148,15 @@ impl<'a> Renderer<'a> {
                 let mut y = bottom
                     - heights.iter().sum::<f32>()
                     - between * in_column.len().saturating_sub(1) as f32;
-                if shape.line_type != 0 {
-                    let line_width = mm(shape.line_width);
-                    let length = width.min(if shape.line_length < 0.0 {
-                        50.0 * 72.0 / 25.4
-                    } else {
-                        pt(shape.line_length)
-                    });
-                    let line_y = y - pt(shape.below_line) - 2.0 * line_width;
-                    self.line(
-                        (column_x, line_y),
-                        (column_x + length, line_y),
-                        line_width,
-                        shape.line_color,
-                        Vec::new(),
-                    );
+                let length = footnote_line_length(shape.line_length, width);
+                if shape.line_type != 0 && length > 0.0 {
+                    let line_y = y - pt(shape.below_line) - 2.0 * mm(shape.line_width);
+                    let border = Border {
+                        border_type: footnote_line_kind(shape.line_type).to_string(),
+                        width: shape.line_width,
+                        color: shape.line_color,
+                    };
+                    self.border_line(&border, (column_x, line_y), (column_x + length, line_y));
                 }
                 for (&&FootnoteSpot { note, .. }, height) in in_column.iter().zip(&heights) {
                     self.numbered(note, |renderer| {
@@ -922,13 +1207,34 @@ impl<'a> Renderer<'a> {
     ) {
         if para.line_segs.is_empty() {
             let pp = self.para_pr(para.para_pr_id);
-            let width = f64::from(avail_width) * 100.0;
-            let fresh =
-                (para.page_break || pp.page_break_before || para.column_break) && *last_vert >= 0.0;
+            let forced_page = (para.page_break || pp.page_break_before) && *last_vert >= 0.0;
+            let fresh = forced_page || (para.column_break && *last_vert >= 0.0);
             let start = if fresh { 0.0 } else { self.para_bottom };
-            let mut segs = self.flow_segs(para, width, start + pp.prev);
+            let uneven = self.column_count > 1 && self.columns.is_uneven();
             let body_height = body_height(&section.page);
+            let mut zone_height = (body_height - self.zone_top).max(0.0);
+            let mut page = self.page.unwrap_or(0);
+            let mut column = self.column;
+            let mut width = avail_width;
+            if fresh {
+                column = if !forced_page && column + 1 < self.column_count {
+                    column + 1
+                } else {
+                    page += 1;
+                    zone_height = body_height;
+                    0
+                };
+                if uneven {
+                    width = self
+                        .column_track(section, page)
+                        .slots
+                        .get(column)
+                        .map_or(width, |slot| slot.1);
+                }
+            }
             let stream = self.atoms(para);
+            let mut segs =
+                self.flow_atoms(para, &stream, f64::from(width) * 100.0, start + pp.prev, 0);
             let mut notes: Vec<&'a Note> = self
                 .page
                 .filter(|_| !fresh)
@@ -939,25 +1245,77 @@ impl<'a> Renderer<'a> {
                 .map(|spot| spot.note)
                 .collect();
             let mut offset = 0.0;
-            for (index, range) in line_ranges(&segs, stream.len()).into_iter().enumerate() {
-                let line_notes: Vec<&'a Note> = stream[range]
+            let mut index = 0;
+            while let Some(seg) = segs.get(index) {
+                let from = usize::try_from(seg.textpos).unwrap_or(0).min(stream.len());
+                let to = segs.get(index + 1).map_or(stream.len(), |next| {
+                    usize::try_from(next.textpos)
+                        .unwrap_or(0)
+                        .clamp(from, stream.len())
+                });
+                let line_notes: Vec<&'a Note> = stream[from..to]
                     .iter()
                     .filter_map(|atom| atom.note.filter(|note| !note.endnote))
                     .collect();
                 let mut with_line = notes.clone();
                 with_line.extend(line_notes.iter().copied());
-                let reserve = self.footnote_reserve(&with_line, section, avail_width);
+                let reserve = self.footnote_reserve(&with_line, section, width);
+                let total_segs = segs.len();
                 let seg = &mut segs[index];
                 seg.vertpos -= offset;
-                if seg.vertpos > 0.0 && seg.vertpos + seg.vertsize > body_height - reserve {
-                    offset += seg.vertpos;
-                    seg.vertpos = 0.0;
+                let need = if index + 1 < total_segs {
+                    seg.vertsize + seg.spacing
+                } else {
+                    seg.vertsize
+                };
+                let has_splittable_table = stream[from..to].iter().any(|atom| {
+                    matches!(
+                        atom.object,
+                        Some(RunItem::Table(table))
+                            if !atom.filler
+                                && table.pos.treat_as_char
+                                && table.page_break_mode != "NONE"
+                                && table.rows > 1
+                    )
+                });
+                if !has_splittable_table
+                    && seg.vertpos > 0.0
+                    && seg.vertpos + need > zone_height - reserve
+                {
                     notes.clear();
+                    let vertpos = seg.vertpos + offset;
+                    column = if column + 1 < self.column_count {
+                        column + 1
+                    } else {
+                        page += 1;
+                        zone_height = body_height;
+                        0
+                    };
+                    let next_width = if uneven {
+                        self.column_track(section, page)
+                            .slots
+                            .get(column)
+                            .map_or(width, |slot| slot.1)
+                    } else {
+                        width
+                    };
+                    if (next_width - width).abs() > 0.01 {
+                        width = next_width;
+                        segs.truncate(index);
+                        let rest = f64::from(width) * 100.0;
+                        segs.extend(self.flow_atoms(para, &stream, rest, 0.0, from));
+                        offset = 0.0;
+                        continue;
+                    }
+                    offset = vertpos;
+                    seg.vertpos = 0.0;
                 }
                 notes.extend(line_notes);
+                index += 1;
             }
-            self.layout_lines(
+            self.layout_stream(
                 para,
+                stream,
                 &segs,
                 true,
                 origin,
@@ -996,11 +1354,44 @@ impl<'a> Renderer<'a> {
         last_vert: &mut f64,
         lines: Option<&BTreeSet<usize>>,
     ) {
-        let pp = self.para_pr(para.para_pr_id);
         let stream = self.atoms(para);
+        self.layout_stream(
+            para,
+            stream,
+            segs,
+            stored,
+            origin,
+            avail_width,
+            section,
+            breakable,
+            last_vert,
+            lines,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_stream(
+        &mut self,
+        para: &'a Paragraph,
+        stream: Vec<Atom<'a>>,
+        segs: &[LineSeg],
+        stored: bool,
+        origin: (f32, f32),
+        avail_width: f32,
+        section: &'a Section,
+        breakable: bool,
+        last_vert: &mut f64,
+        lines: Option<&BTreeSet<usize>>,
+    ) {
+        let pp = self.para_pr(para.para_pr_id);
+        let border = self.visible_fill(pp.border_fill_id_ref);
+        if border.is_none() {
+            self.flush_para_border();
+        }
         if segs.is_empty() {
             return;
         }
+        let mut bordered_at = None;
         let ranges = line_ranges(segs, stream.len());
         let para_start = if breakable {
             self.para_bottom
@@ -1010,6 +1401,8 @@ impl<'a> Renderer<'a> {
         let page = &section.page;
         let body_height = body_height(page);
         let body_bottom = origin.1 + pt(body_height);
+        let has_objects = stream.iter().any(|atom| atom.object.is_some());
+        let has_events = has_objects || stream.iter().any(|atom| atom.note.is_some());
         let mut anchored_seen = HashSet::new();
         let mut fragment_top: Option<f32> = None;
         let mut moved_on = false;
@@ -1043,7 +1436,8 @@ impl<'a> Renderer<'a> {
             let forced_column = li == 0 && para.column_break && *last_vert >= 0.0;
             let mut moved = breakable && (back_up || forced_page || forced_column);
             if moved && back_up && li == 0 {
-                let shift = self.column as f32 * self.column_step;
+                let shift = self.col_offset(self.column);
+                let col_avail = self.col_width(self.column);
                 for index in ranges[0].clone() {
                     let atom = &stream[index];
                     let Some(item) = atom.object else {
@@ -1063,8 +1457,8 @@ impl<'a> Renderer<'a> {
                         section,
                         pp,
                         origin.0 + shift,
-                        avail_width,
-                        origin.1 + pt(para_start),
+                        col_avail,
+                        origin.1 + pt(self.zone_top + para_start),
                     );
                     if outer(rect, &object_margins(item)).bottom() > body_bottom {
                         continue;
@@ -1095,7 +1489,7 @@ impl<'a> Renderer<'a> {
                 }
             }
             let line_atoms = &stream[ranges[li].clone()];
-            let growth = if breakable {
+            let growth = if breakable && has_objects {
                 line_atoms
                     .iter()
                     .filter_map(|atom| match atom.object {
@@ -1109,27 +1503,56 @@ impl<'a> Renderer<'a> {
             } else {
                 0.0
             };
+            let zone_body_height = if breakable {
+                (body_height - self.zone_top).max(0.0)
+            } else {
+                body_height
+            };
+            let has_splittable_table = has_objects
+                && line_atoms.iter().any(|atom| {
+                    matches!(
+                        atom.object,
+                        Some(RunItem::Table(table))
+                            if !atom.filler
+                                && table.pos.treat_as_char
+                                && table.page_break_mode != "NONE"
+                                && table.rows > 1
+                    )
+                });
             if breakable
+                && !has_splittable_table
                 && (self.stack_shift != 0.0 || growth > 0.0)
                 && seg.vertpos + self.stack_shift > 0.0
-                && seg.vertpos + self.stack_shift + seg.vertsize + growth > body_height
+                && seg.vertpos + self.stack_shift + seg.vertsize + growth > zone_body_height
             {
                 self.next_column(section, true);
                 self.stack_shift = -seg.vertpos;
                 fragment_top = None;
                 moved = true;
             }
+            let zone_y = if breakable {
+                origin.1 + pt(self.zone_top)
+            } else {
+                origin.1
+            };
+            let zone_body_height = if breakable {
+                (body_height - self.zone_top).max(0.0)
+            } else {
+                body_height
+            };
             let lowered = if breakable { self.stack_shift } else { 0.0 };
             *last_vert = seg.vertpos;
-            self.record_page_events(line_atoms, section, breakable);
-            let line_top = origin.1 + pt(seg.vertpos + lowered);
+            if has_events {
+                self.record_page_events(line_atoms, section, breakable);
+            }
+            let line_top = zone_y + pt(seg.vertpos + lowered);
             if self.text_clip_bottom.is_some_and(|limit| line_top >= limit) {
                 continue;
             }
             let fragment = *fragment_top.get_or_insert(if li == 0 && !moved && !stacked {
-                origin.1 + pt(para_start.min(seg.vertpos) + lowered)
+                zone_y + pt(para_start.min(seg.vertpos) + lowered)
             } else if li == 0 && moved && breakable {
-                origin.1 + pt((seg.vertpos - pp.prev).max(0.0) + lowered)
+                zone_y + pt((seg.vertpos - pp.prev).max(0.0) + lowered)
             } else {
                 line_top
             });
@@ -1140,16 +1563,16 @@ impl<'a> Renderer<'a> {
                     .unwrap_or(pt(seg.baseline));
             let is_first = li == 0;
             let is_last = li + 1 == segs.len();
-            let shift = if breakable {
-                self.column as f32 * self.column_step
+            let (shift, col_avail) = if breakable {
+                (self.col_offset(self.column), self.col_width(self.column))
             } else {
-                0.0
+                (0.0, avail_width)
             };
             let indent = pt(text::indent(pp, is_first));
             let mut x0 = origin.0 + shift + pt(seg.horzpos) + indent;
             let mut avail = pt(seg.horzsize);
             if avail <= 1.0 {
-                avail = avail_width;
+                avail = col_avail;
             }
             avail = (avail - indent).max(0.0);
             let line_head = head.as_ref().filter(|head| is_first || head.auto_indent);
@@ -1157,7 +1580,7 @@ impl<'a> Renderer<'a> {
                 x0 += head.width;
                 avail = (avail - head.width).max(0.0);
             }
-            let line_right = origin.0 + shift + avail_width.max(pt(seg.horzpos + seg.horzsize));
+            let line_right = origin.0 + shift + col_avail.max(pt(seg.horzpos + seg.horzsize));
             let ends_with_break = line_atoms.last().is_some_and(|atom| atom.ch == '\n');
             let x = text::align(
                 &mut line,
@@ -1173,10 +1596,20 @@ impl<'a> Renderer<'a> {
                 if seg.horzsize > 1.0 {
                     pt(seg.horzsize)
                 } else {
-                    avail_width
+                    col_avail
                 },
                 pt(seg.vertsize),
             ));
+            if let Some(fill) = border {
+                let height = pt(seg.vertsize + growth);
+                self.extend_para_border(
+                    fill,
+                    pp,
+                    scene::Rect::new(origin.0 + shift, line_top, col_avail, height),
+                    (is_first, is_last),
+                    &mut bordered_at,
+                );
+            }
             if let Some(head) = line_head
                 && is_first
             {
@@ -1203,14 +1636,19 @@ impl<'a> Renderer<'a> {
                         && !atom.ch.is_whitespace()
                         && !text::invisible(atom.ch)
                 });
-            for index in ranges[li].clone() {
-                if !anchored_seen.insert(index) {
-                    continue;
-                }
+            let anchored = if has_objects {
+                ranges[li].clone()
+            } else {
+                0..0
+            };
+            for index in anchored {
                 let atom = &stream[index];
                 let Some(item) = atom.object else {
                     continue;
                 };
+                if !anchored_seen.insert(index) {
+                    continue;
+                }
                 if atom.filler {
                     continue;
                 }
@@ -1223,23 +1661,45 @@ impl<'a> Renderer<'a> {
                     );
                     moved_on |= floated;
                     split_moved |= floated;
+                    let pos = object_pos(item);
+                    let anchor_y = if breakable
+                        && li == 0
+                        && (takes_space(pos)
+                            || pos.vert_offset >= 0.0
+                            || seg.vertpos <= para_start + pp.prev + 0.5)
+                    {
+                        fragment
+                    } else {
+                        line_top
+                    };
                     let mut rect = self.floating_rect(
                         item,
                         section,
                         pp,
                         origin.0 + shift,
-                        avail_width,
-                        if breakable { fragment } else { line_top },
+                        col_avail,
+                        anchor_y,
                     );
-                    let pos = object_pos(item);
                     if !breakable && pos.vert_rel_to == "PARA" && pos.vert_offset < 0.0 {
                         rect.y -= pt(pos.vert_offset);
                     }
                     if breakable
                         && pos.vert_rel_to == "PARA"
+                        && pos.flow_with_text
+                        && pos.vert_offset < 0.0
+                    {
+                        let min_y = origin.1 + pt(self.zone_top) + pt(object_margins(item).top);
+                        if rect.y < min_y {
+                            rect.y = min_y;
+                        }
+                    }
+                    let outer_rect = outer(rect, &object_margins(item));
+                    if breakable
+                        && pos.vert_rel_to == "PARA"
                         && !pos.allow_overlap
                         && takes_space(pos)
-                        && outer(rect, &object_margins(item)).height <= pt(body_height)
+                        && (outer_rect.height <= pt(body_height)
+                            || self.floats.iter().any(|float| overlaps(*float, outer_rect)))
                     {
                         match self.below_floats(item, rect, body_bottom) {
                             Some(below) => rect = below,
@@ -1250,18 +1710,17 @@ impl<'a> Renderer<'a> {
                         }
                     }
                     if breakable && takes_space(pos) {
-                        let gap = self.column_step - self.column_width;
-                        spans_separator |= (1..self.column_count).any(|column| {
-                            let separator = origin.0 + column as f32 * self.column_step - gap / 2.0;
-                            rect.x < separator && rect.right() > separator
-                        });
+                        spans_separator |= self
+                            .col_dividers()
+                            .iter()
+                            .any(|&separator| rect.x < separator && rect.right() > separator);
                     }
                     if breakable
                         && para.line_segs.is_empty()
                         && pos.vert_rel_to == "PARA"
-                        && pos.text_wrap == "TOP_AND_BOTTOM"
+                        && matches!(pos.text_wrap.as_str(), "TOP_AND_BOTTOM" | "SQUARE")
                     {
-                        let below = outer(rect, &object_margins(item)).bottom() - origin.1;
+                        let below = outer(rect, &object_margins(item)).bottom() - zone_y;
                         wrap_bottom = wrap_bottom.max(f64::from(below) * 100.0);
                     }
                     if breakable && pos.vert_rel_to == "PARA" && matches!(item, RunItem::Table(_)) {
@@ -1335,18 +1794,21 @@ impl<'a> Renderer<'a> {
             if !bumped.is_empty() {
                 self.next_column(section, true);
                 for item in bumped {
-                    let left = origin.0 + self.column as f32 * self.column_step;
-                    let mut rect =
-                        self.floating_rect(item, section, pp, left, avail_width, origin.1);
-                    rect.y = origin.1 + pt(object_margins(item).top);
+                    let left = origin.0 + self.col_offset(self.column);
+                    let width = self.col_width(self.column);
+                    let top_y = origin.1 + pt(self.zone_top);
+                    let mut rect = self.floating_rect(item, section, pp, left, width, top_y);
+                    rect.y = top_y + pt(object_margins(item).top);
                     let rect = match self.below_floats(item, rect, body_bottom) {
                         Some(rect) => rect,
                         None => {
                             self.next_column(section, true);
-                            let left = origin.0 + self.column as f32 * self.column_step;
+                            let left = origin.0 + self.col_offset(self.column);
+                            let width = self.col_width(self.column);
+                            let top_y = origin.1 + pt(self.zone_top);
                             let mut rect =
-                                self.floating_rect(item, section, pp, left, avail_width, origin.1);
-                            rect.y = origin.1 + pt(object_margins(item).top);
+                                self.floating_rect(item, section, pp, left, width, top_y);
+                            rect.y = top_y + pt(object_margins(item).top);
                             self.below_floats(item, rect, body_bottom).unwrap_or(rect)
                         }
                     };
@@ -1369,13 +1831,19 @@ impl<'a> Renderer<'a> {
                 self.stack_shift += growth;
             }
             line_end = Some(seg.vertpos + lowered + seg.vertsize + growth + seg.spacing);
-            if breakable && !moved_on && (!spans_separator || has_text) {
-                let bottom = if seg.vertpos + lowered + seg.vertsize + growth > body_height {
-                    line_top
-                } else {
-                    line_top + pt(seg.vertsize + growth)
-                };
-                self.extend_columns(line_top, bottom);
+            if breakable && !moved_on {
+                self.zone_bottom = self
+                    .zone_bottom
+                    .max(seg.vertpos + lowered + seg.vertsize + growth + seg.spacing);
+                if !spans_separator || has_text {
+                    let bottom = if seg.vertpos + lowered + seg.vertsize + growth > zone_body_height
+                    {
+                        line_top
+                    } else {
+                        line_top + pt(seg.vertsize + growth)
+                    };
+                    self.extend_columns(line_top, bottom);
+                }
             }
             if moved_on {
                 *last_vert = -1.0;
@@ -1392,6 +1860,7 @@ impl<'a> Renderer<'a> {
             }
             self.stacked_bottom =
                 (self.stack_shift != 0.0).then_some(self.para_bottom + self.stack_shift);
+            self.zone_bottom = self.zone_bottom.max(self.para_bottom + self.stack_shift);
         }
     }
 
@@ -1600,6 +2069,32 @@ impl<'a> Renderer<'a> {
                 _ => {}
             }
         }
+    }
+}
+
+fn footnote_line_kind(line_type: i32) -> &'static str {
+    usize::try_from(line_type)
+        .ok()
+        .filter(|index| *index > 0)
+        .and_then(|index| hwp_model::normalize::SHAPE_LINE_TYPES.get(index))
+        .copied()
+        .unwrap_or("SOLID")
+}
+
+fn footnote_line_length(raw: f64, width: f32) -> f32 {
+    let millimetres = |value: f64| mm(value).min(width);
+    if raw == -2.0 {
+        millimetres(20.0)
+    } else if raw == -3.0 {
+        width / 3.0
+    } else if raw == -4.0 {
+        width
+    } else if raw < 0.0 {
+        millimetres(50.0)
+    } else if raw > 0.0 {
+        pt(raw).min(width)
+    } else {
+        0.0
     }
 }
 

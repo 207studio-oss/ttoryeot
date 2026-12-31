@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use hwp_core::{Document, Fatal, Format, Metadata, ParseOptions, Parsed, Warning};
+use hwp_core::{Document, Fatal, Metadata, Paragraph, ParseOptions, Parsed, RunItem, Warning};
 use serde::Serialize;
 
 use crate::fonts::FontBook;
@@ -59,25 +59,96 @@ fn parse(bytes: &[u8], password: Option<&str>) -> Result<Parsed, Fatal> {
     )
 }
 
+const LANGS: [&str; 7] = [
+    "hangul", "latin", "hanja", "japanese", "other", "symbol", "user",
+];
+
 pub fn used_fonts(document: &Document) -> BTreeSet<String> {
     let char_prs: HashMap<i32, _> = document.char_prs.iter().map(|pr| (pr.id, pr)).collect();
-    hwp_core::text::text_summary(document)
-        .char_prs
-        .into_iter()
-        .filter_map(|(id, chars)| {
-            let char_pr = char_prs.get(&id)?;
-            let langs: BTreeSet<_> = chars.into_iter().map(crate::lang_of).collect();
-            Some(
-                langs
-                    .into_iter()
-                    .filter_map(|lang| char_pr.font_ref.get(lang).map(|index| (lang, *index)))
-                    .collect::<Vec<_>>(),
-            )
+    let mut used = HashMap::new();
+    for section in &document.sections {
+        mark_paragraphs(&section.paragraphs, &mut used);
+        for master in &section.master_pages {
+            mark_paragraphs(&master.paragraphs, &mut used);
+        }
+    }
+    let mut names = BTreeSet::new();
+    for (id, mask) in used {
+        let Some(char_pr) = char_prs.get(&id) else {
+            continue;
+        };
+        for (bit, lang) in LANGS.into_iter().enumerate() {
+            if mask & (1 << bit) != 0
+                && let Some(&index) = char_pr.font_ref.get(lang)
+                && let Some(face) = document.font_face(lang, index)
+                && !face.name.is_empty()
+                && !names.contains(&face.name)
+            {
+                names.insert(face.name.clone());
+            }
+        }
+    }
+    names
+}
+
+fn mark_paragraphs(paragraphs: &[Paragraph], used: &mut HashMap<i32, u8>) {
+    for paragraph in paragraphs {
+        for run in &paragraph.runs {
+            let mut mask = 0_u8;
+            for item in &run.items {
+                match item {
+                    RunItem::Text(text) => mask |= lang_mask(text),
+                    RunItem::Compose(compose) => mask |= lang_mask(&compose.text),
+                    _ => mark_nested(item, used),
+                }
+            }
+            if mask != 0 {
+                *used.entry(run.char_pr_id).or_default() |= mask;
+            }
+        }
+        for memo in &paragraph.memos {
+            mark_paragraphs(&memo.paragraphs, used);
+        }
+    }
+}
+
+fn mark_nested(item: &RunItem, used: &mut HashMap<i32, u8>) {
+    let caption = match item {
+        RunItem::Table(table) => {
+            for cell in &table.cells {
+                mark_paragraphs(&cell.paragraphs, used);
+            }
+            &table.caption
+        }
+        RunItem::Picture(picture) => &picture.caption,
+        RunItem::Shape(shape) => {
+            mark_paragraphs(&shape.paragraphs, used);
+            for child in &shape.children {
+                mark_nested(&child.item, used);
+            }
+            &shape.caption
+        }
+        RunItem::Note(note) => return mark_paragraphs(&note.paragraphs, used),
+        RunItem::Header { paragraphs, .. } | RunItem::Footer { paragraphs, .. } => {
+            return mark_paragraphs(paragraphs, used);
+        }
+        _ => return,
+    };
+    if let Some(caption) = caption {
+        mark_paragraphs(&caption.paragraphs, used);
+    }
+}
+
+fn lang_mask(text: &str) -> u8 {
+    text.chars()
+        .filter(|ch| !ch.is_whitespace())
+        .fold(0, |mask, ch| {
+            let lang = crate::lang_of(ch);
+            LANGS
+                .iter()
+                .position(|known| *known == lang)
+                .map_or(mask, |bit| mask | (1 << bit))
         })
-        .flatten()
-        .filter_map(|(lang, id)| Some(document.font_face(lang, id)?.name.clone()))
-        .filter(|name| !name.is_empty())
-        .collect()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,11 +177,7 @@ pub fn inspect(
     password: Option<&str>,
     fonts: &mut FontBook,
 ) -> Result<DocumentReport, Error> {
-    let format = match hwp_core::detect(bytes) {
-        Format::Zip => "hwpx",
-        Format::Hwpml => "hwpml",
-        _ => "hwp5",
-    };
+    let format = hwp_core::format_name(bytes);
     let parsed = match parse(bytes, password) {
         Ok(parsed) => parsed,
         Err(Fatal::PasswordProtected) => {
@@ -161,12 +228,19 @@ pub struct SelectedPdf {
     pub warnings: Vec<Warning>,
 }
 
-pub fn selected_pdf(
+pub struct SelectedPages {
+    pub pages: Vec<scene::Page>,
+    pub page_count: usize,
+    pub page_numbers: Vec<usize>,
+    pub warnings: Vec<Warning>,
+}
+
+pub fn selected_pages(
     bytes: &[u8],
     password: Option<&str>,
     fonts: &mut FontBook,
     pages: Option<&PageSet>,
-) -> Result<SelectedPdf, Error> {
+) -> Result<SelectedPages, Error> {
     let Parsed {
         document,
         mut warnings,
@@ -177,13 +251,33 @@ pub fn selected_pdf(
     drop(document);
     let page_count = all.len();
     let chosen = selected(pages, page_count);
-    let numbers = chosen.iter().map(|page| page + 1).collect();
+    let page_numbers = chosen.iter().map(|page| page + 1).collect();
     let chosen: BTreeSet<usize> = chosen.into_iter().collect();
-    let scene: Vec<scene::Page> = all
+    let pages = all
         .into_iter()
         .enumerate()
         .filter_map(|(index, page)| chosen.contains(&index).then_some(page))
         .collect();
+    Ok(SelectedPages {
+        pages,
+        page_count,
+        page_numbers,
+        warnings,
+    })
+}
+
+pub fn selected_pdf(
+    bytes: &[u8],
+    password: Option<&str>,
+    fonts: &mut FontBook,
+    pages: Option<&PageSet>,
+) -> Result<SelectedPdf, Error> {
+    let SelectedPages {
+        pages: scene,
+        page_count,
+        page_numbers,
+        mut warnings,
+    } = selected_pages(bytes, password, fonts, pages)?;
     let pdf = if scene.is_empty() {
         Vec::new()
     } else {
@@ -192,7 +286,7 @@ pub fn selected_pdf(
     Ok(SelectedPdf {
         pdf,
         page_count,
-        pages: numbers,
+        pages: page_numbers,
         warnings,
     })
 }
@@ -273,7 +367,7 @@ pub fn extract_text(
 mod tests {
     use std::collections::BTreeMap;
 
-    use hwp_core::{CharPr, FontFace, Paragraph, Run, RunItem, Section};
+    use hwp_core::{Cell, CharPr, FontFace, MasterPage, Run, Section, Table};
 
     use super::*;
 
@@ -329,6 +423,61 @@ mod tests {
         assert_eq!(
             used_fonts(&document),
             BTreeSet::from(["쓰는 글꼴".to_string()])
+        );
+    }
+
+    #[test]
+    fn used_fonts_reaches_nested_paragraphs_and_master_pages() {
+        let paragraph = |char_pr_id: i32, items: Vec<RunItem>| Paragraph {
+            runs: vec![Run {
+                char_pr_id,
+                items,
+                supscript: false,
+            }],
+            ..Paragraph::default()
+        };
+        let text = |id: i32| paragraph(id, vec![RunItem::Text("가".to_string())]);
+        let table = Table {
+            cells: vec![Cell {
+                paragraphs: vec![text(1)],
+                ..Cell::default()
+            }],
+            ..Table::default()
+        };
+        let header = RunItem::Header {
+            paragraphs: vec![text(2)],
+            applies: "BOTH".to_string(),
+        };
+        let document = Document {
+            font_faces: BTreeMap::from([(
+                "hangul".to_string(),
+                (1..=3)
+                    .map(|id| FontFace {
+                        id,
+                        ..FontFace::new(format!("글꼴 {id}"))
+                    })
+                    .collect(),
+            )]),
+            char_prs: (1..=3)
+                .map(|id| CharPr {
+                    id,
+                    font_ref: BTreeMap::from([("hangul".to_string(), id)]),
+                    ..CharPr::default()
+                })
+                .collect(),
+            sections: vec![Section {
+                paragraphs: vec![paragraph(9, vec![RunItem::Table(table), header])],
+                master_pages: vec![MasterPage {
+                    applies: "BOTH".to_string(),
+                    paragraphs: vec![text(3)],
+                }],
+                ..Section::default()
+            }],
+            ..Document::default()
+        };
+        assert_eq!(
+            used_fonts(&document),
+            BTreeSet::from([1, 2, 3].map(|id| format!("글꼴 {id}")))
         );
     }
 }

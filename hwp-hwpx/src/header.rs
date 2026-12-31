@@ -2,8 +2,8 @@ use hwp_model::normalize::{font_kind, gradient_step, millimetres, tab_kind, tab_
 use std::collections::BTreeMap;
 
 use hwp_model::model::{
-    Border, BorderFill, Bullet, CharPr, Document, FontFace, Gradient, Numbering, NumberingHead,
-    ParaHead, ParaPr, Style, TabPr, TabStop,
+    Border, BorderFill, Bullet, CharPr, Document, FontFace, Gradient, ImageFill, Numbering,
+    NumberingHead, ParaHead, ParaPr, Style, TabPr, TabStop,
 };
 use hwp_model::normalize::{paragraph_length, CHAR_HWPUNIT};
 
@@ -93,25 +93,34 @@ fn parse_border_fills(head: &Node, document: &mut Document) {
     let mut nodes = Vec::new();
     head.find_all("borderFill", &mut nodes);
     for node in nodes {
+        let [left, right, top, bottom, diagonal, slash, back_slash] = node.first_each([
+            "leftBorder",
+            "rightBorder",
+            "topBorder",
+            "bottomBorder",
+            "diagonal",
+            "slash",
+            "backSlash",
+        ]);
+        let kind = |value: Option<&Node>| {
+            value
+                .and_then(|value| value.attr("type"))
+                .unwrap_or("NONE")
+                .to_string()
+        };
         let mut fill = BorderFill {
             id: narrow(node.int("id").unwrap_or(0)),
-            ..BorderFill::default()
+            left: read_border(left),
+            right: read_border(right),
+            top: read_border(top),
+            bottom: read_border(bottom),
+            diagonal: read_border(diagonal),
+            slash: kind(slash),
+            back_slash: kind(back_slash),
+            fill_color: None,
+            gradation: None,
+            image_fill: None,
         };
-        fill.left = read_border(node.first("leftBorder"));
-        fill.right = read_border(node.first("rightBorder"));
-        fill.top = read_border(node.first("topBorder"));
-        fill.bottom = read_border(node.first("bottomBorder"));
-        fill.diagonal = read_border(node.first("diagonal"));
-        fill.slash = node
-            .first("slash")
-            .and_then(|value| value.attr("type"))
-            .unwrap_or("NONE")
-            .to_string();
-        fill.back_slash = node
-            .first("backSlash")
-            .and_then(|value| value.attr("type"))
-            .unwrap_or("NONE")
-            .to_string();
         if let Some(brush) = node.find("winBrush") {
             fill.fill_color = color(brush.attr("faceColor"));
         }
@@ -121,6 +130,18 @@ fn parse_border_fills(head: &Node, document: &mut Document) {
                 fill.fill_color = fill.fill_color.or(Some(first));
                 fill.gradation = Some(gradient);
             }
+        }
+        if let Some(image) = node.find("imgBrush") {
+            fill.image_fill = image.first("img").and_then(|img| {
+                let binary_id = img.attr("binaryItemIDRef").filter(|id| !id.is_empty())?;
+                Some(ImageFill {
+                    mode: image.attr("mode").unwrap_or("TOTAL").to_string(),
+                    binary_id: binary_id.to_string(),
+                    bright: narrow(img.int("bright").unwrap_or(0)),
+                    contrast: narrow(img.int("contrast").unwrap_or(0)),
+                    effect: img.attr("effect").unwrap_or("REAL_PIC").to_string(),
+                })
+            });
         }
         fills.insert(fill.id, fill);
     }
@@ -132,61 +153,89 @@ fn parse_char_prs(head: &Node, document: &mut Document) {
     let mut nodes = Vec::new();
     head.find_all("charPr", &mut nodes);
     for node in nodes {
+        let [font_ref, ratio, spacing, rel_sz, offset, bold, italic, supscript, sub_script, emboss, engrave, outline, shadow, underline, strikeout] =
+            node.first_each([
+                "fontRef",
+                "ratio",
+                "spacing",
+                "relSz",
+                "offset",
+                "bold",
+                "italic",
+                "supscript",
+                "subscript",
+                "emboss",
+                "engrave",
+                "outline",
+                "shadow",
+                "underline",
+                "strikeout",
+            ]);
+        let height = node.num("height").unwrap_or(1000.0);
+        let text_color = color(node.attr("textColor")).unwrap_or(0);
+        let shadow_type = shadow
+            .and_then(|shadow| shadow.attr("type"))
+            .unwrap_or("NONE")
+            .to_string();
+        let shadow_offset = |name: &str| {
+            shadow
+                .and_then(|shadow| shadow.num(name))
+                .filter(|value| value.is_finite())
+                .unwrap_or(0.0)
+        };
+        let underline_attr = |name: &str, default: &str| {
+            underline
+                .and_then(|underline| underline.attr(name))
+                .unwrap_or(default)
+                .to_string()
+        };
         let mut value = CharPr {
             id: narrow(node.int("id").unwrap_or(0)),
-            ..CharPr::default()
+            height,
+            text_color,
+            shade_color: color(node.attr("shadeColor")),
+            font_ref: BTreeMap::new(),
+            ratio: read_number_map(ratio),
+            spacing: read_number_map(spacing),
+            rel_sz: read_number_map(rel_sz),
+            offset: read_number_map(offset),
+            bold: bold.is_some(),
+            italic: italic.is_some(),
+            underline: underline_attr("type", "NONE"),
+            underline_color: underline.map_or(0, |underline| {
+                color(underline.attr("color")).unwrap_or(text_color)
+            }),
+            underline_shape: underline_attr("shape", "SOLID"),
+            sym_mark: node.attr("symMark").unwrap_or("NONE").to_string(),
+            border_fill_id_ref: narrow(node.int("borderFillIDRef").unwrap_or(0)),
+            strikeout_color: strikeout
+                .map_or(0, |strikeout| color(strikeout.attr("color")).unwrap_or(0)),
+            shadow: !matches!(shadow_type.as_str(), "NONE" | ""),
+            shadow_offset_x: shadow_offset("offsetX"),
+            shadow_offset_y: shadow_offset("offsetY"),
+            shadow_color: shadow.map_or(0, |shadow| color(shadow.attr("color")).unwrap_or(0)),
+            shadow_type,
+            strikeout: strikeout.is_some_and(|strikeout| {
+                let shape = strikeout.attr("shape").unwrap_or("NONE");
+                let line_type = strikeout.attr("type").unwrap_or("SOLID");
+                !matches!(shape, "NONE" | "3D" | "") && line_type != "NONE"
+            }),
+            supscript: supscript.is_some(),
+            sub_script: sub_script.is_some(),
+            emboss: emboss.is_some(),
+            engrave: engrave.is_some(),
+            outline: outline
+                .and_then(|outline| outline.attr("type"))
+                .is_some_and(|kind| !matches!(kind, "NONE" | "")),
+            use_font_space: node.bool("useFontSpace"),
+            kerning: node.bool("useKerning"),
         };
-        value.height = node.num("height").unwrap_or(1000.0);
-        value.text_color = color(node.attr("textColor")).unwrap_or(0);
-        value.shade_color = color(node.attr("shadeColor"));
-        value.use_font_space = node.bool("useFontSpace");
-        value.kerning = node.bool("useKerning");
-        value.sym_mark = node.attr("symMark").unwrap_or("NONE").to_string();
-        value.border_fill_id_ref = narrow(node.int("borderFillIDRef").unwrap_or(0));
-        if let Some(reference) = node.first("fontRef") {
+        if let Some(reference) = font_ref {
             for language in LANGS {
                 if let Some(id) = reference.int(language) {
                     value.font_ref.insert(language.to_string(), narrow(id));
                 }
             }
-        }
-        read_number_map(node, "ratio", &mut value.ratio);
-        read_number_map(node, "spacing", &mut value.spacing);
-        read_number_map(node, "relSz", &mut value.rel_sz);
-        read_number_map(node, "offset", &mut value.offset);
-        value.bold = node.first("bold").is_some();
-        value.italic = node.first("italic").is_some();
-        value.supscript = node.first("supscript").is_some();
-        value.sub_script = node.first("subscript").is_some();
-        value.emboss = node.first("emboss").is_some();
-        value.engrave = node.first("engrave").is_some();
-        value.outline = node
-            .first("outline")
-            .and_then(|outline| outline.attr("type"))
-            .is_some_and(|kind| !matches!(kind, "NONE" | ""));
-        if let Some(shadow) = node.first("shadow") {
-            value.shadow_type = shadow.attr("type").unwrap_or("NONE").to_string();
-            value.shadow = !matches!(value.shadow_type.as_str(), "NONE" | "");
-            value.shadow_offset_x = shadow
-                .num("offsetX")
-                .filter(|value| value.is_finite())
-                .unwrap_or(0.0);
-            value.shadow_offset_y = shadow
-                .num("offsetY")
-                .filter(|value| value.is_finite())
-                .unwrap_or(0.0);
-            value.shadow_color = color(shadow.attr("color")).unwrap_or(0);
-        }
-        if let Some(underline) = node.first("underline") {
-            value.underline = underline.attr("type").unwrap_or("NONE").to_string();
-            value.underline_color = color(underline.attr("color")).unwrap_or(value.text_color);
-            value.underline_shape = underline.attr("shape").unwrap_or("SOLID").to_string();
-        }
-        if let Some(strikeout) = node.first("strikeout") {
-            let shape = strikeout.attr("shape").unwrap_or("NONE");
-            let line_type = strikeout.attr("type").unwrap_or("SOLID");
-            value.strikeout = !matches!(shape, "NONE" | "3D" | "") && line_type != "NONE";
-            value.strikeout_color = color(strikeout.attr("color")).unwrap_or(0);
         }
         values.insert(value.id, value);
     }
@@ -276,67 +325,80 @@ fn parse_para_prs(head: &Node, document: &mut Document) {
     let mut nodes = Vec::new();
     head.find_all("paraPr", &mut nodes);
     for node in nodes {
+        let [align, breaks, border] = node.first_each(["align", "breakSetting", "border"]);
+        let heading = switched(node, "heading").next();
+        let line_spacing = unit_switched(node, "lineSpacing").first().copied();
+        let text = |source: Option<&Node>, name: &str, default: &str| {
+            source
+                .and_then(|source| source.attr(name))
+                .unwrap_or(default)
+                .to_string()
+        };
+        let flag = |source: Option<&Node>, name: &str| source.is_some_and(|node| node.bool(name));
+        let line_spacing_type = text(line_spacing.map(|(node, _)| node), "type", "PERCENT");
+        let line_spacing = match line_spacing {
+            Some((spacing, _)) if line_spacing_type == "PERCENT" => {
+                spacing.num("value").unwrap_or(160.0)
+            }
+            Some((spacing, scale)) => length_value(spacing, scale),
+            None => 160.0,
+        };
         let mut value = ParaPr {
             id: narrow(node.int("id").unwrap_or(0)),
-            ..ParaPr::default()
+            align: text(align, "horizontal", "JUSTIFY"),
+            vert_align: text(align, "vertical", "BASELINE"),
+            margin_left: 0.0,
+            margin_right: 0.0,
+            indent: 0.0,
+            prev: 0.0,
+            next: 0.0,
+            line_spacing_type,
+            line_spacing,
+            heading_type: text(heading, "type", "NONE"),
+            heading_id_ref: heading.map_or(0, |node| narrow(node.int("idRef").unwrap_or(0))),
+            heading_level: heading.map_or(0, |node| narrow(node.int("level").unwrap_or(0))),
+            tab_pr_id_ref: narrow(node.int("tabPrIDRef").unwrap_or(0)),
+            border_fill_id_ref: border
+                .and_then(|border| border.int("borderFillIDRef"))
+                .map(narrow)
+                .unwrap_or(0),
+            border_offsets: border.map_or_else(Default::default, |node| {
+                hwp_model::model::Margins {
+                    left: node.num("offsetLeft").unwrap_or(0.0),
+                    right: node.num("offsetRight").unwrap_or(0.0),
+                    top: node.num("offsetTop").unwrap_or(0.0),
+                    bottom: node.num("offsetBottom").unwrap_or(0.0),
+                }
+            }),
+            break_latin_word: text(breaks, "breakLatinWord", "KEEP_WORD"),
+            break_non_latin_word: text(breaks, "breakNonLatinWord", "BREAK_WORD"),
+            line_wrap: text(breaks, "lineWrap", "BREAK"),
+            keep_with_next: flag(breaks, "keepWithNext"),
+            page_break_before: flag(breaks, "pageBreakBefore"),
+            widow_orphan: flag(breaks, "widowOrphan"),
+            keep_lines: flag(breaks, "keepLines"),
+            snap_to_grid: node
+                .attr("snapToGrid")
+                .map(|_| node.bool("snapToGrid"))
+                .unwrap_or(true),
+            condense: node
+                .int("condense")
+                .and_then(|value| u8::try_from(value).ok())
+                .unwrap_or(0),
+            font_line_height: node.bool("fontLineHeight"),
+            connect: flag(border, "connect"),
+            ignore_margin: flag(border, "ignoreMargin"),
+            tail_shape: false,
         };
-        if let Some(align) = node.first("align") {
-            value.align = align.attr("horizontal").unwrap_or("JUSTIFY").to_string();
-            value.vert_align = align.attr("vertical").unwrap_or("BASELINE").to_string();
-        }
-        if let Some(heading) = switched(node, "heading").next() {
-            value.heading_type = heading.attr("type").unwrap_or("NONE").to_string();
-            value.heading_id_ref = narrow(heading.int("idRef").unwrap_or(0));
-            value.heading_level = narrow(heading.int("level").unwrap_or(0));
-        }
-        value.tab_pr_id_ref = narrow(node.int("tabPrIDRef").unwrap_or(0));
-        value.snap_to_grid = node
-            .attr("snapToGrid")
-            .map(|_| node.bool("snapToGrid"))
-            .unwrap_or(true);
-        value.condense = node
-            .int("condense")
-            .and_then(|value| u8::try_from(value).ok())
-            .unwrap_or(0);
-        value.font_line_height = node.bool("fontLineHeight");
-        if let Some(breaks) = node.first("breakSetting") {
-            value.break_latin_word = breaks
-                .attr("breakLatinWord")
-                .unwrap_or("KEEP_WORD")
-                .to_string();
-            value.break_non_latin_word = breaks
-                .attr("breakNonLatinWord")
-                .unwrap_or("BREAK_WORD")
-                .to_string();
-            value.line_wrap = breaks.attr("lineWrap").unwrap_or("BREAK").to_string();
-            value.keep_with_next = breaks.bool("keepWithNext");
-            value.page_break_before = breaks.bool("pageBreakBefore");
-            value.widow_orphan = breaks.bool("widowOrphan");
-            value.keep_lines = breaks.bool("keepLines");
-        }
-        if let Some(border) = node.first("border") {
-            value.connect = border.bool("connect");
-            value.ignore_margin = border.bool("ignoreMargin");
-        }
-        value.border_fill_id_ref = node
-            .first("border")
-            .and_then(|border| border.int("borderFillIDRef"))
-            .map(narrow)
-            .unwrap_or(0);
         if let Some(&(margin, scale)) = unit_switched(node, "margin").first() {
-            value.indent = margin_value(margin, "intent", scale);
-            value.margin_left = margin_value(margin, "left", scale);
-            value.margin_right = margin_value(margin, "right", scale);
-            value.prev = margin_value(margin, "prev", scale);
-            value.next = margin_value(margin, "next", scale);
-        }
-        if let Some(&(spacing, scale)) = unit_switched(node, "lineSpacing").first() {
-            value.line_spacing_type = spacing.attr("type").unwrap_or("PERCENT").to_string();
-            value.line_spacing = if value.line_spacing_type == "PERCENT" {
-                spacing.num("value").unwrap_or(160.0)
-            } else {
-                length_value(spacing, scale)
-            };
+            let [indent, left, right, prev, next] =
+                margin.first_each(["intent", "left", "right", "prev", "next"]);
+            let length = |node: Option<&Node>| node.map_or(0.0, |node| length_value(node, scale));
+            value.indent = length(indent);
+            value.margin_left = length(left);
+            value.margin_right = length(right);
+            value.prev = length(prev);
+            value.next = length(next);
         }
         values.insert(value.id, value);
     }
@@ -430,15 +492,14 @@ fn read_border(node: Option<&Node>) -> Border {
     }
 }
 
-fn read_number_map(node: &Node, name: &str, target: &mut BTreeMap<String, f64>) {
-    let Some(values) = node.first(name) else {
-        return;
+fn read_number_map(values: Option<&Node>) -> BTreeMap<String, f64> {
+    let Some(values) = values else {
+        return BTreeMap::new();
     };
-    for language in LANGS {
-        if let Some(value) = values.num(language) {
-            target.insert(language.to_string(), value);
-        }
-    }
+    LANGS
+        .iter()
+        .filter_map(|language| Some((language.to_string(), values.num(language)?)))
+        .collect()
 }
 
 fn read_para_head(node: &Node) -> ParaHead {
@@ -449,13 +510,6 @@ fn read_para_head(node: &Node) -> ParaHead {
         text_offset_percent: node.attr("textOffsetType").unwrap_or("PERCENT") == "PERCENT",
         text_offset: node.num("textOffset").unwrap_or(0.0),
     }
-}
-
-fn margin_value(margin: &Node, name: &str, scale: f64) -> f64 {
-    let Some(value) = margin.first(name) else {
-        return 0.0;
-    };
-    length_value(value, scale)
 }
 
 fn length_value(value: &Node, scale: f64) -> f64 {

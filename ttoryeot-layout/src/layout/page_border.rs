@@ -1,9 +1,19 @@
-use super::{Renderer, body_rect, page_variant, pt};
+use super::object::page_frame_items;
+use super::{Renderer, body_rect, pt};
 use crate::scene::Rect;
-use hwp_model::{Border, Page, PageBorderFill, Section};
+use hwp_model::{Border, BorderFill, Page, PageBorderFill, Section};
 
-fn visible(side: &Border) -> bool {
+pub(super) fn visible(side: &Border) -> bool {
     side.width > 0.0 && !matches!(side.border_type.as_str(), "" | "NONE")
+}
+
+fn has_visible_fill(fill: &BorderFill) -> bool {
+    fill.fill_color.is_some()
+        || fill.gradation.is_some()
+        || fill.image_fill.is_some()
+        || [&fill.top, &fill.bottom, &fill.left, &fill.right]
+            .into_iter()
+            .any(visible)
 }
 
 fn page_rects(page: &Page, spec: &PageBorderFill) -> Option<(Rect, Rect)> {
@@ -59,20 +69,30 @@ fn page_rects(page: &Page, spec: &PageBorderFill) -> Option<(Rect, Rect)> {
 
 impl Renderer<'_> {
     pub(super) fn draw_page_border(&mut self, section: &Section, odd: bool) {
-        let Some(spec) = page_variant(&section.page_border_fills, odd, |spec| &spec.kind) else {
+        let parity = if odd { "ODD" } else { "EVEN" };
+        let fills = &self.border_fills;
+        let Some((spec, fill)) = section
+            .page_border_fills
+            .iter()
+            .rev()
+            .filter(|spec| spec.kind == parity)
+            .find_map(|spec| {
+                let fill = *fills.get(&spec.border_fill_id)?;
+                has_visible_fill(fill).then_some((spec, fill))
+            })
+            .or_else(|| {
+                section
+                    .page_border_fills
+                    .iter()
+                    .filter(|spec| spec.kind == "BOTH")
+                    .find_map(|spec| {
+                        let fill = *fills.get(&spec.border_fill_id)?;
+                        has_visible_fill(fill).then_some((spec, fill))
+                    })
+            })
+        else {
             return;
         };
-        let Some(&fill) = self.border_fills.get(&spec.border_fill_id) else {
-            return;
-        };
-        if fill.fill_color.is_none()
-            && fill.gradation.is_none()
-            && ![&fill.top, &fill.bottom, &fill.left, &fill.right]
-                .into_iter()
-                .any(visible)
-        {
-            return;
-        }
         let Some((border, area)) = page_rects(&section.page, spec) else {
             return;
         };
@@ -83,16 +103,18 @@ impl Renderer<'_> {
         } else if let Some(color) = fill.fill_color {
             self.fill(area, color, 1.0);
         }
-        let (l, t, r, b) = (border.x, border.y, border.right(), border.bottom());
-        for (side, from, to) in [
-            (&fill.top, (l, t), (r, t)),
-            (&fill.bottom, (l, b), (r, b)),
-            (&fill.left, (l, t), (l, b)),
-            (&fill.right, (r, t), (r, b)),
-        ] {
-            if visible(side) {
-                self.border_line(side, from, to);
-            }
+        if let Some(image) = &fill.image_fill {
+            self.image_fill(image, area);
+        }
+        let mut items = Vec::new();
+        let sides = [&fill.top, &fill.bottom, &fill.left, &fill.right];
+        page_frame_items(
+            sides.map(|side| visible(side).then_some(side)),
+            border,
+            &mut items,
+        );
+        for item in items {
+            self.add(item);
         }
         self.behind = behind;
     }

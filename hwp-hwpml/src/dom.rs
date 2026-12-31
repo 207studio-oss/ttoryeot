@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
@@ -43,29 +41,34 @@ pub(crate) fn decode_number(value: &str) -> Option<f64> {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Node {
     pub name: String,
-    pub attrs: BTreeMap<String, String>,
+    pub attrs: Vec<(String, String)>,
     pub children: Vec<Node>,
     pub text: String,
     pub depth_limited: bool,
     pub ordinal: Option<u32>,
     pub source_range: std::ops::Range<usize>,
+    pub has_track_change: bool,
 }
 
 impl Node {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            attrs: BTreeMap::new(),
+            attrs: Vec::new(),
             children: Vec::new(),
             text: String::new(),
             depth_limited: false,
             ordinal: None,
             source_range: 0..0,
+            has_track_change: false,
         }
     }
 
     pub fn attr(&self, name: &str) -> Option<&str> {
-        self.attrs.get(name).map(String::as_str)
+        self.attrs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
     }
 
     pub fn int(&self, name: &str) -> Option<i64> {
@@ -77,14 +80,22 @@ impl Node {
     }
 
     pub fn bool(&self, name: &str) -> bool {
-        matches!(
-            self.attr(name).map(str::to_ascii_lowercase).as_deref(),
-            Some("1") | Some("true")
-        )
+        self.attr(name)
+            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
     }
 
     pub fn first(&self, name: &str) -> Option<&Node> {
         self.children.iter().find(|child| child.name == name)
+    }
+
+    pub fn first_each<const N: usize>(&self, names: [&str; N]) -> [Option<&Node>; N] {
+        let mut found = [None; N];
+        for child in &self.children {
+            if let Some(index) = names.iter().position(|name| child.name == *name) {
+                found[index].get_or_insert(child);
+            }
+        }
+        found
     }
 
     pub fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Node> + 'a {
@@ -113,14 +124,19 @@ impl Node {
     }
 
     pub fn all_text(&self) -> String {
-        if self.name == "#text" {
-            return self.text.clone();
-        }
         let mut text = String::new();
-        for child in &self.children {
-            text.push_str(&child.all_text());
-        }
+        self.collect_text(&mut text);
         text
+    }
+
+    fn collect_text(&self, text: &mut String) {
+        if self.name == "#text" {
+            text.push_str(&self.text);
+            return;
+        }
+        for child in &self.children {
+            child.collect_text(text);
+        }
     }
 
     fn append_text(&mut self, value: &str, live: &mut Live) -> Option<()> {
@@ -149,22 +165,37 @@ pub fn parse_hml(data: &[u8]) -> Option<Node> {
     read(data, None, "P", LIVE_LIMIT)
 }
 
+pub(crate) fn parse_hml_checked(
+    data: &[u8],
+    check: &mut dyn FnMut(&Event<'_>) -> Option<()>,
+) -> Option<Node> {
+    read_checked(data, None, "P", LIVE_LIMIT, check)
+}
+
 pub fn for_each_root_child(data: &[u8], on_child: &mut dyn FnMut(&Node)) -> Option<bool> {
     read(data, Some(on_child), "p", LIVE_LIMIT).map(|root| root.depth_limited)
 }
 
 fn read(
     data: &[u8],
+    on_child: Option<&mut dyn FnMut(&Node)>,
+    paragraph_tag: &str,
+    limit: Size,
+) -> Option<Node> {
+    read_checked(data, on_child, paragraph_tag, limit, &mut |_| Some(()))
+}
+
+fn read_checked(
+    data: &[u8],
     mut on_child: Option<&mut dyn FnMut(&Node)>,
     paragraph_tag: &str,
     limit: Size,
+    check: &mut dyn FnMut(&Event<'_>) -> Option<()>,
 ) -> Option<Node> {
     let mut reader = Reader::from_reader(data);
     reader.config_mut().trim_text(false);
     let mut stack: Vec<Node> = Vec::new();
     let mut root: Option<Node> = None;
-    let mut buffer = Vec::new();
-    let mut skipped = Vec::new();
     let mut depth_limited = false;
     let mut paragraphs: u32 = 0;
     let streaming = on_child.is_some();
@@ -182,10 +213,12 @@ fn read(
 
     loop {
         let start = reader.buffer_position() as usize;
-        match reader.read_event_into(&mut buffer) {
-            Ok(Event::Start(element)) => {
+        let event = reader.read_event().ok()?;
+        check(&event)?;
+        match event {
+            Event::Start(element) => {
                 if stack.len() >= MAX_XML_DEPTH {
-                    reader.read_to_end_into(element.name(), &mut skipped).ok()?;
+                    reader.read_to_end(element.name()).ok()?;
                     depth_limited = true;
                 } else {
                     if stack.len() == 1 {
@@ -197,7 +230,7 @@ fn read(
                     stack.push(node);
                 }
             }
-            Ok(Event::Empty(element)) => {
+            Event::Empty(element) => {
                 if stack.len() >= MAX_XML_DEPTH {
                     depth_limited = true;
                 } else {
@@ -213,7 +246,7 @@ fn read(
                     }
                 }
             }
-            Ok(Event::End(_)) => {
+            Event::End(_) => {
                 let mut node = stack.pop()?;
                 node.source_range.end = reader.buffer_position() as usize;
                 attach(node, &mut stack, &mut root, &mut on_child)?;
@@ -221,33 +254,28 @@ fn read(
                     live = before_root_child;
                 }
             }
-            Ok(Event::Text(text)) => {
+            Event::Text(text) => {
                 let content = text.xml10_content();
                 let decoded = quick_xml::escape::unescape(&content).ok()?;
                 if let Some(parent) = stack.last_mut() {
                     parent.append_text(&decoded, &mut live)?;
                 }
             }
-            Ok(Event::CData(text)) => {
+            Event::CData(text) => {
                 if let Some(parent) = stack.last_mut() {
                     parent.append_text(&text.xml10_content(), &mut live)?;
                 }
             }
-            Ok(Event::GeneralRef(reference)) => {
+            Event::GeneralRef(reference) => {
                 let name = reference.into_inner();
-                let value = resolve_reference(&name)?;
+                let character = reference_char(&name)?;
                 if let Some(parent) = stack.last_mut() {
-                    parent.append_text(&value, &mut live)?;
+                    parent.append_text(character.encode_utf8(&mut [0; 4]), &mut live)?;
                 }
             }
-            Ok(Event::Eof) => break,
-            Ok(Event::Decl(_))
-            | Ok(Event::Comment(_))
-            | Ok(Event::PI(_))
-            | Ok(Event::DocType(_)) => {}
-            Err(_) => return None,
+            Event::Eof => break,
+            Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::DocType(_) => {}
         }
-        buffer.clear();
     }
     if stack.is_empty() {
         let mut root = root?;
@@ -273,11 +301,23 @@ fn element_node(element: &BytesStart<'_>, live: &mut Live) -> Option<Node> {
             .normalized_value(quick_xml::XmlVersion::Implicit1_0)
             .ok()?
             .into_owned();
-        node.attrs.insert(key, value);
+        node.attrs.push((key, value));
         if node.attrs.len() > attribute_room {
             return None;
         }
     }
+    if !node.attrs.is_sorted_by(|left, right| left.0 < right.0) {
+        node.attrs.sort_by(|left, right| left.0.cmp(&right.0));
+        node.attrs.dedup_by(|later, kept| {
+            let same = later.0 == kept.0;
+            if same {
+                std::mem::swap(&mut kept.1, &mut later.1);
+            }
+            same
+        });
+    }
+    node.attrs.shrink_to_fit();
+    node.has_track_change = matches!(node.name.as_str(), "insertBegin" | "deleteBegin");
     live.retain(node.attrs.len())?;
     Some(node)
 }
@@ -288,6 +328,9 @@ fn attach(
     root: &mut Option<Node>,
     on_child: &mut Option<&mut dyn FnMut(&Node)>,
 ) -> Option<()> {
+    if let Some(parent) = stack.last_mut() {
+        parent.has_track_change |= node.has_track_change;
+    }
     if let ([_], Some(on_child)) = (&*stack, on_child) {
         on_child(&node);
     } else if let Some(parent) = stack.last_mut() {
@@ -302,23 +345,24 @@ fn attach(
 }
 
 pub fn resolve_reference(name: &str) -> Option<String> {
+    reference_char(name).map(String::from)
+}
+
+fn reference_char(name: &str) -> Option<char> {
     if let Some(digits) = name.strip_prefix("#x") {
-        let value = u32::from_str_radix(digits, 16).ok()?;
-        return char::from_u32(value).map(|character| character.to_string());
+        return char::from_u32(u32::from_str_radix(digits, 16).ok()?);
     }
     if let Some(digits) = name.strip_prefix('#') {
-        let value = digits.parse::<u32>().ok()?;
-        return char::from_u32(value).map(|character| character.to_string());
+        return char::from_u32(digits.parse().ok()?);
     }
-    let value = match name {
-        "amp" => "&",
-        "lt" => "<",
-        "gt" => ">",
-        "apos" => "'",
-        "quot" => "\"",
-        _ => return None,
-    };
-    Some(value.to_string())
+    match name {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "apos" => Some('\''),
+        "quot" => Some('"'),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

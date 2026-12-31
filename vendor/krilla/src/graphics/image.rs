@@ -100,12 +100,12 @@ struct SampledRepr {
     bits_per_component: BitsPerComponent,
 }
 
-/// Zlib streams of PNG-filtered rows, either a PNG's own IDAT or rows filtered here. The
-/// filter bytes stay in the rows, so the PDF reader undoes them through `/Predictor 15`.
 struct PngRowsRepr {
     color: Vec<u8>,
     alpha: Option<Vec<u8>>,
+    predictor: u8,
     colors: u8,
+    bits_per_component: BitsPerComponent,
     columns: u32,
 }
 
@@ -125,7 +125,7 @@ impl Repr {
     fn bits_per_component(&self) -> BitsPerComponent {
         match self {
             Repr::Sampled(s) => s.bits_per_component,
-            Repr::PngRows(_) => BitsPerComponent::Eight,
+            Repr::PngRows(p) => p.bits_per_component,
             Repr::Jpeg(j) => j.bits_per_component,
         }
     }
@@ -315,11 +315,13 @@ impl Image {
                     assert_eq!(alpha_channel.len(), alpha_channel_len as usize);
                 }
 
-                Ok(Repr::Sampled(SampledRepr {
-                    color_channel: deflate_encode(color_channel),
-                    alpha_channel: image.alpha_channel().map(deflate_encode),
-                    bits_per_component: image.bits_per_component(),
-                }))
+                Ok(Repr::PngRows(encode_pixel_rows(
+                    color_channel,
+                    alpha_channel,
+                    image.color_space().num_components(),
+                    image.bits_per_component(),
+                    metadata.size.0,
+                )))
             }),
             metadata,
             sip: hash,
@@ -340,14 +342,11 @@ impl Image {
 
         Self(Arc::new(ImageRepr {
             inner: Deferred::new(move || {
-                let (color_channel, alpha_channel, bits_per_component) =
-                    handle_u8_image(&data, ColorSpace::RGBA);
-
-                Ok(Repr::Sampled(SampledRepr {
-                    color_channel,
-                    alpha_channel,
-                    bits_per_component,
-                }))
+                Ok(Repr::PngRows(handle_u8_image(
+                    &data,
+                    ColorSpace::RGBA,
+                    width,
+                )))
             }),
             metadata,
             sip: hash,
@@ -466,8 +465,8 @@ impl Image {
                 if let Repr::PngRows(png) = repr {
                     write_png_decode_parms(
                         s_mask.deref_mut().deref_mut(),
+                        png,
                         1,
-                        png.columns,
                         serialize_settings.ascii_compatible,
                     );
                 }
@@ -502,8 +501,8 @@ impl Image {
             if let Repr::PngRows(p) = repr {
                 write_png_decode_parms(
                     image_x_object.deref_mut().deref_mut(),
+                    p,
                     p.colors,
-                    p.columns,
                     serialize_settings.ascii_compatible,
                 );
             }
@@ -546,6 +545,8 @@ impl Image {
 }
 
 const PNG_TRANSFORMATIONS: Transformations = Transformations::EXPAND;
+const UP_PREDICTOR: u8 = 12;
+const PNG_PREDICTOR: u8 = 15;
 
 fn png_metadata(data: &[u8]) -> Result<ImageMetadata, String> {
     let cursor = Cursor::new(data);
@@ -587,12 +588,15 @@ fn png_metadata(data: &[u8]) -> Result<ImageMetadata, String> {
     })
 }
 
-fn write_png_decode_parms(dict: &mut Dict, colors: u8, columns: u32, ascii_compatible: bool) {
+fn write_png_decode_parms(dict: &mut Dict, rows: &PngRowsRepr, colors: u8, ascii_compatible: bool) {
     let write = |mut parms: Dict| {
-        parms.pair(Name(b"Predictor"), 15);
+        parms.pair(Name(b"Predictor"), rows.predictor as i32);
         parms.pair(Name(b"Colors"), colors as i32);
-        parms.pair(Name(b"BitsPerComponent"), 8);
-        parms.pair(Name(b"Columns"), columns as i32);
+        parms.pair(
+            Name(b"BitsPerComponent"),
+            rows.bits_per_component.as_u8() as i32,
+        );
+        parms.pair(Name(b"Columns"), rows.columns as i32);
     };
     let value = dict.insert(Name(b"DecodeParms"));
     if ascii_compatible {
@@ -646,7 +650,9 @@ fn png_idat(data: &[u8]) -> Option<Repr> {
     (!idat.is_empty()).then_some(Repr::PngRows(PngRowsRepr {
         color: idat,
         alpha: None,
+        predictor: PNG_PREDICTOR,
         colors,
+        bits_per_component: BitsPerComponent::Eight,
         columns,
     }))
 }
@@ -735,20 +741,54 @@ fn encode_png_rows(samples: &[u8], cs: ColorSpace, width: u32, png_len: usize) -
     }
 
     let compress = if samples.len() * 2 > png_len * 5 {
-        compress_with_lz77
+        deflate_encode
     } else {
         fdeflate::compress_to_vec
     };
     PngRowsRepr {
         color: compress(&color),
         alpha: translucent.then(|| compress(&alpha)),
+        predictor: PNG_PREDICTOR,
         colors: colors as u8,
+        bits_per_component: BitsPerComponent::Eight,
         columns: width,
     }
 }
 
-fn compress_with_lz77(rows: &[u8]) -> Vec<u8> {
-    miniz_oxide::deflate::compress_to_vec_zlib(rows, 2)
+fn encode_pixel_rows(
+    color: &[u8],
+    alpha: Option<&[u8]>,
+    colors: u8,
+    bits_per_component: BitsPerComponent,
+    columns: u32,
+) -> PngRowsRepr {
+    let plane_row_len = columns as usize * usize::from(bits_per_component.as_u8() / 8);
+
+    PngRowsRepr {
+        color: encode_up_rows(color, plane_row_len * usize::from(colors)),
+        alpha: alpha.map(|a| encode_up_rows(a, plane_row_len)),
+        predictor: UP_PREDICTOR,
+        colors,
+        bits_per_component,
+        columns,
+    }
+}
+
+fn encode_up_rows(plane: &[u8], row_len: usize) -> Vec<u8> {
+    let row_len = row_len.max(1);
+    let mut filtered = Vec::with_capacity(plane.len() + plane.len().div_ceil(row_len));
+    let mut above: Option<&[u8]> = None;
+
+    for row in plane.chunks(row_len) {
+        filtered.push(2);
+        match above {
+            Some(above) => filtered.extend(row.iter().zip(above).map(|(s, u)| s.wrapping_sub(*u))),
+            None => filtered.extend_from_slice(row),
+        }
+        above = Some(row);
+    }
+
+    deflate_encode(&filtered)
 }
 
 fn jpeg_metadata(data: &[u8]) -> Result<ImageMetadata, String> {
@@ -824,14 +864,11 @@ fn decode_gif(data: Data) -> Result<Repr, String> {
         .map_err(|e| e.to_string())?
         .ok_or("GIF image seems to be empty".to_string())?;
 
-    let (color_channel, alpha_channel, bits_per_component) =
-        handle_u8_image(first_frame.buffer.as_ref(), ColorSpace::RGBA);
-
-    Ok(Repr::Sampled(SampledRepr {
-        color_channel,
-        alpha_channel,
-        bits_per_component,
-    }))
+    Ok(Repr::PngRows(handle_u8_image(
+        first_frame.buffer.as_ref(),
+        ColorSpace::RGBA,
+        u32::from(first_frame.width),
+    )))
 }
 
 fn gif_metadata(data: &[u8]) -> Result<ImageMetadata, String> {
@@ -880,53 +917,36 @@ fn decode_webp(data: Data) -> Result<Repr, String> {
         ColorSpace::RGB
     };
 
-    let (color_channel, alpha_channel, bits_per_component) =
-        handle_u8_image(&first_frame, color_space);
-
-    Ok(Repr::Sampled(SampledRepr {
-        color_channel,
-        alpha_channel,
-        bits_per_component,
-    }))
+    Ok(Repr::PngRows(handle_u8_image(
+        &first_frame,
+        color_space,
+        decoder.dimensions().0,
+    )))
 }
 
-fn handle_u8_image(data: &[u8], cs: ColorSpace) -> (Vec<u8>, Option<Vec<u8>>, BitsPerComponent) {
-    let mut alphas = if cs.has_alpha() {
-        Vec::with_capacity(data.len() / cs.num_components())
-    } else {
-        Vec::new()
-    };
+fn handle_u8_image(data: &[u8], cs: ColorSpace, width: u32) -> PngRowsRepr {
+    let channels = cs.num_components();
+    let colors = channels - usize::from(cs.has_alpha());
 
-    let color_channel = match cs {
-        ColorSpace::RGB => deflate_encode(data),
-        ColorSpace::RGBA => {
-            let mut buf = Vec::with_capacity(data.len() * 3 / 4);
-            data.chunks_exact(4).for_each(|data| {
-                buf.extend_from_slice(&data[0..3]);
-                alphas.push(data[3]);
-            });
-            deflate_encode(&buf)
-        }
-        ColorSpace::Luma => deflate_encode(data),
-        ColorSpace::LumaA => {
-            let mut buf = Vec::with_capacity(data.len() / 2);
-            data.chunks_exact(2).for_each(|data| {
-                buf.push(data[0]);
-                alphas.push(data[1]);
-            });
-            deflate_encode(&buf)
-        }
-        // PNG/WEBP/GIF only support those three, so should be enough?
-        _ => unimplemented!(),
-    };
+    if !cs.has_alpha() {
+        return encode_pixel_rows(data, None, colors as u8, BitsPerComponent::Eight, width);
+    }
 
-    let alpha_channel = if !alphas.is_empty() && alphas.iter().any(|v| *v != 255) {
-        Some(deflate_encode(&alphas))
-    } else {
-        None
-    };
+    let mut color = Vec::with_capacity(data.len() / channels * colors);
+    let mut alpha = Vec::with_capacity(data.len() / channels);
+    for pixel in data.chunks_exact(channels) {
+        color.extend_from_slice(&pixel[..colors]);
+        alpha.push(pixel[colors]);
+    }
+    let translucent = alpha.iter().any(|v| *v != 255);
 
-    (color_channel, alpha_channel, BitsPerComponent::Eight)
+    encode_pixel_rows(
+        &color,
+        translucent.then_some(alpha.as_slice()),
+        colors as u8,
+        BitsPerComponent::Eight,
+        width,
+    )
 }
 
 fn handle_u16_image(data: &[u8], cs: ColorSpace) -> (Vec<u8>, Option<Vec<u8>>, BitsPerComponent) {

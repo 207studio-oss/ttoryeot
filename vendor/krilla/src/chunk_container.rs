@@ -1,5 +1,6 @@
 use pdf_writer::{Chunk, Finish, Name, Pdf, Ref, Str, TextStr};
 use std::collections::HashMap;
+use std::ops::Index;
 use std::sync::OnceLock;
 use xmp_writer::{RenditionClass, XmpWriter};
 
@@ -99,7 +100,7 @@ impl ChunkContainer {
 
     pub(crate) fn finish(self, sc: &mut SerializeContext) -> KrillaResult<Pdf> {
         let mut remapped_ref = Ref::new(1);
-        let mut remapper = HashMap::new();
+        let mut remapper = RefMap::default();
 
         // Allows us to estimate the capacity we will need for the new PDF.
         let mut chunks_byte_len = 0;
@@ -113,8 +114,7 @@ impl ChunkContainer {
         // It also allows us to estimate the capacity we will need for the new PDF.
         self.visit(sc, &mut |chunk| {
             for object_ref in chunk.refs() {
-                let existing = remapper.insert(object_ref, remapped_ref.bump());
-                debug_assert!(existing.is_none());
+                remapper.insert(object_ref, remapped_ref.bump());
             }
             chunks_byte_len += chunk.len();
         })?;
@@ -345,6 +345,30 @@ impl ChunkContainer {
         }
 
         Ok(pdf)
+    }
+}
+
+#[derive(Default)]
+struct RefMap(Vec<Option<Ref>>);
+
+impl RefMap {
+    fn insert(&mut self, old: Ref, new: Ref) {
+        let index = old.get() as usize;
+        if index >= self.0.len() {
+            self.0.resize(index + 1, None);
+        }
+        let existing = self.0[index].replace(new);
+        debug_assert!(existing.is_none());
+    }
+}
+
+impl Index<&Ref> for RefMap {
+    type Output = Ref;
+
+    fn index(&self, old: &Ref) -> &Ref {
+        self.0[old.get() as usize]
+            .as_ref()
+            .expect("reference has no remapping")
     }
 }
 

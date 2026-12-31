@@ -27,7 +27,7 @@ class Selection(unittest.TestCase):
 
     def test_raster_and_commercial_dependencies(self):
         cases = {
-            "ttoryeot-raster": {ci.CLI, ci.MCP, ci.CAPI, ci.SERVER},
+            "ttoryeot-raster": {ci.CLI, ci.MCP, ci.CAPI, ci.SERVER, ci.TOSS},
             "ttoryeot-extract": {ci.CAPI, ci.SERVER},
             "ttoryeot-license": {"ttoryeot-license-issuer", ci.SERVER},
         }

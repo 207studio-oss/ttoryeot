@@ -9,7 +9,8 @@ use crate::text::GlyphId;
 
 pub(crate) fn has_bitmap_data(font: &Font, glyph: GlyphId) -> bool {
     // We only support PNG.
-    get_bitmap_glyph(font, glyph).is_some_and(|b| matches!(b.data, BitmapData::Png(_)))
+    font.has_bitmap()
+        && get_bitmap_glyph(font, glyph).is_some_and(|b| matches!(b.data, BitmapData::Png(_)))
 }
 
 pub(crate) fn get_bitmap_glyph(font: &Font, glyph: GlyphId) -> Option<BitmapGlyph<'_>> {

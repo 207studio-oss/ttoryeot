@@ -6,17 +6,12 @@ rust-version.workspace = true
 license = "AGPL-3.0-only"
 repository.workspace = true
 homepage.workspace = true
-description = "Page layout, fonts and drawing scenes for Ttoryeot"
+description = "Page layout and drawing scenes for Ttoryeot"
 readme = "../README.md"
 
 [dependencies]
 hwp-model.workspace = true
 ttoryeot-equation.workspace = true
-krilla = { package = "ttoryeot-krilla", path = "../vendor/krilla", version = "=0.8.2" }
-skrifa = "0.42"
-unicode-normalization = "0.1"
+ttoryeot-fonts.workspace = true
 imagesize = "0.14"
 image = { version = "0.25", default-features = false, features = ["bmp"] }
-
-[dev-dependencies]
-tempfile = { version = "3", default-features = false }

@@ -54,6 +54,7 @@ pub(super) struct ShapeComponent {
     orig_h: HwpUnit,
     pub(super) cur_w: HwpUnit,
     pub(super) cur_h: HwpUnit,
+    pub(super) rotation: HwpUnit,
     matrix: Affine,
     line_type: &'static str,
     line_color: u32,
@@ -91,6 +92,7 @@ impl Default for ShapeComponent {
             orig_h: 0.0,
             cur_w: 0.0,
             cur_h: 0.0,
+            rotation: 0.0,
             matrix: Affine::IDENTITY,
             line_type: "NONE",
             line_color: 0,
@@ -192,7 +194,9 @@ pub(super) fn shape_component(data: &[u8], container: bool) -> ShapeComponent {
     component.orig_h = HwpUnit::from(reader.u32());
     component.cur_w = HwpUnit::from(reader.u32());
     component.cur_h = HwpUnit::from(reader.u32());
-    reader.skip(14);
+    reader.skip(4);
+    component.rotation = HwpUnit::from(reader.i16());
+    reader.skip(8);
     let pairs = usize::from(reader.u16());
     let mut matrix = None;
     if reader.remaining() >= 48 {
@@ -277,7 +281,17 @@ pub(super) fn shape_component(data: &[u8], container: bool) -> ShapeComponent {
     component
 }
 
-fn picture_info(data: &[u8], base: usize, max_bin: usize) -> (usize, Option<(HwpUnit, HwpUnit)>) {
+fn picture_info(
+    data: &[u8],
+    base: usize,
+    max_bin: usize,
+) -> (usize, Option<(HwpUnit, HwpUnit)>, &'static str) {
+    let effect = match data.get(base.saturating_add(2)).copied().unwrap_or(0) {
+        1 => "GRAY_SCALE",
+        2 => "BLACK_WHITE",
+        3 | 4 => "PATTERN8x8",
+        _ => "",
+    };
     let mut reader = BinReader::at(data, base.saturating_add(3));
     let mut bin = 0usize;
     if reader.remaining() >= 2 {
@@ -293,10 +307,14 @@ fn picture_info(data: &[u8], base: usize, max_bin: usize) -> (usize, Option<(Hwp
             HwpUnit::from(size_reader.u32()),
         )
     });
-    (bin, size)
+    (bin, size, effect)
 }
 
-pub(super) fn read_picture(picture: &mut Picture, record: &Record, max_bin: usize) {
+pub(super) fn read_picture<D: AsRef<[u8]>>(
+    picture: &mut Picture,
+    record: &Record<D>,
+    max_bin: usize,
+) {
     let mut reader = record.reader();
     let line = read_line_style(&mut reader);
     if line.kind != "NONE" {
@@ -331,15 +349,19 @@ pub(super) fn read_picture(picture: &mut Picture, record: &Record, max_bin: usiz
     for _ in 0..4 {
         let _ = reader.i16();
     }
-    let info = picture_info(record.data.as_slice(), reader.position(), max_bin);
+    let info = picture_info(record.data.as_ref(), reader.position(), max_bin);
     picture.binary_id = format!("bin{}", info.0);
+    if !info.2.is_empty() {
+        picture.effect = info.2.to_string();
+    }
     let mut dimensions = Vec::with_capacity(3);
     if let Some(size) = info.1 {
         dimensions.push(size);
     }
     for back in [8usize, 9] {
-        if record.data.len() >= back {
-            let mut tail = BinReader::at(record.data.as_slice(), record.data.len() - back);
+        let data = record.data.as_ref();
+        if data.len() >= back {
+            let mut tail = BinReader::at(data, data.len() - back);
             dimensions.push((HwpUnit::from(tail.u32()), HwpUnit::from(tail.u32())));
         }
     }
@@ -368,9 +390,9 @@ fn rect_is_finite(rect: Rect) -> bool {
     rect.iter().all(|point| point_is_finite(*point))
 }
 
-pub(super) fn read_text_box(
+pub(super) fn read_text_box<D: AsRef<[u8]>>(
     shape: &mut Shape,
-    group: &ListGroup<'_>,
+    group: &ListGroup<'_, D>,
     context: &mut ParseContext<'_>,
 ) {
     let (attr, mut reader) = list_header(group.header);
@@ -390,18 +412,75 @@ pub(super) fn read_text_box(
             };
         }
     }
-    shape.paragraphs = parse_nested(&group.paragraphs, context);
+    shape.paragraphs = parse_nested(group.paragraphs(), context);
 }
 
-pub(super) fn is_container(component_record: &Record) -> bool {
+pub(super) fn blank_picture(pos: Pos, out_margins: Margins) -> Picture {
+    Picture {
+        width: 0.0,
+        height: 0.0,
+        pos,
+        out_margins,
+        binary_id: String::new(),
+        z_order: 0,
+        border_fill_id: 0,
+        flip_h: false,
+        flip_v: false,
+        rotation: 0.0,
+        crop_left: 0.0,
+        crop_right: 0.0,
+        crop_top: 0.0,
+        crop_bottom: 0.0,
+        orig_width: 0.0,
+        orig_height: 0.0,
+        clip: None,
+        caption: None,
+        outline: None,
+        effect: String::new(),
+    }
+}
+
+pub(super) fn blank_shape(pos: Pos, out_margins: Margins) -> Shape {
+    Shape {
+        kind: String::new(),
+        width: 0.0,
+        height: 0.0,
+        pos,
+        out_margins,
+        line_color: 0,
+        line_width: 0.12,
+        line_type: String::new(),
+        arrow_start: None,
+        arrow_end: None,
+        fill_color: None,
+        fill_alpha: 1.0,
+        gradient: None,
+        image_fill: None,
+        round_ratio: 0.0,
+        z_order: 0,
+        paragraphs: Vec::new(),
+        text_margins: Margins::default(),
+        text_vert_align: "TOP".to_string(),
+        points: Vec::new(),
+        connector: None,
+        segment_types: Vec::new(),
+        arc: None,
+        rotation: 0.0,
+        equation: None,
+        children: Vec::new(),
+        caption: None,
+    }
+}
+
+pub(super) fn is_container<D>(component_record: &Record<D>) -> bool {
     component_record
         .children
         .iter()
         .any(|child| child.tag == T_SC_CONTAINER || child.tag == T_SHAPE_COMPONENT)
 }
 
-pub(super) fn group_children(
-    component_record: &Record,
+pub(super) fn group_children<D: AsRef<[u8]>>(
+    component_record: &Record<D>,
     context: &mut ParseContext<'_>,
 ) -> Vec<ShapeChild> {
     let section = context.section_index;
@@ -415,7 +494,7 @@ pub(super) fn group_children(
         .filter(|child| child.tag == T_SHAPE_COMPONENT)
     {
         let container = is_container(child);
-        let component = shape_component(&child.data, container);
+        let component = shape_component(child.data.as_ref(), container);
         if container {
             out.extend(group_children(child, context));
             continue;
@@ -440,11 +519,9 @@ pub(super) fn group_children(
             .iter()
             .find(|record| record.tag == T_SC_PICTURE)
         {
-            let mut picture = Picture {
-                width: size[0],
-                height: size[1],
-                ..Picture::default()
-            };
+            let mut picture = blank_picture(Pos::default(), Margins::default());
+            picture.width = size[0];
+            picture.height = size[1];
             read_picture(&mut picture, picture_record, context.state.max_bin);
             out.push(ShapeChild {
                 item: Box::new(RunItem::Picture(picture)),
@@ -453,11 +530,9 @@ pub(super) fn group_children(
             });
             continue;
         }
-        let mut shape = Shape {
-            width: frame[1][0],
-            height: frame[1][1],
-            ..Shape::default()
-        };
+        let mut shape = blank_shape(Pos::default(), Margins::default());
+        shape.width = frame[1][0];
+        shape.height = frame[1][1];
         apply_geometry(&mut shape, child, &component, frame[0]);
         let transform = if matches!(shape.kind.as_str(), "rect" | "ellipse" | "ole") {
             shape.width = size[0];
@@ -466,7 +541,7 @@ pub(super) fn group_children(
         } else {
             None
         };
-        if let Some(group) = list_groups(&child.children).into_iter().next() {
+        if let Some(group) = list_groups(&child.children).next() {
             read_text_box(&mut shape, &group, context);
         }
         out.push(ShapeChild {

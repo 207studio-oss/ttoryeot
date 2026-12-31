@@ -1,13 +1,13 @@
 # 또렷 (Ttoryeot)
 
-HWP 5·HWPX·HWPML 문서를 한/글에서 연 것과 같은 모양으로 PDF로 그리는 Rust 엔진입니다.
+HWP 5·HWP 3·HWPX·HWPML·HWT/HWTX와 Microsoft Word(DOCX·DOCM·DOTX·DOC·RTF) 문서를 한/글·워드 원본과 같은 모양으로 PDF로 그리는 Rust 엔진입니다.
 문서를 읽는 파서, 쪽에 배치하는 렌더러, PDF를 PNG로 바꾸는 래스터화 크레이트(`ttoryeot-raster`), 한/글 기준 PDF와 비교하는 채점기로 이루어져 있습니다.
 명령줄 도구와 MCP 서버로 PDF, PNG, 텍스트를 뽑고, HWPX의 글은 서식을 건드리지 않고 바꿉니다.
 MCP 서버는 [또렷 데스크톱 앱](https://github.com/207studio-oss/ttoryeot-desktop/releases/latest)(무료)과 이어져,
 사람이 앱에서 남긴 주석을 AI 에이전트가 읽고 문서를 고칩니다. 한/글 문서를 다루는 에이전트 스킬도 [skills](skills/)에 있습니다.
 
-**Ttoryeot** is a Rust engine for Korean HWP 5, HWPX, and HWPML documents. It renders PDF and PNG
-with the same layout as Hancom Office (한/글) and extracts plain text or markdown, through a
+**Ttoryeot** is a Rust engine for Korean HWP 5, HWP 3, HWPX, HWPML, HWT/HWTX, and Microsoft Word (DOCX/DOCM/DOTX/DOC/RTF) documents. It renders PDF and PNG
+with the same layout as Hancom Office (한/글) and Word and extracts plain text or markdown, through a
 command-line tool (`ttoryeot`) and a stdio MCP server (`ttoryeot-mcp`). It replaces text in HWPX
 files with all formatting untouched. The MCP server works with the free Ttoryeot desktop app: an
 agent opens a document there, reads the comments a person leaves, edits the document and marks
@@ -17,7 +17,7 @@ them resolved. Agent skills for Hangul documents are in [skills](skills/).
 
 ## 무엇을 하나요
 
-- HWP 5.x, HWPX, HWPML을 하나의 문서 모델로 읽습니다.
+- HWP 5.x, HWP 3.0, HWPX, HWPML, HWT/HWTX, DOCX/DOCM/DOTX, DOC, RTF를 하나의 문서 모델로 읽습니다.
 - 글·표·그림·도형·수식·머리말·꼬리말·각주·단을 쪽에 배치합니다.
 - 문서 엔진 v1.0은 쪽 크기·여백·쪽 번호·쪽 테두리·배경·머리말 높이 등 한/글이 저장한 배치 값을 사용합니다.
 - 암호를 아는 HWP5(EncryptVersion 0·4)·HWPX 문서와 배포용 문서를 엽니다.
@@ -65,7 +65,7 @@ SmartScreen이 "Windows의 PC 보호" 창을 띄울 수 있습니다. 받은 파
 **추가 정보**를 누른 뒤 **실행**을 누릅니다. PowerShell에서는 다음과 같이 해시를 봅니다.
 
 ```powershell
-Get-FileHash .\ttoryeot-v0.3.4-windows-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\ttoryeot-v0.3.5-windows-x64-setup.exe -Algorithm SHA256
 ```
 
 ### macOS
@@ -77,8 +77,8 @@ Mac의 칩에 맞는 파일을 받습니다. Apple 메뉴 › **이 Mac에 관�
 macOS 실행 파일은 Developer ID로 서명하고 Apple 공증을 받았습니다. 풀어서 `PATH`에 있는 폴더로 옮깁니다.
 
 ```bash
-tar -xzf ttoryeot-v0.3.4-macos-apple-silicon.tar.gz
-sudo install -m 755 ttoryeot-v0.3.4-macos-apple-silicon/ttoryeot* /usr/local/bin/
+tar -xzf ttoryeot-v0.3.5-macos-apple-silicon.tar.gz
+sudo install -m 755 ttoryeot-v0.3.5-macos-apple-silicon/ttoryeot* /usr/local/bin/
 ttoryeot --help
 ```
 
@@ -88,8 +88,8 @@ x86_64용 하나이고 glibc 2.17 이상(대부분의 배포판)에서 돕니다
 아래처럼 소스에서 설치하세요.
 
 ```bash
-tar -xzf ttoryeot-v0.3.4-linux-x64.tar.gz
-sudo install -m 755 ttoryeot-v0.3.4-linux-x64/ttoryeot* /usr/local/bin/
+tar -xzf ttoryeot-v0.3.5-linux-x64.tar.gz
+sudo install -m 755 ttoryeot-v0.3.5-linux-x64/ttoryeot* /usr/local/bin/
 ```
 
 ### 소스에서 설치
@@ -97,8 +97,8 @@ sudo install -m 755 ttoryeot-v0.3.4-linux-x64/ttoryeot* /usr/local/bin/
 `ttoryeot`(명령줄)와 `ttoryeot-mcp`(MCP 서버)는 별개 실행 파일입니다. 필요한 것만 설치하세요.
 
 ```bash
-cargo install --git https://github.com/207studio-oss/ttoryeot --tag v0.3.4 --locked ttoryeot-cli
-cargo install --git https://github.com/207studio-oss/ttoryeot --tag v0.3.4 --locked ttoryeot-mcp
+cargo install --git https://github.com/207studio-oss/ttoryeot --tag v0.3.5 --locked ttoryeot-cli
+cargo install --git https://github.com/207studio-oss/ttoryeot --tag v0.3.5 --locked ttoryeot-mcp
 ```
 
 Rust 1.99 이상이 필요합니다. 저장소에서 직접 빌드하려면 다음과 같이 합니다.

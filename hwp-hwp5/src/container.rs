@@ -192,18 +192,26 @@ fn read_streams(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
                     (&raw.fat, sector_len, raw.sectors)
                 };
                 let needed = size.div_ceil(unit);
-                let ids = chain(start, table, needed.min(available))?;
-                if ids.len() != needed {
+                let ids = chain(start, table, available)?;
+                if ids.len() < needed {
                     return None;
                 }
-                let mut data = Vec::with_capacity(size);
-                for id in ids {
-                    let sector = if mini {
+                let sector_slice = |id: u32| -> Option<&[u8]> {
+                    if mini {
                         let offset = (id as usize).checked_mul(unit)?;
-                        mini_stream.get(offset..offset.checked_add(unit)?)?
+                        mini_stream.get(offset..offset.checked_add(unit)?)
                     } else {
-                        raw.sector(id)?
-                    };
+                        raw.sector(id)
+                    }
+                };
+                for &slack in &ids[needed..] {
+                    if sector_slice(slack)?.iter().any(|&byte| byte != 0) {
+                        return None;
+                    }
+                }
+                let mut data = Vec::with_capacity(size);
+                for &id in &ids[..needed] {
+                    let sector = sector_slice(id)?;
                     data.extend_from_slice(&sector[..unit.min(size - data.len())]);
                 }
                 streams.push((path, data));

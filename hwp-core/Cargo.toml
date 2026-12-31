@@ -15,9 +15,13 @@ name = "hwp_core"
 
 [dependencies]
 hwp-model.workspace = true
+hwp-hwp3.workspace = true
 hwp-hwp5.workspace = true
 hwp-hwpml.workspace = true
 hwp-hwpx.workspace = true
+ttoryeot-doc.workspace = true
+ttoryeot-docx.workspace = true
+ttoryeot-rtf.workspace = true
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

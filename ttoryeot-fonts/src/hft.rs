@@ -1,6 +1,7 @@
-use crate::fonts::key;
-use std::collections::HashMap;
+use crate::hash::FxHashMap;
+use crate::key::KeyBuf;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HftWidths {
@@ -50,8 +51,8 @@ impl HftWidths {
 
 #[derive(Debug, Default, Clone)]
 pub struct HftIndex {
-    latin: HashMap<String, (PathBuf, [String; 4])>,
-    loaded: HashMap<PathBuf, Option<usize>>,
+    latin: Arc<FxHashMap<String, (PathBuf, [String; 4])>>,
+    loaded: FxHashMap<PathBuf, Option<usize>>,
     tables: Vec<HftWidths>,
 }
 
@@ -84,32 +85,35 @@ impl HftIndex {
                 names.push(english);
             }
             for name in names {
-                self.latin
-                    .entry(key(name))
+                Arc::make_mut(&mut self.latin)
+                    .entry(KeyBuf::new(name).into_string())
                     .or_insert_with(|| (dir.to_path_buf(), files.clone()));
             }
         }
     }
 
     pub fn find(&mut self, name: &str, bold: bool, italic: bool) -> Option<usize> {
-        let (dir, files) = self.latin.get(&key(name))?;
+        if self.latin.is_empty() {
+            return None;
+        }
+        let (dir, files) = self.latin.get(KeyBuf::new(name).as_str())?;
         let wanted = usize::from(bold) | usize::from(italic) << 1;
         let file = [wanted, 0]
             .into_iter()
             .map(|index| &files[index])
             .find(|file| !file.is_empty())?;
-        let path = find_file(dir, file)?;
-        if let Some(id) = self.loaded.get(&path) {
+        let requested = dir.join(file);
+        if let Some(id) = self.loaded.get(&requested) {
             return *id;
         }
-        let id = std::fs::read(&path)
-            .ok()
+        let id = find_file(dir, file)
+            .and_then(|path| std::fs::read(path).ok())
             .and_then(|bytes| HftWidths::parse(&bytes))
             .map(|table| {
                 self.tables.push(table);
                 self.tables.len() - 1
             });
-        self.loaded.insert(path, id);
+        self.loaded.insert(requested, id);
         id
     }
 

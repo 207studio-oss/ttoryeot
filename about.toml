@@ -43,7 +43,13 @@ accepted = ["AGPL-3.0-only"]
 [ttoryeot-score]
 accepted = ["AGPL-3.0-only"]
 
+[ttoryeot-metafile]
+accepted = ["AGPL-3.0-only"]
+
 [hwp-model]
+accepted = ["AGPL-3.0-only"]
+
+[hwp-hwp3]
 accepted = ["AGPL-3.0-only"]
 
 [hwp-hwp5]
@@ -55,7 +61,19 @@ accepted = ["AGPL-3.0-only"]
 [hwp-hwpx]
 accepted = ["AGPL-3.0-only"]
 
+[ttoryeot-doc]
+accepted = ["AGPL-3.0-only"]
+
+[ttoryeot-docx]
+accepted = ["AGPL-3.0-only"]
+
+[ttoryeot-rtf]
+accepted = ["AGPL-3.0-only"]
+
 [ttoryeot-equation]
+accepted = ["AGPL-3.0-only"]
+
+[ttoryeot-fonts]
 accepted = ["AGPL-3.0-only"]
 
 [ttoryeot-layout]

@@ -52,14 +52,29 @@ impl<'a> Block<'a> {
         limits: Option<FragmentLimits>,
     ) -> Vec<Lines> {
         let mut out = vec![Lines::new()];
-        let mut stored_last: Option<f64> = None;
+        let mut stored_last: Option<(usize, f64, f64)> = None;
         let mut shift = 0.0;
         for (pi, (para, resolved)) in source.iter().zip(&mut self.paragraphs).enumerate() {
             for li in 0..resolved.segs.len() {
-                let stored = para.line_segs.get(li).map(|seg| seg.vertpos);
+                let stored = para
+                    .line_segs
+                    .get(li)
+                    .map(|seg| (seg.vertpos, seg.horzpos, seg.flags));
                 let seg = &resolved.segs[li];
                 let (top, size) = (seg.vertpos, seg.vertsize);
-                if stored.is_some_and(|at| stored_last.is_some_and(|last| at <= last + 0.5)) {
+                let same_line_split = stored.zip(stored_last).is_some_and(
+                    |((at, horz, flags), (last_pi, last_at, last_horz))| {
+                        pi == last_pi
+                            && (at - last_at).abs() <= 0.5
+                            && (horz > last_horz + 0.5 || flags & 0x10000 != 0)
+                            && flags & 1 == 0
+                    },
+                );
+                if !same_line_split
+                    && stored.is_some_and(|(at, _, _)| {
+                        stored_last.is_some_and(|(_, last, _)| at <= last + 0.5)
+                    })
+                {
                     out.push(Lines::new());
                     shift = 0.0;
                 } else if let Some(limits) = limits {
@@ -84,7 +99,9 @@ impl<'a> Block<'a> {
                 if let Some(lines) = out.last_mut() {
                     lines.entry(pi).or_default().insert(li);
                 }
-                stored_last = stored.or(stored_last);
+                if let Some((at, horz, _)) = stored {
+                    stored_last = Some((pi, at, horz));
+                }
             }
         }
         out
@@ -214,8 +231,10 @@ impl<'a> Renderer<'a> {
         width: f32,
         section: &'a Section,
     ) {
-        for (para, resolved) in paragraphs.iter().zip(&block.paragraphs) {
-            self.draw_resolved(para, &resolved.segs, origin, width, section, None);
-        }
+        self.isolated_borders(|renderer| {
+            for (para, resolved) in paragraphs.iter().zip(&block.paragraphs) {
+                renderer.draw_resolved(para, &resolved.segs, origin, width, section, None);
+            }
+        });
     }
 }

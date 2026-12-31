@@ -4,6 +4,7 @@ mod stdout;
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -11,6 +12,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use ttoryeot::fonts::FontBook;
 use ttoryeot::view::{self, PageSet, TextFormat};
+
+use crate::output::InputGuard;
 
 #[global_allocator]
 static ALLOCATOR: ttoryeot_alloc::Allocator = ttoryeot_alloc::Allocator;
@@ -185,7 +188,7 @@ fn finish(result: Result<(), Failure>) -> ExitCode {
 }
 
 fn print_line(line: impl Display) -> Result<(), Failure> {
-    stdout::write(format!("{line}\n").as_bytes()).map_err(Failure::Stdout)
+    stdout::write_with(|out| writeln!(out, "{line}")).map_err(Failure::Stdout)
 }
 
 fn print_json<T: Serialize>(report: &T) -> Result<(), Failure> {
@@ -288,9 +291,10 @@ fn png(args: PngArgs) -> Result<(), Failure> {
     let bytes = read_input(&document.input)?;
     let password = password::resolve(document.password_env.as_deref())?;
     let mut fonts = load_fonts(&document.fonts)?;
-    let selected = view::selected_pdf(&bytes, password.as_deref(), &mut fonts, pages.as_ref())
+    let selected = view::selected_pages(&bytes, password.as_deref(), &mut fonts, pages.as_ref())
         .map_err(explain)?;
-    if selected.pages.is_empty() {
+    drop(bytes);
+    if selected.page_numbers.is_empty() {
         return Err(no_pages_selected(selected.page_count).into());
     }
     let folder = args.output.clone().unwrap_or_else(|| {
@@ -304,13 +308,20 @@ fn png(args: PngArgs) -> Result<(), Failure> {
         .file_stem()
         .map_or_else(|| "page".into(), |stem| stem.to_string_lossy());
     let mut files = Vec::new();
-    ttoryeot_raster::render_pages::<String>(
-        selected.pdf,
+    let mut guard = None;
+    let unreadable = ttoryeot_raster::render_scene_pages_counting::<String>(
         &selected.pages,
+        &selected.page_numbers,
+        &mut fonts,
         args.dpi,
         |page, image| {
-            let path = folder.join(format!("{stem}-{page:04}.png"));
-            write_output(&document.input, &path, &image.png)?;
+            let name = format!("{stem}-{page:04}.png");
+            let path = folder.join(&name);
+            let guard = match &mut guard {
+                Some(guard) => guard,
+                empty => empty.insert(output_folder(&document.input, &folder)?),
+            };
+            write_output_unsynced(guard, &name, &path, &image.png)?;
             files.push(PngFile {
                 page,
                 path: path.display().to_string(),
@@ -327,7 +338,7 @@ fn png(args: PngArgs) -> Result<(), Failure> {
             page_count: selected.page_count,
             dpi: args.dpi,
             files,
-            warnings: selected.warnings.len(),
+            warnings: selected.warnings.len() + unreadable,
         })
     } else {
         for file in &files {
@@ -357,6 +368,27 @@ fn text(args: TextArgs) -> Result<(), Failure> {
     let pages = page_set(args.pages.as_deref())?;
     let bytes = read_input(&document.input)?;
     let password = password::resolve(document.password_env.as_deref())?;
+    if matches!(args.format, TextFormatArg::Markdown)
+        && pages.is_none()
+        && !document.json
+        && document.fonts.is_empty()
+    {
+        let parsed = hwp_core::parse(
+            &bytes,
+            &hwp_core::ParseOptions {
+                password,
+                ..hwp_core::ParseOptions::default()
+            },
+        )
+        .map_err(|error| explain(ttoryeot::Error::Parse(error)))?;
+        drop(bytes);
+        let text = ttoryeot::markdown::write_all(&parsed.document);
+        if let Some(output) = &args.output {
+            write_output(&document.input, output, text.as_bytes())?;
+            return Ok(());
+        }
+        return stdout::write_with(|out| out.write_all(text.as_bytes())).map_err(Failure::Stdout);
+    }
     let mut fonts = load_fonts(&document.fonts)?;
     let (format, name) = match args.format {
         TextFormatArg::Plain => (TextFormat::Plain, "plain"),
@@ -387,7 +419,7 @@ fn text(args: TextArgs) -> Result<(), Failure> {
             warnings: extracted.warnings.len(),
         })
     } else if args.output.is_none() {
-        stdout::write(extracted.text.as_bytes()).map_err(Failure::Stdout)
+        stdout::write_with(|out| out.write_all(extracted.text.as_bytes())).map_err(Failure::Stdout)
     } else {
         Ok(())
     }
@@ -594,17 +626,43 @@ fn explain(error: ttoryeot::Error) -> String {
     }
 }
 
-fn write_output(input: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("{}을(를) 만들지 못했습니다: {error}", parent.display()))?;
+fn create_folder(folder: &Path) -> Result<(), String> {
+    if folder.as_os_str().is_empty() {
+        return Ok(());
     }
-    output::refuse_overwriting_input(input, path).map_err(|error| error.to_string())?;
-    ttoryeot::files::replace_file(path, bytes)
-        .map_err(|error| format!("{}을(를) 저장하지 못했습니다: {error}", path.display()))
+    std::fs::create_dir_all(folder)
+        .map_err(|error| format!("{}을(를) 만들지 못했습니다: {error}", folder.display()))
+}
+
+fn output_folder(input: &Path, folder: &Path) -> Result<InputGuard, String> {
+    create_folder(folder)?;
+    InputGuard::new(input, folder).map_err(|error| error.to_string())
+}
+
+fn not_saved(path: &Path, error: std::io::Error) -> String {
+    format!("{}을(를) 저장하지 못했습니다: {error}", path.display())
+}
+
+fn write_output(input: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let guard = output_folder(input, parent)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| "출력 파일 이름이 없습니다".to_string())?;
+    guard.check(name).map_err(|error| error.to_string())?;
+    ttoryeot::files::replace_file(path, bytes).map_err(|error| not_saved(path, error))
+}
+
+fn write_output_unsynced(
+    guard: &InputGuard,
+    name: &str,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    guard
+        .check(name.as_ref())
+        .map_err(|error| error.to_string())?;
+    ttoryeot::files::replace_file_unsynced(path, bytes).map_err(|error| not_saved(path, error))
 }
 
 fn display_paths(paths: &[PathBuf]) -> String {

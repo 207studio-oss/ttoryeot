@@ -2,16 +2,13 @@
 
 pub mod components;
 mod equation;
-pub mod fonts;
-mod hft;
 mod layout;
-pub mod profile;
 pub mod scene;
-pub mod subst;
 
 use fonts::FontBook;
 use hwp_model::Document;
 pub use layout::{Layout, ParagraphCache, ParagraphSpan, text::lang_of};
+pub use ttoryeot_fonts::{fonts, profile, subst};
 
 pub fn render(doc: &Document, fonts: &mut FontBook) -> Vec<scene::Page> {
     fonts.attach_document(doc);
@@ -27,6 +24,23 @@ pub fn render_with_components(
         .recording_components()
         .layout();
     (layout.pages, layout.components)
+}
+
+pub fn render_components_only(
+    doc: &Document,
+    fonts: &mut FontBook,
+    max_pages: Option<usize>,
+) -> Result<Vec<components::PageComponents>, usize> {
+    fonts.attach_document(doc);
+    let layout = layout::Renderer::new(doc, fonts)
+        .recording_components()
+        .discarding_items()
+        .layout();
+    let pages = layout.pages.len();
+    if max_pages.is_some_and(|max| pages > max) {
+        return Err(pages);
+    }
+    Ok(layout.components)
 }
 
 pub fn render_with_text(doc: &Document, fonts: &mut FontBook) -> Layout {

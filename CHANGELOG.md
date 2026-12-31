@@ -1,151 +1,153 @@
 # 변경 기록
 
-## 0.3.4 (2026-12-30, 공개 미러 동기화)
+## 0.3.5 / 데스크톱 0.2.12
 
-### 엔진 · 파서 · 레이아웃 · 래스터
+- **문서 형식 확장 (6개 파서 크레이트 추가)**: HWP 3.0(`hwp-hwp3`), HWT·HWTX 서식, MS Word `DOCX`/`DOCM`/`DOTX`(`ttoryeot-docx`), 바이너리 `DOC`(`ttoryeot-doc`), `RTF`(`ttoryeot-rtf`)를 통합 엔진에서 바로 파싱·조판·PDF/PNG 렌더·추출합니다.
+- **한컴·MS Word 정밀 충실도 보강 (23건)**:
+  - `ttoryeot-metafile`: WMF/EMF 문자셋(`encoding_rs`) 및 DBCS `dx` 배열 보정.
+  - `hwp-hwp3`: 그림 헤더 치수, 벡터 도형, 32바이트 WMF/래스터 스트림 처리.
+  - `hwp-hwp5`: 머리말·꼬리말 `PAPER` 기준 부동 좌표 정규화 및 `HWPTAG_PAGE_BORDER_FILL` bit 0(`PAPER`/`CONTENT`) 명세 정합화.
+  - `ttoryeot-layout`: 다중 행 표 쪽 분할, `SQUARE` 부동 감싸기, 장식 탭 측정, 음수 오프셋 비밀어내기 `PARA` 도형 기준 보정, `AT_LEAST`/`FIXED` 셀 문단 뒤 간격 반영.
+  - `ttoryeot-docx`: 문단/런 속성 격리, 음수 `tblInd`, 대형 제목 줄 간격 유지, 자동 표 폭 계산, `<w:pBdr w:space>` 여백, 균등 `tblGrid` 대신 명시 `tcW` 우선, 표 셀 `AT_LEAST` 줄 상자 높이 반영.
+  - `ttoryeot-doc` · `ttoryeot-rtf`: 대용량 PAPX·`PlcfLst` 번호·STSH 상속·DOP 변경 추적·하이퍼링크 및 RTF 120% 단줄 보정·`af`/`lin`/`rin` 제어어 지원.
+- **데스크톱 0.2.12**: 파일 열기 대화상자, 드롭 안내, macOS `Info.plist`에 `.hwp`/`.hwpx`/`.hml`/`.hwpml`/`.hwt`/`.hwtx`/`.docx`/`.docm`/`.dotx`/`.doc`/`.rtf` 11개 확장자를 등록했습니다.
 
-- **14개 OSS 크레이트 구조 동기화**: `ttoryeot-raster` 분리 포함, HWP 5·HWPX·HWPML 통합 파서·레이아웃·PDF·래스터·CLI·MCP·FFI·채점기 최신본 반영 (`#![forbid(unsafe_code)]`, 제3자 의존성 전원 허용 라이선스).
-- **HWP 5 (`hwp-hwp5`)**: 서식 유지 바이너리 텍스트 치환(`edit`), 동일 문자열 치환 시 `T_PARA_RANGE_TAG` 보존, CFB 복구 체인 상한, 문서 전체 `RunItem` 예산, `BinData` 대소문자 비구분 조회, 내측 범위 태그 오프셋 보정.
-- **HWPX · HWPML (`hwp-hwpx`, `hwp-hwpml`)**: `PreviewChange` 기준 구역 CRC32 검증, 병합 셀 분할 너비 보존, 그룹 그림 `sz`+`curSz` 및 HML `SIZE`+`CurWidth/CurHeight` 동시 갱신, 캡션 그림 오참조 수정, 편집 문단 `linesegarray` 일괄 제거, HWPML 수식 캡션·비균등 단 간격·`font_faces` 공개.
-- **모델 · 수식 (`hwp-model`, `ttoryeot-equation`)**: `RunItem::LineBreak` `\n` 보존, 10단계 번호(`^10.`) 파싱, 그리스 변형 기호(`ϕ`/`ϵ`) 분리, 분수 위·아래 첨자 세로 간격 확보.
-- **레이아웃 · PDF · 래스터 (`ttoryeot-layout`, `ttoryeot`, `ttoryeot-raster`)**: 쪽 테두리/배경 및 CJK 대체 글꼴, `/ActualText` 텍스트 복사 정합성, 메모리 글꼴 `Arc` 보존(`clone_index`/`trim_loaded`), 분할 표 캡션·각주·탭·정렬 수정, `create_new_file` 원자적 신규 생성, Markdown 인라인 원순서·`code_span` 백틱 보존·중첩 표 캡션, 이미지 디코드 실패 경고, 비유한 주석 좌표 거부, 래스터 페이지별 스트리밍 크롭 및 무효 사각형 거부.
+## 아직 배포하지 않음
 
-### CLI · MCP · FFI · 채점기
+### 손상·악성 입력 견고성과 공개 API 변경
 
-- **CLI (`ttoryeot-cli`)**: 디렉터리 생성 후 원본 덮어쓰기 재검사(`ttoryeot-checky` 포함), 내장 글꼴 집계 수정, 잠긴 문서 `info` 빈 글꼴 허용, Markdown stdout 바이트 일치, `hwp-dump --help` exit 0.
-- **MCP (`ttoryeot-mcp`)**: 충돌 검사 → 백업 생성 → 원자적 교체 → 사후 정리(새 백업 보호·정확한 패턴·짧은 파일명), `resolve_annotation` 기존 설명 보존, 없는 문서 오류 반환, `.hwp`/`.hwpx` 형식별 `next` 안내 분기.
-- **FFI (`ttoryeot-ffi`)**: C 헤더 정렬·비중첩·소유권 계약 명시, 비재귀 Swift 글꼴 버퍼, `HWPCoreBridge.swift` 누락 필드(`compose`, `masterPages`, `textVertAlign`, `connector`, `trackChanges`, `trackMarkupHidden`) 복원.
-- **채점기 (`ttoryeot-score`)**: 골든 매니페스트 상대경로 우선 매칭 및 유일 basename 대체.
+- `ttoryeot::files`를 더했습니다: `create_new_file`, `replace_file`, `replace_file_if_unchanged`.
+- `ttoryeot::notes::update`를 더하고 `notes::save`는 비공개로 바꿨습니다. `NoteBook::add`는 `Result<u32, String>`을
+  돌려주고, `notes::load`는 문서 키가 다르거나 번호가 겹치거나 `next_id`가 잘못된 주석 파일을 거절합니다.
+- `view::inspect`는 지원하지 않는 암호 방식을 `opened: false` 보고 대신 이유가 담긴 오류로 돌려줍니다.
+- PDF를 쓸 때 문서 하나에서 동시에 푸는 BMP 화소를 512MiB로 제한하고, 넘으면 오류를 돌려줍니다.
+- `Fatal::UnsupportedEncryption`과 `UnsupportedEncryptionDetail`을 `UnsupportedEncryption(String)` 하나로
+  합쳤습니다. 종류 이름과 JSON은 같습니다.
+- `FormatHint`와 `ParseOptions::hint`를 없앴고, `frame::parse_frame`은 바이트만 받습니다.
+- `WarningKind`의 `PictureWithoutRef`, `ExtensionMismatch`, `UnknownControl`과 저장 필드 `BorderFill::gradient`를
+  없앴습니다. 버전 1 JSON의 `gradient` 키는 `gradation`에서 만들어 그대로 냅니다.
+- `normalize_grid`는 문서 전체가 나눠 쓰는 `GridBudget`, 구역 번호, 경고 목록을 받습니다.
+- `hwp-model`에 `Section::paragraph_lists`·`paragraph_lists_mut`, `column_count`, `gradient_step`, `millimetres`,
+  `note_line_type`, `note_width`, `compose_matrix`(`MatrixStep`)를 더했습니다.
+- `edit::find_text`는 `limit`를 받고 전체 개수와 그만큼의 일치 항목을 담은 `Found`를 돌려줍니다.
+- `scene::Page::content_scale`을 더하고 수식 조판 결과의 `hs` 필드를 없앴습니다.
+- WMF·EMF 처리를 `ttoryeot-metafile`로, 글꼴 색인·폭 표·대체 규칙을 `ttoryeot-fonts`로 나눴습니다.
+  `hwp_model::metafile`, `hwp_model::wmf`, `ttoryeot_layout::fonts`·`profile`·`subst` 같은 기존 경로는 그대로 씁니다.
 
-## 0.3.3 (2026-11-24)
+### 데스크톱 0.2.1: macOS 메뉴 막대와 단축키
 
-### 안정성
+- 한글을 조합하는 중에 누른 ⌘Z·⌘S·⌘C 같은 첫 단축키가 먹히지 않던 것을 고쳤습니다(창 층 winit이 조합을 마치는 ⌘키를
+  앱에 넘기지 않음). macOS 메뉴 막대(또렷·파일·편집·보기·윈도우)를 더해, 단축키를 입력기보다 먼저 메뉴가 받습니다.
+- 확대 ⌘=(또는 ⌘+), 축소 ⌘-, 폭 맞춤 ⌘0을 더했습니다(Windows는 Ctrl). 고치는 중의 ⌘⇧Z는 다시 실행입니다.
+- 메뉴에 `muda`를 macOS에서만 씁니다. 제3자 고지를 다시 만들었습니다.
 
-- 사진만 들어 있는 HWPX에서 큰 사진 여러 장이 한 문단에 있을 때, 다음 쪽으로 밀린 사진들이 한 쪽에 겹쳐 놓여 둘째 쪽이 사라진 것처럼 보이던 문제를 고쳤습니다. 이제 사진마다 제 쪽에 표시됩니다. (PR #191, c9c4e63)
-- 0.3.2의 API와 한도 경고 문구는 바뀌지 않았습니다. HWPML 기본 보기 갈래는 이 공개 판에 들어가지 않았습니다.
+### 데스크톱: 줄 바꿈, 빈 문단에 글 넣기, 빠른 미리 보기
 
-## 0.3.2 (2026-11-16)
+- Ctrl+Enter(맥은 ⌘·Control+Enter도)와 Shift+Enter로 문단 안에서 줄을 바꿉니다. HWPX에는 `hp:lineBreak`로 들어갑니다.
+- 빈 문단을 누르면 커서가 서고 글을 넣을 수 있습니다. 엔진에 `hwp_core::hwpx::edit::fill_empty_paragraph`를 더했고,
+  파서는 HWPX 문단마다 구역 XML에서의 자리 `Paragraph::origin`(`ParagraphOrigin`: 구역, 문단 요소 차례)을, 구성 요소는
+  `Component::origin`을 적습니다.
+- 글 고치기 엔진은 글 안의 줄 바꿈을 글자 `\n`으로 다룹니다. 찾을 글·바꿀 글에 `\n`을 넣어 줄 바꿈을 찾고, 넣고, 지웁니다
+  (MCP `replace_text`도 같습니다). 문단 구성 요소의 `content`와 글자 자리도 줄 바꿈을 `\n` 한 글자로 셉니다.
+- 큰 문서 미리 보기: 문서를 한 번만 읽어 찾고 바꾸는 `edit::Editor`와 다시 읽어 확인하지 않는 `Check::Skip`(미리 보기용,
+  반영할 때는 확인합니다)을 더했고, 미리 보기는 화면에 보이는 쪽만 PDF로 만듭니다. 시험 문서에서 미리 보기 한 번이
+  36쪽 문서 353→157ms, 그림이 많은 15쪽 문서 107→20ms로 줄었습니다.
+- 엔진 `scene::Page`와 그 항목을 복제할 수 있게 했습니다.
 
-### 안정성과 보안
+### 데스크톱: 보이는 그대로 고치기
 
-- 긴 수식 낱말과 많은 ZIP 항목의 처리 시간이 급격히 늘던 문제, 32비트 HWP 요약 정보의 위치 덧셈을 고쳤습니다.
-- HWP5와 암호 HWPX의 문서 전체 압축 해제량을 각각 1 GiB로 제한하고, 암호 HWPX의 서로 다른 키 유도 반복 합을 1,000만으로 제한합니다. 이 한도를 넘는 문서는 일부가 생략되거나 열리지 않을 수 있습니다.
-- 없는 글자가 있는 문서에서 대체 글꼴을 필요 이상 메모리에 올리지 않습니다.
-- 주석을 동시에 쓸 때 임시 파일이 겹치지 않게 하고, 글꼴 폴더의 순환 링크를 안전하게 건너뜁니다.
-- `hwp-dump`의 `numbering-raw`·`shape-fills` 오류 JSON에 언제나 파일 이름을 넣습니다. 이 형식의 기존 일부 오류에서 `schema`를 확인하던 소비자는 `file`을 사용해야 합니다.
+- 따로 뜨던 고칠 칸을 없애고, 한/글처럼 쪽 위 글자를 눌러 그 자리에서 고칩니다. 치는 대로 실제 글꼴·간격·줄
+  나눔으로 다시 그리고(미리 보기, 아직 반영하지 않음), 다른 문단을 누르거나 Enter·Esc로 반영합니다. 끌어서
+  고르기, 두 번 눌러 낱말 고르기, 화면 줄을 따르는 ↑↓·Home·End, 한글 조합, 복사·붙여넣기를 지원합니다.
+- 엔진의 문단 구성 요소에 글자마다의 자리 `chars`(`CharBox`: 글자 차례, 칸)를 더했습니다. 그리는 결과는
+  바뀌지 않습니다(시험 문서 161개 PDF 바이트 동일).
+- 나란히 놓인 좁은 칸에서 누른 자리가 옆 칸 문단으로 잡히던 것을 고쳤습니다.
 
-### 엔진과 MCP
+### 데스크톱 앱 아이콘
 
-- 문단 편집·선택 공통 규칙, 현재 스레드에서 파싱하는 함수, 변경 추적 조회를 추가했습니다.
-- MCP가 시스템 글꼴 색인을 30초 동안 재사용하고 각 요청의 문서 내장 글꼴은 끝나면 지웁니다.
+- 데스크톱 앱에 또렷 로고(앱인토스 앱과 같은 디더 T) 아이콘을 넣었습니다. macOS 번들 아이콘(`AppIcon.icns`), 실행 중 Dock
+  아이콘, Windows 실행 파일·설치 파일 아이콘, 창 아이콘입니다. 전에는 실행 중에 egui 로고가 떴습니다.
+- 아이콘은 `ttoryeot-desktop/packaging/icon/make-icons.swift`가 2400px 원본에서 만듭니다. Windows 실행 파일에는
+  `build.rs`가 mingw `windres`로 리소스를 넣습니다.
 
-### 받기 파일
+### 에이전트와 대화하며 고치기
 
-- iOS 앱에 넣는 `ttoryeot-<버전>-ios-xcframework.zip`을 릴리스에 더했습니다. arm64 기기·시뮬레이터용 정적
-  라이브러리(`Ttoryeot.xcframework`)이고 SwiftPM `binaryTarget`으로 받을 수 있습니다. C ABI와 Swift 다리는
-  0.3.1과 같습니다(ABI 1).
-- 의존 크레이트 라이선스 목록(`third-party/dependencies.md`)을 이 버전으로 다시 만들었습니다.
+- MCP에 `open_in_viewer`를 더했습니다. 문서를 또렷 데스크톱에 띄웁니다. 앱이 꺼져 있으면 켜고, 켜져 있으면
+  새 탭으로 열어 창을 앞으로 가져옵니다(`page`로 쪽도 고릅니다).
+- MCP `replace_text`에 `in_place`를 더했습니다. 새 파일 대신 그 문서를 바로 고치고, 고치기 전 사본을 주석 폴더의
+  `backups`에 남깁니다. `output`은 `in_place`가 아닐 때만 줍니다.
+- 데스크톱 앱은 에이전트의 열기 요청을 받아 탭으로 열고, 열린 문서가 밖에서 바뀌면 다시 읽어 보여 줍니다.
+  ⌘Z로 바뀌기 전으로 돌아가며, 저장하지 않고 고친 것이 있으면 덮지 않고 알립니다.
+- 글자 수를 바꾸면 그 문단의 줄을 다시 나눕니다. 여러 줄 문단에서 글자 수를 바꾸지 못하던 제한
+  (`LayoutBound`, "줄 나눔 위치가 글자 수에 묶여 있어")을 없앴습니다. 고친 문단의 저장된 줄 배치만 지우고,
+  또렷 배치기는 그 뒤 문단을 실제 아래에 쌓습니다. 시험 문서 161개 가운데 그림이 바뀐 것은 한 문서의
+  0.016pt 이동뿐입니다.
+- 엔진 `ttoryeot::notes`에 앱과 에이전트 도구가 주고받는 열기 요청(`OpenRequest`)과 앱 알림(`Presence`)을
+  더했습니다.
 
-### 문서
+### 주석 댓글과 에이전트 연결
 
-- iOS 안내서가 엔진을 독점 라이선스라고 적던 것을 LICENSING.md에 맞게 고쳤습니다.
+- 데스크톱 주석 모드에서 요소를 누르거나 영역을 끌어 고르면 그 옆에 댓글 칸이 뜨고, 저장하면 쪽 위에
+  번호 핀이 남습니다. 핀과 목록에서 고치고 지우며, `에이전트에게 보내기`로 에이전트에게 붙여 넣을 요청을
+  복사합니다. 주석 모드에서는 두 번 눌러 글을 고치지 않습니다.
+- MCP에 `list_annotations`, `resolve_annotation`, `find_components`를 더했습니다. 에이전트가 사람이 남긴
+  댓글과 고른 자리를 읽고(고른 부분 그림 포함), 처리한 뒤 해결로 표시하며, 쪽의 요소를 직접 찾습니다.
+- 엔진에 주석 저장 형식 `ttoryeot::notes`를 더했습니다. 문서 파일은 건드리지 않고 앱 데이터 폴더에
+  문서마다 JSON 하나를 둡니다. 데스크톱과 MCP 서버가 같은 폴더 규칙(`TTORYEOT_NOTES_DIR`)을 씁니다.
+- 데스크톱 앱에 클립보드 기능을 켰고, 제3자 고지를 다시 만들었습니다.
 
-## 0.3.1 (2026-11-11)
+### 데스크톱: 문서 화면에서 바로 글 고치기
 
-### 보안·안정성
+- HWPX 문단을 두 번 누르면 그 자리에서 글을 고칩니다. Enter로 반영하면 바뀐 부분만 HWPX에서 바꾸고
+  쪽을 바로 다시 그립니다. Esc는 취소, ⌘Z / Ctrl+Z는 되돌리기, ⌘S / Ctrl+S는 저장입니다.
+  같은 글이 문서 다른 곳에 있어도 누른 문단의 그 자리만 바꿉니다.
+- 주석 모드 아래에 따로 뜨던 `찾을 글`·`바꿀 글` 칸과 `HWPX로 저장…` 단추를 없앴습니다.
+- 고친 탭은 이름 앞에 `●`가 붙고, 저장하지 않고 닫거나 끝내면 저장할지 묻습니다.
+- 엔진의 문단 구성 요소에 글 전체 `content`를 더했습니다. `text`는 지금처럼 앞부분 요약입니다.
 
-- 수식 스크립트를 아주 깊게 겹친 문서(예: `{`를 수천 번 겹친 881바이트 HWPX)가 스택을 넘쳐 CLI, MCP 서버,
-  엔진을 쓰는 앱을 죽이던 문제를 고쳤습니다. 구문 나무 깊이가 64를 넘는 수식은 그리지 않습니다.
-  그보다 얕은 수식의 출력은 그대로입니다.
-- HWP5 CFB를 직접 읽는 대체 경로가 FAT 섹터를 되풀이해 적은 작은 파일(1MB)에 수 GB를 잡던 문제를
-  고쳤습니다. FAT과 사슬은 이제 파일 크기를 넘지 않습니다.
+### 데스크톱 앱 무료 배포 준비 (0.2.0)
 
-### 문서
-
-- SECURITY.md: `replace_text`의 `in_place=true`는 원본 문서를 바로 고친다는 예외를 적었습니다.
-- README: 크레이트가 crates.io에 없으므로 소스 설치를 `cargo install --git`으로 고쳤습니다.
-
-## 0.3.0 (2026-11-09)
-
-### 사람과 함께 고치기
-
-- MCP에 `open_in_viewer`, `list_annotations`, `resolve_annotation`, `find_components`를 더했습니다. 문서를
-  [또렷 데스크톱 앱](https://github.com/207studio-oss/ttoryeot-desktop/releases/latest)에 띄우고, 사람이 앱에서 요소나 영역을
-  골라 남긴 주석(고른 자리, 대상 요소의 경로와 글, 잘라 그린 그림)을 읽고, 처리한 뒤 해결로 표시합니다.
-- MCP `replace_text`에 `in_place`를 더했습니다. 새 파일 대신 그 문서를 바로 고치고, 고치기 전 사본을 주석 폴더의 `backups`에 남깁니다.
-- 엔진에 주석 저장 형식과 앱·에이전트 사이의 문서 열기(`ttoryeot::notes`)를 더했습니다.
-
-### 글 바꾸기
-
-- 글자 수가 달라지면 그 문단의 줄 배치만 지워 다시 나눕니다. 여러 줄 문단에서 글자 수를 바꾸지 못하던 제한(`LayoutBound`)을 없앴고,
-  배치기는 그런 문단 뒤의 문단을 실제 아래에 쌓습니다.
-- 글 안의 줄 바꿈(`hp:lineBreak`)을 글자 `\n`으로 찾고, 넣고, 지웁니다. 빈 문단에 글을 넣는 `fill_empty_paragraph`를 더했고,
-  파서가 HWPX 문단마다 구역 XML의 자리(`Paragraph::origin`)를 적습니다.
-- 문서를 한 번만 읽어 찾고 바꾸는 `edit::Editor`와, 다시 읽어 확인하지 않는 `Check::Skip`(미리 보기용)을 더했습니다.
-- 구성 요소의 문단에 글 전체(`content`), 글자마다의 자리(`chars`), HWPX 자리(`origin`)를 더했습니다.
-
-### 스킬
-
-- 한/글 문서 지식을 정리한 에이전트 스킬 [`hangul-documents`](skills/hangul-documents/SKILL.md)를 더했습니다.
-
-### 받기 파일
-
-- 릴리스 받기 파일 이름에 운영체제를 적었습니다. `windows-x64`, `macos-apple-silicon`,
-  `macos-intel`, `linux-x64`로 나누어, 대상 삼중항(`aarch64-apple-darwin` 등)을 몰라도 고를 수 있습니다.
-- Windows 설치 파일 `ttoryeot-<버전>-windows-x64-setup.exe`를 더했습니다. 관리자 권한 없이
-  `%LOCALAPPDATA%\Programs\ttoryeot`에 설치하고 사용자 `Path`에 그 폴더를 더하며, 제거하면 그 항목만
-  뺍니다. 설정의 앱 목록과 시작 메뉴에 제거 항목이 생깁니다. 코드 서명은 하지 않았습니다.
-  휴대용 zip도 계속 냅니다.
-- README의 받는 법을 운영체제별로 나누었습니다. 또렷이 창이 있는 앱이 아니라 명령줄 도구와 MCP
-  서버라는 점, Windows SmartScreen 경고를 넘기는 방법, Mac 칩 확인 방법을 적었습니다.
-- 릴리스 스크립트가 실행 파일에 빌드한 컴퓨터의 경로가 남지 않도록 `--remap-path-prefix`를 넣습니다.
-
-## 0.2.0 (2026-11-08)
-
-### 구성 요소 질의
-
-- 엔진에 `ttoryeot::components`를 더했습니다. `render_with_components`와
-  `to_pdf_with_components`가 쪽마다 문단·표·칸·개체·머리말 등의 종류, 이름, 자리(pt)와
-  `ink`·`hidden`·`behind`를 돌려줍니다. `at`, `in_rect`, `path`로 점, 영역, 경로를 묻습니다.
-  기존 `render`, `to_pdf`의 출력은 그대로입니다.
-
-### HWPX 짧은 글 바꾸기
-
-- `hwp_core::hwpx::edit`에 `find_text`와 `replace_text`를 더했습니다. HWPX의 짧은 글 한 군데를
-  바꿔 HWPX로 다시 씁니다. 글자 속성, 문단 속성, 줄 간격은 바이트 그대로 두고, 고친 구역
-  말고는 압축된 바이트를 그대로 복사합니다.
-- 같은 글이 여러 군데면 전부 바꾸지 않고 `Ambiguous` 오류로 알립니다. 몇 번째인지(`occurrence`)
-  를 주면 그 곳만 바꿉니다.
-- 다음은 거절합니다. 여러 서식에 걸친 글, 서식이 나뉜 곳에 같은 글이 더 있을 때, 줄 배치를
-  정확히 옮길 수 없는 글, 제어 문자가 든 바꿀 글, 암호 문서, 변경 추적이 있는 문서. 이진 HWP는
-  쓰지 않습니다.
-
-### MCP
-
-- `replace_text` 도구를 더했습니다. 원본은 고치지 않고 확장자가 `.hwpx`인 새 파일만 만듭니다.
-  같은 글이 여러 군데면 번째와 앞뒤 글을 알려 줍니다.
-
-## 0.1.0 (2026-11-06)
-
-### 라이선스
-
-- 엔진 라이브러리(`ttoryeot-hwp-core`, `ttoryeot`, `ttoryeot-ffi`)는 AGPL-3.0-only 또는 또렷 상용
-  라이선스 가운데 골라 쓸 수 있습니다. 상용 라이선스의 일부 조항은 아직 확정 전입니다.
-- CLI(`ttoryeot-cli`), MCP 서버(`ttoryeot-mcp`), 채점기(`ttoryeot-score`)는 AGPL-3.0-only입니다.
-  할당자와 krilla는 MIT OR Apache-2.0입니다.
-- 저장소 주소를 `https://github.com/207studio-oss/ttoryeot`로 정했습니다.
+- 데스크톱 앱 `ttoryeot-desktop`을 소스를 공개하지 않는 무료 앱으로 냅니다. 사용 허가를 저장소의
+  MIT OR Apache-2.0에서 `LicenseRef-Ttoryeot-Desktop`으로, 판을 0.2.0으로 바꿨습니다. 다른 크레이트는 그대로입니다.
+- 묶음에 `LICENSE-MIT`, `LICENSE-APACHE` 대신 `NOTICE.txt`(이용 안내)와 앱에 실제로 들어간 것만 담은
+  제3자 고지 `THIRD_PARTY_NOTICES.txt`, 글꼴의 OFL 전문을 넣습니다.
+- Windows 설치 파일(NSIS, 사용자별 설치, 서명 안 함)을 더했습니다. 결과 이름은
+  `ttoryeot-desktop-<판>-macos-universal.dmg`, `-windows-x64.zip`, `-windows-x64-setup.exe`입니다.
+- 묶기 스크립트가 `--remap-path-prefix`로 실행 파일에서 이 컴퓨터의 경로를 지웁니다.
 
 ### 오픈소스 공개 준비
 
+- 라이선스를 MIT OR Apache-2.0으로 바꿨습니다.
 - 명령줄에 `png`, `text`, `info`를 더했습니다. 모든 명령이 `--json`을 받습니다.
 - stdio MCP 서버 `ttoryeot-mcp`를 더했습니다. 도구는 `read_document_info`, `extract_text`,
-  `render_pdf`, `render_page_png`, `list_fonts`입니다.
+  `render_pdf`, `render_page_png`, `list_fonts`, `replace_text`입니다.
 - crates.io용 이름을 정했습니다. 패키지 이름은 `ttoryeot-hwp-core`, `ttoryeot-krilla`이고,
   라이브러리 이름 `hwp_core`는 그대로입니다.
 - 릴리스 압축 파일에 `ttoryeot-mcp`를 넣고, Linux와 Windows 대상을 더했습니다.
 - `tools/perf/mem.sh`, `cold.sh`는 문서별 글꼴 목록을 `FONTMAP`으로, `same-output.sh`는
   채점 묶음 폴더를 `SCORE`로 받습니다.
-- 개인 경로와 내부 문서 ID를 막는 `tools/check-private.sh`를 더했습니다.
+- 개인 경로와 내부 문서 ID를 막는 `tools/check-private.sh`를 CI에 넣었습니다.
+
+### 구성 요소 질의와 주석 모드
+
+- 엔진에 `ttoryeot::components`를 더했습니다. `render_with_components`와
+  `to_pdf_with_components`가 쪽마다 문단·표·칸·개체·머리말 등의 종류, 이름, 자리(pt)와
+  `ink`·`hidden`·`behind`를 돌려줍니다. `at`, `in_rect`, `path`로 점, 영역, 경로를 묻습니다.
+  기존 `render`, `to_pdf`의 출력은 그대로입니다.
+- 데스크톱 뷰어에 주석 모드를 더했습니다. 도구줄의 `주석`이나 ⌘⇧A(Ctrl+Shift+A)로 켜고 Esc로
+  끕니다. 가리키면 이름이, 누르면 `표 > 2행 3열 > 문단` 같은 경로가, 끌면 영역 안 모든
+  요소가 아래 목록에 뜹니다. 그리지 않았거나 감췄거나 글 뒤에 깔린 요소는 점선으로 보입니다.
+
+### HWPX 글 바꾸기
+
+- `hwp_core::hwpx::edit`에 `find_text`와 `replace_text`를 더했습니다. HWPX의 짧은 글 한 군데를
+  바꿔 HWPX로 다시 씁니다. 글자 속성, 문단 속성, 줄 간격은 바이트 그대로 두고, 고친 구역
+  말고는 압축된 바이트를 그대로 복사합니다.
+- 같은 글이 여러 군데면 전부 바꾸지 않고 `Ambiguous` 오류로 알립니다. 몇 번째인지(`occurrence`)
+  를 주면 그 곳만 바꿉니다. 서식이 나뉜 곳에 같은 글이 더 있을 때, 여러 서식에 걸친 글,
+  줄 배치를 옮길 수 없는 글, 암호·변경 추적 문서는 거절합니다.
+- MCP에 `replace_text`를 더했습니다. 원본은 고치지 않고 확장자가 `.hwpx`인 새 파일만 만듭니다.
+- 데스크톱 뷰어에서도 같은 함수로 HWPX의 짧은 글을 고칩니다(아래 "문서 화면에서 바로 글 고치기").
 
 ### 모듈 경계
 

@@ -1,6 +1,6 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::Write;
 
 const EOCD_MAGIC: u32 = 0x0605_4b50;
 const CENTRAL_MAGIC: u32 = 0x0201_4b50;
@@ -33,6 +33,21 @@ pub enum ZipError {
     Checksum,
 }
 
+#[derive(Debug)]
+struct Inflater(RefCell<Box<flate2::Decompress>>);
+
+impl Default for Inflater {
+    fn default() -> Self {
+        Self(RefCell::new(Box::new(flate2::Decompress::new(false))))
+    }
+}
+
+impl Clone for Inflater {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MiniZip<'a> {
     data: &'a [u8],
@@ -43,6 +58,7 @@ pub struct MiniZip<'a> {
     verified: OnceCell<Result<(), ZipError>>,
     decoded: Cell<u64>,
     budget: u64,
+    inflater: Inflater,
 }
 
 impl<'a> MiniZip<'a> {
@@ -130,6 +146,7 @@ impl<'a> MiniZip<'a> {
             verified: OnceCell::new(),
             decoded: Cell::new(0),
             budget,
+            inflater: Inflater::default(),
         })
     }
 
@@ -243,7 +260,11 @@ impl<'a> MiniZip<'a> {
                 }
                 compressed.to_vec()
             }
-            8 => inflate_raw(compressed, entry.uncomp_size),
+            8 => inflate_raw(
+                &mut self.inflater.0.borrow_mut(),
+                compressed,
+                entry.uncomp_size,
+            ),
             _ => return Err(ZipError::Malformed),
         };
         if decoded.len() != entry.uncomp_size {
@@ -477,15 +498,28 @@ impl RangeTracker {
     }
 }
 
-fn inflate_raw(compressed: &[u8], expected: usize) -> Vec<u8> {
-    let mut decoder =
-        flate2::read::DeflateDecoder::new(compressed).take((expected as u64).saturating_add(1));
-    let mut output = Vec::new();
-    match decoder.read_to_end(&mut output) {
-        Ok(_) => output,
-        Err(_) if output.len() == expected => output,
-        Err(_) => Vec::new(),
+fn inflate_raw(decoder: &mut flate2::Decompress, compressed: &[u8], expected: usize) -> Vec<u8> {
+    const MAX_RATIO: usize = 1032;
+    let bound = expected.min(compressed.len().saturating_mul(MAX_RATIO));
+    let mut output = Vec::with_capacity(bound.saturating_add(1));
+    decoder.reset(false);
+    while output.len() <= expected {
+        if output.len() == output.capacity() {
+            output.reserve(8192);
+        }
+        let consumed = decoder.total_in();
+        let produced = output.len();
+        let status = decoder.decompress_vec(
+            &compressed[consumed as usize..],
+            &mut output,
+            flate2::FlushDecompress::None,
+        );
+        let stalled = decoder.total_in() == consumed && output.len() == produced;
+        if stalled || !matches!(status, Ok(flate2::Status::Ok | flate2::Status::BufError)) {
+            break;
+        }
     }
+    output
 }
 
 fn read_u16(data: &[u8], offset: usize) -> Option<u16> {

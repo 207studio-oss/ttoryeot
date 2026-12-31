@@ -48,13 +48,13 @@ impl Face {
     }
 }
 
-#[derive(Clone, PartialEq, Debug)]
-pub(super) enum Token {
-    Word(String),
-    Number(String),
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Token<'a> {
+    Word(&'a str),
+    Number(&'a str),
     Sym(char),
-    Text(String),
-    Quoted(String),
+    Text(&'a str),
+    Quoted(&'a str),
     Open,
     Close,
     Sup,
@@ -151,135 +151,174 @@ enum Greek {
     Variant(char, u32),
 }
 
-const GREEK: &[(&str, Greek)] = &[
-    ("alpha", Greek::Letter('α', 'Α', 0)),
-    ("beta", Greek::Letter('β', 'Β', 1)),
-    ("gamma", Greek::Letter('γ', 'Γ', 2)),
-    ("delta", Greek::Letter('δ', 'Δ', 3)),
-    ("epsilon", Greek::Letter('ε', 'Ε', 4)),
-    ("zeta", Greek::Letter('ζ', 'Ζ', 5)),
-    ("eta", Greek::Letter('η', 'Η', 6)),
-    ("theta", Greek::Letter('θ', 'Θ', 7)),
-    ("iota", Greek::Letter('ι', 'Ι', 8)),
-    ("kappa", Greek::Letter('κ', 'Κ', 9)),
-    ("lambda", Greek::Letter('λ', 'Λ', 10)),
-    ("mu", Greek::Letter('μ', 'Μ', 11)),
-    ("nu", Greek::Letter('ν', 'Ν', 12)),
-    ("xi", Greek::Letter('ξ', 'Ξ', 13)),
-    ("omicron", Greek::Letter('ο', 'Ο', 14)),
-    ("pi", Greek::Letter('π', 'Π', 15)),
-    ("rho", Greek::Letter('ρ', 'Ρ', 16)),
-    ("sigma", Greek::Letter('σ', 'Σ', 17)),
-    ("tau", Greek::Letter('τ', 'Τ', 18)),
-    ("upsilon", Greek::Letter('υ', 'Υ', 19)),
-    ("phi", Greek::Letter('φ', 'Φ', 20)),
-    ("chi", Greek::Letter('χ', 'Χ', 21)),
-    ("psi", Greek::Letter('ψ', 'Ψ', 22)),
-    ("omega", Greek::Letter('ω', 'Ω', 23)),
-    ("vartheta", Greek::Variant('ϑ', 0xE0BE)),
-    ("varpi", Greek::Variant('ϖ', 0xE0BF)),
-    ("varsigma", Greek::Variant('ς', 0xE0C0)),
-    ("varphi", Greek::Variant('ϕ', 0xE0C2)),
-    ("varepsilon", Greek::Variant('ϵ', 0xE10E)),
-];
+fn greek_named(name: &str) -> Option<Greek> {
+    let hit = match name {
+        "alpha" => Greek::Letter('α', 'Α', 0),
+        "beta" => Greek::Letter('β', 'Β', 1),
+        "gamma" => Greek::Letter('γ', 'Γ', 2),
+        "delta" => Greek::Letter('δ', 'Δ', 3),
+        "epsilon" => Greek::Letter('ε', 'Ε', 4),
+        "zeta" => Greek::Letter('ζ', 'Ζ', 5),
+        "eta" => Greek::Letter('η', 'Η', 6),
+        "theta" => Greek::Letter('θ', 'Θ', 7),
+        "iota" => Greek::Letter('ι', 'Ι', 8),
+        "kappa" => Greek::Letter('κ', 'Κ', 9),
+        "lambda" => Greek::Letter('λ', 'Λ', 10),
+        "mu" => Greek::Letter('μ', 'Μ', 11),
+        "nu" => Greek::Letter('ν', 'Ν', 12),
+        "xi" => Greek::Letter('ξ', 'Ξ', 13),
+        "omicron" => Greek::Letter('ο', 'Ο', 14),
+        "pi" => Greek::Letter('π', 'Π', 15),
+        "rho" => Greek::Letter('ρ', 'Ρ', 16),
+        "sigma" => Greek::Letter('σ', 'Σ', 17),
+        "tau" => Greek::Letter('τ', 'Τ', 18),
+        "upsilon" => Greek::Letter('υ', 'Υ', 19),
+        "phi" => Greek::Letter('φ', 'Φ', 20),
+        "chi" => Greek::Letter('χ', 'Χ', 21),
+        "psi" => Greek::Letter('ψ', 'Ψ', 22),
+        "omega" => Greek::Letter('ω', 'Ω', 23),
+        "vartheta" => Greek::Variant('ϑ', 0xE0BE),
+        "varpi" => Greek::Variant('ϖ', 0xE0BF),
+        "varsigma" => Greek::Variant('ς', 0xE0C0),
+        "varphi" => Greek::Variant('ϕ', 0xE0C2),
+        "varepsilon" => Greek::Variant('ϵ', 0xE10E),
+        _ => return None,
+    };
+    Some(hit)
+}
 
-const FUNCTIONS: &[&str] = &[
-    "sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh",
-    "coth", "log", "ln", "lg", "exp", "det", "max", "min", "gcd", "lcm", "mod", "dim", "ker",
-    "hom", "arg", "sgn",
-];
+fn function_named(name: &str) -> Option<&'static str> {
+    let hit = match name {
+        "sin" => "sin",
+        "cos" => "cos",
+        "tan" => "tan",
+        "cot" => "cot",
+        "sec" => "sec",
+        "csc" => "csc",
+        "arcsin" => "arcsin",
+        "arccos" => "arccos",
+        "arctan" => "arctan",
+        "sinh" => "sinh",
+        "cosh" => "cosh",
+        "tanh" => "tanh",
+        "coth" => "coth",
+        "log" => "log",
+        "ln" => "ln",
+        "lg" => "lg",
+        "exp" => "exp",
+        "det" => "det",
+        "max" => "max",
+        "min" => "min",
+        "gcd" => "gcd",
+        "lcm" => "lcm",
+        "mod" => "mod",
+        "dim" => "dim",
+        "ker" => "ker",
+        "hom" => "hom",
+        "arg" => "arg",
+        "sgn" => "sgn",
+        _ => return None,
+    };
+    Some(hit)
+}
 
-pub(super) const SYMBOLS: &[(&str, char)] = &[
-    ("times", '×'),
-    ("div", '÷'),
-    ("pm", '±'),
-    ("mp", '∓'),
-    ("cdot", '⋅'),
-    ("circ", '∘'),
-    ("bullet", '∙'),
-    ("cap", '∩'),
-    ("cup", '∪'),
-    ("wedge", '∧'),
-    ("vee", '∨'),
-    ("oplus", '⊕'),
-    ("otimes", '⊗'),
-    ("ominus", '⊖'),
-    ("odot", '⊙'),
-    ("uplus", '⊎'),
-    ("leq", '≤'),
-    ("le", '≤'),
-    ("geq", '≥'),
-    ("ge", '≥'),
-    ("neq", '≠'),
-    ("ne", '≠'),
-    ("approx", '≈'),
-    ("sim", '∼'),
-    ("simeq", '≃'),
-    ("equiv", '≡'),
-    ("cong", '≅'),
-    ("doteq", '≐'),
-    ("ll", '≪'),
-    ("gg", '≫'),
-    ("prec", '≺'),
-    ("succ", '≻'),
-    ("in", '∈'),
-    ("notin", '∉'),
-    ("ni", '∋'),
-    ("owns", '∋'),
-    ("subset", '⊂'),
-    ("supset", '⊃'),
-    ("subseteq", '⊆'),
-    ("supseteq", '⊇'),
-    ("propto", '∝'),
-    ("perp", '⊥'),
-    ("parallel", '∥'),
-    ("mapsto", '↦'),
-    ("inf", '∞'),
-    ("infty", '∞'),
-    ("cdots", '⋯'),
-    ("ldots", '…'),
-    ("vdots", '⋮'),
-    ("ddots", '⋱'),
-    ("prime", '′'),
-    ("dprime", '″'),
-    ("angle", '∠'),
-    ("triangle", '△'),
-    ("forall", '∀'),
-    ("exist", '∃'),
-    ("exists", '∃'),
-    ("partial", '∂'),
-    ("nabla", '∇'),
-    ("emptyset", '∅'),
-    ("therefore", '∴'),
-    ("because", '∵'),
-    ("deg", '°'),
-    ("centigrade", '℃'),
-    ("fahrenheit", '℉'),
-    ("hbar", 'ℏ'),
-    ("ell", 'ℓ'),
-    ("aleph", 'ℵ'),
-    ("dagger", '†'),
-    ("ddagger", '‡'),
-    ("box", '□'),
-    ("diamond", '◇'),
-    ("star", '⋆'),
-    ("neg", '¬'),
-    ("lnot", '¬'),
-    ("langle", '⟨'),
-    ("rangle", '⟩'),
-    ("vert", '|'),
-    ("dvert", '‖'),
-    ("lceil", '⌈'),
-    ("rceil", '⌉'),
-    ("lfloor", '⌊'),
-    ("rfloor", '⌋'),
-];
+macro_rules! symbols {
+    ($($name:literal => $glyph:literal,)+) => {
+        pub(super) const SYMBOLS: &[(&str, char)] = &[$(($name, $glyph)),+];
 
-fn named<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
-    table
-        .iter()
-        .find(|(candidate, _)| *candidate == name)
-        .map(|(_, value)| *value)
+        fn symbol_named(name: &str) -> Option<char> {
+            match name {
+                $($name => Some($glyph),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+symbols! {
+    "times" => '×',
+    "div" => '÷',
+    "pm" => '±',
+    "mp" => '∓',
+    "cdot" => '⋅',
+    "circ" => '∘',
+    "bullet" => '∙',
+    "cap" => '∩',
+    "cup" => '∪',
+    "wedge" => '∧',
+    "vee" => '∨',
+    "oplus" => '⊕',
+    "otimes" => '⊗',
+    "ominus" => '⊖',
+    "odot" => '⊙',
+    "uplus" => '⊎',
+    "leq" => '≤',
+    "le" => '≤',
+    "geq" => '≥',
+    "ge" => '≥',
+    "neq" => '≠',
+    "ne" => '≠',
+    "approx" => '≈',
+    "sim" => '∼',
+    "simeq" => '≃',
+    "equiv" => '≡',
+    "cong" => '≅',
+    "doteq" => '≐',
+    "ll" => '≪',
+    "gg" => '≫',
+    "prec" => '≺',
+    "succ" => '≻',
+    "in" => '∈',
+    "notin" => '∉',
+    "ni" => '∋',
+    "owns" => '∋',
+    "subset" => '⊂',
+    "supset" => '⊃',
+    "subseteq" => '⊆',
+    "supseteq" => '⊇',
+    "propto" => '∝',
+    "perp" => '⊥',
+    "parallel" => '∥',
+    "mapsto" => '↦',
+    "inf" => '∞',
+    "infty" => '∞',
+    "cdots" => '⋯',
+    "ldots" => '…',
+    "vdots" => '⋮',
+    "ddots" => '⋱',
+    "prime" => '′',
+    "dprime" => '″',
+    "angle" => '∠',
+    "triangle" => '△',
+    "forall" => '∀',
+    "exist" => '∃',
+    "exists" => '∃',
+    "partial" => '∂',
+    "nabla" => '∇',
+    "emptyset" => '∅',
+    "therefore" => '∴',
+    "because" => '∵',
+    "deg" => '°',
+    "centigrade" => '℃',
+    "fahrenheit" => '℉',
+    "hbar" => 'ℏ',
+    "ell" => 'ℓ',
+    "aleph" => 'ℵ',
+    "dagger" => '†',
+    "ddagger" => '‡',
+    "box" => '□',
+    "diamond" => '◇',
+    "star" => '⋆',
+    "neg" => '¬',
+    "lnot" => '¬',
+    "langle" => '⟨',
+    "rangle" => '⟩',
+    "vert" => '|',
+    "dvert" => '‖',
+    "lceil" => '⌈',
+    "rceil" => '⌉',
+    "lfloor" => '⌊',
+    "rfloor" => '⌋',
 }
 
 fn arrow(name: &str) -> Option<(char, char)> {
@@ -356,65 +395,64 @@ fn big_op(name: &str) -> Option<BigOp> {
     Some(hit)
 }
 
+const MAX_KEYWORD: usize = 10;
+
+fn lowercase<'b>(word: &str, buffer: &'b mut [u8; MAX_KEYWORD]) -> Option<&'b str> {
+    let slot = buffer.get_mut(..word.len())?;
+    slot.copy_from_slice(word.as_bytes());
+    slot.make_ascii_lowercase();
+    std::str::from_utf8(slot).ok()
+}
+
 fn keyword(word: &str) -> Option<Key> {
     let first = word.chars().next()?;
-    let lower = word.to_lowercase();
+    let mut buffer = [0; MAX_KEYWORD];
+    let lower = lowercase(word, &mut buffer)?;
     let upper = first.is_uppercase();
-    if let Some(greek) = named(GREEK, &lower) {
+    if let Some(greek) = greek_named(lower) {
         return Some(Key::Greek(greek, upper));
     }
-    if word.chars().count() <= 2 && word != lower {
+    if word.len() <= 2 && word != lower {
         return None;
     }
-    if let Some((plain, double)) = arrow(&lower) {
+    if let Some((plain, double)) = arrow(lower) {
         return Some(Key::Symbol(if upper { double } else { plain }));
     }
-    style_word(&lower)
+    style_word(lower)
         .map(Key::Style)
-        .or_else(|| structure(&lower).map(Key::Structure))
-        .or_else(|| named(SYMBOLS, &lower).map(Key::Symbol))
-        .or_else(|| {
-            FUNCTIONS
-                .iter()
-                .find(|name| **name == lower)
-                .map(|name| Key::Function(name))
-        })
-        .or_else(|| big_op(&lower).map(Key::BigOp))
+        .or_else(|| structure(lower).map(Key::Structure))
+        .or_else(|| symbol_named(lower).map(Key::Symbol))
+        .or_else(|| function_named(lower).map(Key::Function))
+        .or_else(|| big_op(lower).map(Key::BigOp))
 }
 
 fn is_style(key: &Key) -> bool {
     matches!(key, Key::Style(_))
 }
 
-fn split_word(word: &str) -> Vec<String> {
-    const MAX_KEYWORD: usize = 32;
+fn split_word(word: &str) -> impl Iterator<Item = &str> {
     let mut rest = word;
-    let mut parts = Vec::new();
-    while !rest.is_empty() {
-        if rest.len() <= MAX_KEYWORD && keyword(rest).is_some() {
-            parts.push(rest.to_owned());
-            break;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
         }
-        if let Some(prefix) = ["bold", "rm", "it"]
+        let length = if keyword(rest).is_some() {
+            rest.len()
+        } else if let Some(prefix) = ["bold", "rm", "it"]
             .into_iter()
             .find(|prefix| rest.starts_with(prefix) && rest.len() > prefix.len())
         {
-            parts.push(prefix.to_owned());
-            rest = &rest[prefix.len()..];
-            continue;
-        }
-        let head = (4..=rest.len().saturating_sub(1).min(MAX_KEYWORD))
-            .rev()
-            .find(|&length| keyword(&rest[..length]).is_some_and(|key| !is_style(&key)));
-        if let Some(length) = head {
-            parts.push(rest[..length].to_owned());
-            rest = &rest[length..];
+            prefix.len()
         } else {
-            parts.push(rest.to_owned());
-            break;
-        }
-    }
-    parts
+            (4..=rest.len().saturating_sub(1).min(MAX_KEYWORD))
+                .rev()
+                .find(|&length| keyword(&rest[..length]).is_some_and(|key| !is_style(&key)))
+                .unwrap_or(rest.len())
+        };
+        let (part, tail) = rest.split_at(length);
+        rest = tail;
+        Some(part)
+    })
 }
 
 fn is_math_symbol(character: char) -> bool {
@@ -424,116 +462,56 @@ fn is_math_symbol(character: char) -> bool {
     ) || SYMBOLS.iter().any(|(_, glyph)| *glyph == character)
 }
 
-pub(super) fn tokenize(script: &str) -> Vec<Token> {
-    let chars: Vec<char> = script.chars().collect();
+pub(super) fn tokenize(script: &str) -> Vec<Token<'_>> {
     let mut out = Vec::new();
-    let mut at = 0;
-    while at < chars.len() {
-        let character = chars[at];
-        if character.is_whitespace() {
-            at += 1;
-            continue;
-        }
+    let mut rest = script;
+    while let Some(character) = rest.chars().next() {
+        let mut length = character.len_utf8();
         match character {
-            '~' => {
-                out.push(Token::Space(0.5));
-                at += 1;
-                continue;
-            }
-            '`' => {
-                out.push(Token::Space(0.125));
-                at += 1;
-                continue;
-            }
-            '{' => {
-                out.push(Token::Open);
-                at += 1;
-                continue;
-            }
-            '}' => {
-                out.push(Token::Close);
-                at += 1;
-                continue;
-            }
-            '^' => {
-                out.push(Token::Sup);
-                at += 1;
-                continue;
-            }
-            '_' => {
-                out.push(Token::Sub);
-                at += 1;
-                continue;
-            }
-            '&' => {
-                out.push(Token::Amp);
-                at += 1;
-                continue;
-            }
-            '#' => {
-                out.push(Token::Row);
-                at += 1;
-                continue;
-            }
+            _ if character.is_whitespace() => {}
+            '~' => out.push(Token::Space(0.5)),
+            '`' => out.push(Token::Space(0.125)),
+            '{' => out.push(Token::Open),
+            '}' => out.push(Token::Close),
+            '^' => out.push(Token::Sup),
+            '_' => out.push(Token::Sub),
+            '&' => out.push(Token::Amp),
+            '#' => out.push(Token::Row),
             '"' => {
-                let mut index = at + 1;
-                let mut text = String::new();
-                while index < chars.len() && chars[index] != '"' {
-                    text.push(chars[index]);
-                    index += 1;
+                let body = &rest[length..];
+                let end = body.find('"');
+                out.push(Token::Quoted(&body[..end.unwrap_or(body.len())]));
+                length += end.map_or(body.len(), |end| end + 1);
+            }
+            _ if character.is_ascii_alphabetic() => {
+                length = rest
+                    .find(|next: char| !next.is_ascii_alphabetic())
+                    .unwrap_or(rest.len());
+                out.extend(split_word(&rest[..length]).map(Token::Word));
+            }
+            _ if character.is_ascii_digit() => {
+                let bytes = rest.as_bytes();
+                while let Some(&byte) = bytes.get(length)
+                    && (byte.is_ascii_digit()
+                        || (byte == b'.' && bytes.get(length + 1).is_some_and(u8::is_ascii_digit)))
+                {
+                    length += 1;
                 }
-                out.push(Token::Quoted(text));
-                at = (index + 1).min(chars.len());
-                continue;
+                out.push(Token::Number(&rest[..length]));
             }
-            _ => {}
-        }
-        if character.is_ascii_alphabetic() {
-            let mut index = at;
-            let mut word = String::new();
-            while index < chars.len() && chars[index].is_ascii_alphabetic() {
-                word.push(chars[index]);
-                index += 1;
+            _ if character.is_ascii() || is_math_symbol(character) => {
+                out.push(Token::Sym(character));
             }
-            for part in split_word(&word) {
-                out.push(Token::Word(part));
+            _ => {
+                length = rest
+                    .find(|next: char| {
+                        next.is_ascii() || is_math_symbol(next) || next.is_whitespace()
+                    })
+                    .unwrap_or(rest.len());
+                out.push(Token::Text(&rest[..length]));
             }
-            at = index;
-            continue;
         }
-        if character.is_ascii_digit() {
-            let mut index = at;
-            let mut number = String::new();
-            while index < chars.len()
-                && (chars[index].is_ascii_digit()
-                    || (chars[index] == '.'
-                        && index + 1 < chars.len()
-                        && chars[index + 1].is_ascii_digit()))
-            {
-                number.push(chars[index]);
-                index += 1;
-            }
-            out.push(Token::Number(number));
-            at = index;
-            continue;
-        }
-        if character.is_ascii() || is_math_symbol(character) {
-            out.push(Token::Sym(character));
-            at += 1;
-            continue;
-        }
-        let mut index = at;
-        let mut text = String::new();
-        while index < chars.len()
-            && !chars[index].is_ascii()
-            && !is_math_symbol(chars[index])
-            && !chars[index].is_whitespace()
-        {
-            text.push(chars[index]);
-            index += 1;
-        }
-        out.push(Token::Text(text));
-        at = index;
+        rest = &rest[length..];
     }
     out
 }
@@ -551,6 +529,10 @@ impl Glyphs {
 
 fn scalar(value: u32) -> String {
     char::from_u32(value).map(String::from).unwrap_or_default()
+}
+
+fn push_scalar(out: &mut String, value: u32) {
+    out.extend(char::from_u32(value));
 }
 
 fn ascii_pua(character: char) -> Option<u32> {
@@ -598,9 +580,9 @@ impl Glyphs {
         for character in word.chars() {
             let value = character as u32;
             if (97..=122).contains(&value) {
-                out.push_str(&scalar(0xE0E5 + value - 97));
+                push_scalar(&mut out, 0xE0E5 + value - 97);
             } else if (65..=90).contains(&value) {
-                out.push_str(&scalar(0xE000 + value - 65));
+                push_scalar(&mut out, 0xE000 + value - 65);
             } else {
                 out.push(character);
             }
@@ -615,9 +597,9 @@ impl Glyphs {
         let mut out = String::new();
         for character in number.chars() {
             match character {
-                '0' => out.push_str(&scalar(0xE03D)),
-                '1'..='9' => out.push_str(&scalar(0xE034 + character as u32 - 49)),
-                '.' => out.push_str(&scalar(0xE053)),
+                '0' => push_scalar(&mut out, 0xE03D),
+                '1'..='9' => push_scalar(&mut out, 0xE034 + character as u32 - 49),
+                '.' => push_scalar(&mut out, 0xE053),
                 other => out.push(other),
             }
         }
@@ -797,7 +779,7 @@ enum Terminator {
     Right,
 }
 
-fn terminator(token: &Token) -> Option<Terminator> {
+fn terminator(token: &Token<'_>) -> Option<Terminator> {
     match token {
         Token::Close => Some(Terminator::Close),
         Token::Word(word) if keyword(word) == Some(Key::Structure(Structure::Right)) => {
@@ -807,7 +789,7 @@ fn terminator(token: &Token) -> Option<Terminator> {
     }
 }
 
-fn script_side(token: &Token) -> Option<Side> {
+fn script_side(token: &Token<'_>) -> Option<Side> {
     match token {
         Token::Sub => Some(Side::Sub),
         Token::Sup => Some(Side::Sup),
@@ -831,21 +813,24 @@ fn attach(base: Node, sub: Option<Node>, sup: Option<Node>) -> Node {
 }
 
 fn fence_named(word: &str) -> Option<char> {
-    named(SYMBOLS, &word.to_lowercase()).filter(|&glyph| {
-        matches!(glyph, '|' | '‖') || matches!(char_class(glyph), Cls::Open | Cls::Close)
-    })
+    let mut buffer = [0; MAX_KEYWORD];
+    lowercase(word, &mut buffer)
+        .and_then(symbol_named)
+        .filter(|&glyph| {
+            matches!(glyph, '|' | '‖') || matches!(char_class(glyph), Cls::Open | Cls::Close)
+        })
 }
 
-pub(super) struct Parser {
-    tokens: Vec<Token>,
+pub(super) struct Parser<'a> {
+    tokens: Vec<Token<'a>>,
     at: usize,
     glyphs: Glyphs,
     nesting: usize,
     too_deep: bool,
 }
 
-impl Parser {
-    pub(super) fn new(tokens: Vec<Token>, glyphs: Glyphs) -> Self {
+impl<'a> Parser<'a> {
+    pub(super) fn new(tokens: Vec<Token<'a>>, glyphs: Glyphs) -> Self {
         Self {
             tokens,
             at: 0,
@@ -855,8 +840,8 @@ impl Parser {
         }
     }
 
-    fn peek(&self) -> Option<Token> {
-        self.tokens.get(self.at).cloned()
+    fn peek(&self) -> Option<&Token<'a>> {
+        self.tokens.get(self.at)
     }
 
     fn give_up(&mut self) {
@@ -887,7 +872,7 @@ impl Parser {
     fn list(&mut self, style: Style) -> Vec<Node> {
         let mut current = style;
         let mut out = Vec::new();
-        while let Some(token) = self.peek() {
+        while let Some(&token) = self.peek() {
             if terminator(&token).is_some() {
                 break;
             }
@@ -941,7 +926,7 @@ impl Parser {
         };
         let mut sub: Option<Node> = None;
         let mut sup: Option<Node> = None;
-        while let Some(side) = self.peek().as_ref().and_then(script_side) {
+        while let Some(side) = self.peek().and_then(script_side) {
             self.at += 1;
             let repeated = match side {
                 Side::Sub => sub.is_some(),
@@ -971,7 +956,7 @@ impl Parser {
 
     fn operand(&mut self, style: &mut Style) -> Option<Node> {
         while let Some(Token::Word(word)) = self.peek()
-            && let Some(Key::Style(command)) = keyword(&word)
+            && let Some(Key::Style(command)) = keyword(word)
         {
             self.at += 1;
             style.apply(command);
@@ -991,7 +976,7 @@ impl Parser {
     }
 
     fn primary_here(&mut self, style: Style) -> Option<Node> {
-        let token = self.peek()?;
+        let token = *self.peek()?;
         if terminator(&token).is_some() {
             return None;
         }
@@ -1010,14 +995,18 @@ impl Parser {
             }
             Token::Space(amount) => Some(Node::Space(amount)),
             Token::Number(number) => Some(Node::Atom(
-                self.glyphs.digits(&number),
+                self.glyphs.digits(number),
                 style.letters(Face::math()),
                 Cls::Ord,
             )),
             Token::Sym(character) => Some(self.glyphs.symbol_atom(character)),
-            Token::Text(text) => Some(Node::Atom(text, style.letters(Face::text()), Cls::Ord)),
-            Token::Quoted(text) => Some(self.quoted(&text, style)),
-            Token::Word(word) => Some(self.word(&word, style)),
+            Token::Text(text) => Some(Node::Atom(
+                text.to_string(),
+                style.letters(Face::text()),
+                Cls::Ord,
+            )),
+            Token::Quoted(text) => Some(self.quoted(text, style)),
+            Token::Word(word) => Some(self.word(word, style)),
         }
     }
 
@@ -1051,7 +1040,7 @@ impl Parser {
             Structure::Root => {
                 let index = self.argument(style);
                 if let Some(Token::Word(next)) = self.peek()
-                    && structure(&next.to_lowercase()) == Some(Structure::Of)
+                    && next.eq_ignore_ascii_case("of")
                 {
                     self.at += 1;
                     return Node::Root(Box::new(self.argument(style)), Some(Box::new(index)));
@@ -1077,11 +1066,11 @@ impl Parser {
     }
 
     fn delimiter(&mut self) -> Option<char> {
-        let delimiter = match self.peek()? {
+        let delimiter = match *self.peek()? {
             Token::Open => '{',
             Token::Close => '}',
             Token::Sym(character) => character,
-            Token::Word(word) => fence_named(&word)?,
+            Token::Word(word) => fence_named(word)?,
             Token::Number(_)
             | Token::Text(_)
             | Token::Quoted(_)
@@ -1097,25 +1086,17 @@ impl Parser {
 
     fn quoted(&self, text: &str, style: Style) -> Node {
         let mut parts = Vec::new();
-        let mut current = String::new();
-        let mut ascii = true;
-        let flush = |current: &mut String, ascii: bool, parts: &mut Vec<Node>| {
-            if !current.is_empty() {
-                parts.push(Node::Atom(
-                    std::mem::take(current),
-                    style.letters(if ascii { Face::math() } else { Face::text() }),
-                    Cls::Ord,
-                ));
-            }
-        };
-        for character in text.chars() {
-            if character.is_ascii() != ascii {
-                flush(&mut current, ascii, &mut parts);
-                ascii = character.is_ascii();
-            }
-            current.push(character);
+        let mut rest = text;
+        while let Some(first) = rest.chars().next() {
+            let ascii = first.is_ascii();
+            let end = rest
+                .find(|next: char| next.is_ascii() != ascii)
+                .unwrap_or(rest.len());
+            let (part, tail) = rest.split_at(end);
+            let face = if ascii { Face::math() } else { Face::text() };
+            parts.push(Node::Atom(part.to_string(), style.letters(face), Cls::Ord));
+            rest = tail;
         }
-        flush(&mut current, ascii, &mut parts);
         Node::Group(parts)
     }
 }
@@ -1171,11 +1152,11 @@ mod tests {
     #[test]
     fn long_equation_words_do_not_recurse_or_scan_quadratically() {
         let plain = "q".repeat(100_000);
-        assert_eq!(split_word(&plain), vec![plain]);
+        assert_eq!(split_word(&plain).collect::<Vec<_>>(), [plain.as_str()]);
         let styles = "rm".repeat(20_000) + "alpha";
-        let parts = split_word(&styles);
+        let parts: Vec<&str> = split_word(&styles).collect();
         assert_eq!(parts.len(), 20_001);
-        assert_eq!(parts.last().map(String::as_str), Some("alpha"));
+        assert_eq!(parts.last().copied(), Some("alpha"));
     }
 
     #[test]
@@ -1191,25 +1172,37 @@ mod tests {
 
     #[test]
     fn words_split_before_keywords() {
-        assert_eq!(split_word("sqrtx"), vec!["sqrt", "x"]);
-        assert_eq!(split_word("bold"), vec!["bold"]);
-        assert_eq!(split_word("rmalpha"), vec!["rm", "alpha"]);
-        assert_eq!(split_word("abcdef"), vec!["abcdef"]);
-        assert_eq!(split_word("rmboldit"), vec!["rm", "bold", "it"]);
-        assert_eq!(split_word("sqrtrm"), vec!["sqrt", "rm"]);
-        assert_eq!(split_word("SQRTx"), vec!["SQRT", "x"]);
-        assert_eq!(split_word("rightarrowq"), vec!["rightarrow", "q"]);
-        assert_eq!(split_word("varepsilonit"), vec!["varepsilon", "it"]);
-        assert_eq!(split_word("alphasqrtx"), vec!["alpha", "sqrt", "x"]);
-        assert_eq!(split_word("xrmalpha"), vec!["xrmalpha"]);
+        assert_eq!(split_word("sqrtx").collect::<Vec<_>>(), ["sqrt", "x"]);
+        assert_eq!(split_word("bold").collect::<Vec<_>>(), ["bold"]);
+        assert_eq!(split_word("rmalpha").collect::<Vec<_>>(), ["rm", "alpha"]);
+        assert_eq!(split_word("abcdef").collect::<Vec<_>>(), ["abcdef"]);
+        assert_eq!(
+            split_word("rmboldit").collect::<Vec<_>>(),
+            ["rm", "bold", "it"]
+        );
+        assert_eq!(split_word("sqrtrm").collect::<Vec<_>>(), ["sqrt", "rm"]);
+        assert_eq!(split_word("SQRTx").collect::<Vec<_>>(), ["SQRT", "x"]);
+        assert_eq!(
+            split_word("rightarrowq").collect::<Vec<_>>(),
+            ["rightarrow", "q"]
+        );
+        assert_eq!(
+            split_word("varepsilonit").collect::<Vec<_>>(),
+            ["varepsilon", "it"]
+        );
+        assert_eq!(
+            split_word("alphasqrtx").collect::<Vec<_>>(),
+            ["alpha", "sqrt", "x"]
+        );
+        assert_eq!(split_word("xrmalpha").collect::<Vec<_>>(), ["xrmalpha"]);
     }
 
     #[test]
     fn tokenize_keeps_structure() {
         let tokens = tokenize("a^2 + {b over c}");
-        assert!(matches!(tokens[0], Token::Word(ref w) if w == "a"));
+        assert!(matches!(tokens[0], Token::Word("a")));
         assert!(matches!(tokens[1], Token::Sup));
-        assert!(matches!(tokens[2], Token::Number(ref n) if n == "2"));
+        assert!(matches!(tokens[2], Token::Number("2")));
     }
 
     fn parse(script: &str) -> Option<Vec<Node>> {

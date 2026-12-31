@@ -64,7 +64,15 @@ impl Font {
             },
         );
 
+        let font_ref = &font_ref_yoke.get().font_ref;
+        let has_svg = font_ref.svg().is_ok();
+        let has_colr = font_ref.colr().is_ok();
+        let has_bitmap = !font_ref.bitmap_strikes().is_empty();
+
         Some(Font(Arc::new(Prehashed::new(Repr {
+            has_svg,
+            has_colr,
+            has_bitmap,
             font_data: data,
             font_ref_yoke,
             font_info,
@@ -77,7 +85,19 @@ impl Font {
 
     /// Return the index of the font.
     pub(crate) fn index(&self) -> u32 {
-        self.font_info().index
+        self.0.font_info.index
+    }
+
+    pub(crate) fn has_svg(&self) -> bool {
+        self.0.has_svg
+    }
+
+    pub(crate) fn has_colr(&self) -> bool {
+        self.0.has_colr
+    }
+
+    pub(crate) fn has_bitmap(&self) -> bool {
+        self.0.has_bitmap
     }
 
     pub(crate) fn font_info(&self) -> Arc<FontInfo> {
@@ -106,10 +126,6 @@ impl Font {
 
     pub(crate) fn descent(&self) -> f32 {
         self.0.font_info.descent.get()
-    }
-
-    pub(crate) fn num_glyphs(&self) -> u32 {
-        self.0.font_info.num_glyphs
     }
 
     pub(crate) fn is_monospaced(&self) -> bool {
@@ -218,7 +234,6 @@ pub(crate) struct FontInfo {
     location: Location,
     units_per_em: u16,
     global_bbox: Rect,
-    num_glyphs: u32,
     postscript_name: Option<String>,
     ascent: FiniteF32,
     descent: FiniteF32,
@@ -236,6 +251,9 @@ struct Repr {
     font_info: Arc<FontInfo>,
     font_data: Data,
     font_ref_yoke: Yoke<FontRefYoke<'static>, Box<YokeData>>,
+    has_svg: bool,
+    has_colr: bool,
+    has_bitmap: bool,
 }
 
 impl Hash for Repr {
@@ -259,8 +277,6 @@ impl FontInfo {
         );
         let data_len = data.len();
         let checksum = font_ref.head().ok()?.checksum_adjustment();
-        let num_glyphs = font_ref.glyph_names().num_glyphs();
-
         let metrics = font_ref.metrics(Size::unscaled(), &location);
         let os_2 = font_ref.os2().ok();
         let ascent = FiniteF32::new(
@@ -319,7 +335,6 @@ impl FontInfo {
                 .map(|v| (v.0, FiniteF32::new(v.1).unwrap_or_default()))
                 .collect(),
             location,
-            num_glyphs,
             units_per_em,
             postscript_name,
             ascent,

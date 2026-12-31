@@ -243,16 +243,13 @@ fn emf_stretchdibits_to_bmp() {
 }
 
 #[test]
-fn vector_only_wmf_warns() {
+fn vector_only_wmf_is_preserved_without_warnings() {
     let bytes = wmf(&[wmf_record(0x0214, &[0, 0, 0, 0])], true);
     let parsed = hwp5_picture(&bytes, "wmf", true);
     assert_eq!(parsed.document.bins[0].id, "bin1");
     assert_eq!(*parsed.document.bins[0].data, bytes);
-    assert_eq!(parsed.warnings.len(), 1);
-    let warning = &parsed.warnings[0];
-    assert_eq!(warning.kind, WarningKind::UnsupportedObject);
-    assert_eq!(warning.section, None);
-    assert_eq!(warning.detail, "bin1: WMF vector-only");
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    assert!(hwp_core::metafile::parse(&parsed.document.bins[0].data).is_ok());
 }
 
 #[test]
@@ -381,19 +378,44 @@ fn malformed_lengths_offsets_and_pixel_sizes_warn() {
 }
 
 #[test]
-fn multiple_dibs_and_palette_indices_warn() {
+fn multiple_dibs_and_palette_indices_parse_for_vector_rendering() {
     let record = stretch_dib(0x0f43, &dib());
-    assert_preserved_with_warning(&wmf(&[record.clone(), record.clone()], false), "wmf");
-    let mut palette = record;
+    let multi = wmf(&[record.clone(), record.clone()], false);
+    let parsed = hwpx_picture(&multi, "wmf", true);
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    let meta = hwp_core::metafile::parse(&parsed.document.bins[0].data).expect("multi DIB WMF");
+    let bitmaps = meta
+        .ops
+        .iter()
+        .filter(|op| matches!(op, hwp_core::metafile::MetaOp::Bitmap { .. }))
+        .count();
+    assert_eq!(bitmaps, 2);
+
+    let mut pal_dib = dib();
+    put16(&mut pal_dib, 14, 1);
+    pal_dib.truncate(40);
+    pal_dib.extend_from_slice(&[0, 0, 1, 0, 0x80, 0, 0, 0]);
+    let mut palette = stretch_dib(0x0f43, &pal_dib);
     put16(&mut palette, 10, 1);
-    assert_preserved_with_warning(&wmf(&[palette], false), "wmf");
-    let mut bytes = emf(&dib());
-    put32(&mut bytes, 152, 1);
-    assert_preserved_with_warning(&bytes, "emf");
+    let pal_wmf = wmf(&[palette], false);
+    let parsed = hwpx_picture(&pal_wmf, "wmf", true);
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    let meta = hwp_core::metafile::parse(&parsed.document.bins[0].data).expect("palette DIB WMF");
+    assert!(meta.ops.iter().any(
+        |op| matches!(op, hwp_core::metafile::MetaOp::Bitmap { bmp, .. } if bmp.starts_with(b"BM"))
+    ));
+
+    let mut emf_pal = emf(&pal_dib);
+    put32(&mut emf_pal, 140, 44);
+    put32(&mut emf_pal, 148, 4);
+    put32(&mut emf_pal, 152, 1);
+    let parsed = hwpx_picture(&emf_pal, "emf", true);
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    assert!(hwp_core::metafile::parse(&parsed.document.bins[0].data).is_ok());
 }
 
 #[test]
-fn vector_only_emf_and_source_free_blits_warn() {
+fn vector_only_emf_and_source_free_blits_parse_without_warnings() {
     let mut bytes = emf(&dib());
     bytes.drain(88..bytes.len() - 20);
     let size = bytes.len() as u32;
@@ -401,11 +423,12 @@ fn vector_only_emf_and_source_free_blits_warn() {
     put32(&mut bytes, 52, 2);
     let parsed = hwpx_picture(&bytes, "emf", true);
     assert_eq!(*parsed.document.bins[0].data, bytes);
-    assert_eq!(parsed.warnings[0].detail, "picture: EMF vector-only");
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    assert!(hwp_core::metafile::parse(&parsed.document.bins[0].data).is_ok());
     let bytes = wmf(&[wmf_record(0x0b41, &[0; 22])], false);
     let parsed = hwp5_picture(&bytes, "wmf", false);
     assert_eq!(*parsed.document.bins[0].data, bytes);
-    assert_eq!(parsed.warnings[0].detail, "bin1: WMF vector-only");
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
 }
 
 #[test]
@@ -419,22 +442,19 @@ fn metafile_signatures_work_without_filename_extension() {
 }
 
 #[test]
-fn unsupported_bitmap_records_are_not_reported_as_vector_only() {
+fn truncated_bitmap_records_warn_instead_of_dropping_silently() {
     let bytes = wmf(&[wmf_record(0x0940, &[0; 16])], false);
     let parsed = hwp5_picture(&bytes, "wmf", false);
     assert_eq!(*parsed.document.bins[0].data, bytes);
-    assert_eq!(
-        parsed.warnings[0].detail,
-        "bin1: WMF unsupported bitmap record"
-    );
+    assert_eq!(parsed.warnings.len(), 1);
+    assert_eq!(parsed.warnings[0].kind, WarningKind::UnsupportedObject);
     let mut bytes = emf(&dib());
     put32(&mut bytes, 88, 80);
+    put32(&mut bytes, 136, 4);
     let parsed = hwpx_picture(&bytes, "emf", true);
     assert_eq!(*parsed.document.bins[0].data, bytes);
-    assert_eq!(
-        parsed.warnings[0].detail,
-        "picture: EMF unsupported bitmap record"
-    );
+    assert_eq!(parsed.warnings.len(), 1);
+    assert_eq!(parsed.warnings[0].kind, WarningKind::UnsupportedObject);
 }
 
 #[test]
@@ -468,7 +488,9 @@ fn metafile_mutations_do_not_panic_or_expand_from_size_fields() {
                 assert!(offset >= 26 && offset < blob.data.len());
             } else {
                 assert_eq!(*blob.data, bytes);
-                assert_eq!(parsed.warnings.len(), 1);
+                assert!(
+                    parsed.warnings.len() == 1 || hwp_core::metafile::parse(&blob.data).is_ok()
+                );
             }
         }
     }

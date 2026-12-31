@@ -13,8 +13,8 @@ pub mod view;
 use fonts::FontBook;
 use hwp_core::{ParseOptions, Warning};
 pub use ttoryeot_layout::{
-    ParagraphCache, components, fonts, lang_of, profile, render, render_with_components, scene,
-    subst,
+    ParagraphCache, components, fonts, lang_of, profile, render, render_components_only,
+    render_with_components, scene, subst,
 };
 
 #[derive(Debug)]

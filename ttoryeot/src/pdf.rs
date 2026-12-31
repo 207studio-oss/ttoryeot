@@ -5,12 +5,12 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::fonts::FontBook;
+use crate::fonts::{FaceId, FontBook};
 use crate::image_header::{self, Expanded};
-use crate::scene::{GlyphRun, ImageData, Item, Page, PathOp, Rect, Stroke};
+use crate::scene::{GlyphRun, ImageData, ImageEffect, Item, Page, PathOp, Rect, Stroke};
 use hwp_core::{BlobKind, Warning, WarningKind};
 use image::codecs::bmp::BmpDecoder;
-use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, ImageResult, Limits};
 use krilla::Document;
 use krilla::color::rgb;
 use krilla::geom::{Path, PathBuilder, Point, Size, Transform};
@@ -21,7 +21,7 @@ use krilla::paint::{
     Fill, FillRule, LineCap, LinearGradient, SpreadMethod, Stop, Stroke as PdfStroke, StrokeDash,
 };
 use krilla::surface::Surface;
-use krilla::text::{GlyphId, KrillaGlyph};
+use krilla::text::{Font, GlyphId, KrillaGlyph};
 
 pub fn write(pages: Vec<Page>, fonts: &mut FontBook) -> Result<Vec<u8>, String> {
     write_with_title(pages, fonts, None)
@@ -56,7 +56,10 @@ pub(crate) fn write_with_warnings(
     title: Option<&str>,
     warnings: &mut Vec<Warning>,
 ) -> Result<Vec<u8>, String> {
-    let mut document = Document::new();
+    let mut document = Document::new_with(krilla::SerializeSettings {
+        enable_tagging: false,
+        ..Default::default()
+    });
     if let Some(title) = title {
         document.set_metadata(
             krilla::metadata::Metadata::new()
@@ -65,6 +68,7 @@ pub(crate) fn write_with_warnings(
         );
     }
     let mut images = Images::default();
+    let mut scratch = DrawScratch::default();
     let last_use: HashMap<*const ImageData, usize> = pages
         .iter()
         .enumerate()
@@ -81,21 +85,48 @@ pub(crate) fn write_with_warnings(
         let mut pdf_page = document.start_page_with(settings);
         let mut surface = pdf_page.surface();
         let scale = page.content_scale();
-        let mut pushed = 0_usize;
+        let mut pushed = Vec::new();
         if scale != 1.0 {
             surface.push_transform(&Transform::from_scale(scale, scale));
-            pushed += 1;
+            pushed.push(true);
         }
         let drawn = page.items.iter().try_for_each(|item| {
-            draw(&mut surface, item, fonts, &mut images, warnings)?;
             match item {
-                Item::Clip(_) | Item::Transform(_) => pushed += 1,
-                Item::Pop => pushed -= 1,
-                _ => {}
+                Item::Clip(area) => pushed.push(match rect(*area) {
+                    Some(path) => {
+                        surface.push_clip_path(&path, &FillRule::NonZero);
+                        true
+                    }
+                    None => false,
+                }),
+                Item::Transform(matrix) => {
+                    let changes = *matrix != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                    if changes {
+                        let [a, b, c, d, e, f] = *matrix;
+                        surface.push_transform(&Transform::from_row(a, b, c, d, e, f));
+                    }
+                    pushed.push(changes);
+                }
+                Item::Pop => {
+                    if pushed.pop() == Some(true) {
+                        surface.pop();
+                    }
+                }
+                _ => draw(
+                    &mut surface,
+                    item,
+                    fonts,
+                    &mut images,
+                    &mut scratch,
+                    warnings,
+                )?,
             }
             Ok::<(), String>(())
         });
-        (0..pushed).for_each(|_| surface.pop());
+        pushed
+            .into_iter()
+            .filter(|&pushed| pushed)
+            .for_each(|_| surface.pop());
         surface.finish();
         pdf_page.finish();
         drawn?;
@@ -113,10 +144,14 @@ fn color(value: u32) -> rgb::Color {
 }
 
 fn fill(value: u32, alpha: f32) -> Fill {
+    fill_with_rule(value, alpha, FillRule::NonZero)
+}
+
+fn fill_with_rule(value: u32, alpha: f32, rule: FillRule) -> Fill {
     Fill {
         paint: color(value).into(),
         opacity: NormalizedF32::new(alpha.clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ONE),
-        rule: FillRule::NonZero,
+        rule,
     }
 }
 
@@ -196,6 +231,10 @@ impl Images {
                 .flatten(),
             ImageData::Bmp(bytes) => Bitmap::decode(bytes, &self.budget)?
                 .and_then(|bitmap| Image::from_custom(bitmap, false).ok()),
+            ImageData::Filtered { source, effect } => {
+                Bitmap::decode_filtered(source, *effect, &self.budget)?
+                    .and_then(|bitmap| Image::from_custom(bitmap, false).ok())
+            }
         })
     }
 }
@@ -209,10 +248,11 @@ fn draw(
     item: &Item,
     fonts: &mut FontBook,
     images: &mut Images,
+    scratch: &mut DrawScratch,
     warnings: &mut Vec<Warning>,
 ) -> Result<(), String> {
     match item {
-        Item::Glyphs(run) => glyphs(surface, run, fonts)?,
+        Item::Glyphs(run) => glyphs(surface, run, fonts, scratch)?,
         Item::Fill {
             path: ops,
             color,
@@ -221,6 +261,17 @@ fn draw(
             if let Some(path) = path(ops) {
                 surface.set_stroke(None);
                 surface.set_fill(Some(fill(*color, *alpha)));
+                surface.draw_path(&path);
+            }
+        }
+        Item::FillEvenOdd {
+            path: ops,
+            color,
+            alpha,
+        } => {
+            if let Some(path) = path(ops) {
+                surface.set_stroke(None);
+                surface.set_fill(Some(fill_with_rule(*color, *alpha, FillRule::EvenOdd)));
                 surface.draw_path(&path);
             }
         }
@@ -242,13 +293,7 @@ fn draw(
                 None => {
                     let decoded = images.open(data)?;
                     if decoded.is_none() {
-                        let format = match data.as_ref() {
-                            ImageData::Png(_) => "PNG",
-                            ImageData::Jpeg(_) => "JPEG",
-                            ImageData::Gif(_) => "GIF",
-                            ImageData::Webp(_) => "WebP",
-                            ImageData::Bmp(_) => "BMP",
-                        };
+                        let format = image_format_label(data);
                         warnings.push(Warning::new(
                             WarningKind::UnsupportedObject,
                             None,
@@ -303,14 +348,7 @@ fn draw(
                 surface.draw_path(&path);
             }
         }
-        Item::Clip(area) => match rect(*area) {
-            Some(path) => surface.push_clip_path(&path, &FillRule::NonZero),
-            None => surface.push_transform(&Transform::identity()),
-        },
-        Item::Transform([a, b, c, d, e, f]) => {
-            surface.push_transform(&Transform::from_row(*a, *b, *c, *d, *e, *f));
-        }
-        Item::Pop => surface.pop(),
+        Item::Clip(_) | Item::Transform(_) | Item::Pop => {}
     }
     Ok(())
 }
@@ -350,45 +388,125 @@ struct Bitmap(Arc<BitmapPixels>);
 
 struct BitmapPixels {
     source: Arc<Vec<u8>>,
+    effect: ImageEffect,
     size: (u32, u32),
+    colorspace: ImageColorspace,
     color: Vec<u8>,
     alpha: Option<Vec<u8>>,
     _charge: BitmapCharge,
 }
 
+fn image_format_label(data: &ImageData) -> &'static str {
+    match data {
+        ImageData::Png(_) => "PNG",
+        ImageData::Jpeg(_) => "JPEG",
+        ImageData::Gif(_) => "GIF",
+        ImageData::Webp(_) => "WebP",
+        ImageData::Bmp(_) => "BMP",
+        ImageData::Filtered { source, .. } => image_format_label(source),
+    }
+}
+
+fn raw_image_source(data: &ImageData) -> (&Arc<Vec<u8>>, ImageFormat) {
+    match data {
+        ImageData::Png(bytes) => (bytes, ImageFormat::Png),
+        ImageData::Jpeg(bytes) => (bytes, ImageFormat::Jpeg),
+        ImageData::Gif(bytes) => (bytes, ImageFormat::Gif),
+        ImageData::Webp(bytes) => (bytes, ImageFormat::WebP),
+        ImageData::Bmp(bytes) => (bytes, ImageFormat::Bmp),
+        ImageData::Filtered { source, .. } => raw_image_source(source),
+    }
+}
+
 impl Bitmap {
     fn decode(source: &Arc<Vec<u8>>, budget: &BitmapBudget) -> Result<Option<Self>, String> {
-        let Ok(header) = BmpDecoder::new(Cursor::new(source.as_slice())) else {
+        let Ok(decoder) = BmpDecoder::new(Cursor::new(source.as_slice())) else {
             return Ok(None);
         };
-        let size = header.dimensions();
-        let bytes_per_pixel = match header.color_type() {
+        let size = decoder.dimensions();
+        let bytes_per_pixel = match decoder.color_type() {
             ColorType::Rgb8 => 3,
-            ColorType::L8 => 1 + 3,
+            ColorType::L8 => 1,
             _ => 4 + 3 + 1,
         };
         let charge = budget
             .charge((u64::from(size.0) * u64::from(size.1)).saturating_mul(bytes_per_pixel))?;
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(size.0);
-        limits.max_image_height = Some(size.1);
-        limits.max_alloc = Some(LIVE_BITMAP_BYTES);
-        let mut reader = ImageReader::with_format(Cursor::new(source.as_slice()), ImageFormat::Bmp);
-        reader.limits(limits);
-        let Ok(decoded) = reader.decode() else {
+        let Ok(decoded) = decode_within(decoder) else {
             return Ok(None);
         };
-        let (color, alpha) = match decoded {
+        let (colorspace, color, alpha) = match decoded {
+            DynamicImage::ImageLuma8(gray) => (ImageColorspace::Luma, gray.into_raw(), None),
             DynamicImage::ImageRgba8(rgba) => {
-                let color = rgba.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
-                let alpha: Vec<u8> = rgba.pixels().map(|p| p[3]).collect();
-                (color, alpha.iter().any(|&a| a != 255).then_some(alpha))
+                let (color, alpha) = split_alpha(
+                    rgba.pixels()
+                        .map(|pixel| ([pixel[0], pixel[1], pixel[2]], pixel[3])),
+                    rgba.len() / 4,
+                );
+                (ImageColorspace::Rgb, color, alpha)
             }
-            other => (other.into_rgb8().into_raw(), None),
+            other => (ImageColorspace::Rgb, other.into_rgb8().into_raw(), None),
         };
         Ok(Some(Self(Arc::new(BitmapPixels {
             source: source.clone(),
+            effect: ImageEffect::None,
             size,
+            colorspace,
+            color,
+            alpha,
+            _charge: charge,
+        }))))
+    }
+
+    fn decode_filtered(
+        data: &ImageData,
+        effect: ImageEffect,
+        budget: &BitmapBudget,
+    ) -> Result<Option<Self>, String> {
+        let (source, format) = raw_image_source(data);
+        let Ok(decoder) =
+            ImageReader::with_format(Cursor::new(source.as_slice()), format).into_decoder()
+        else {
+            return Ok(None);
+        };
+        let size = decoder.dimensions();
+        let charge = budget.charge((u64::from(size.0) * u64::from(size.1)).saturating_mul(6))?;
+        let Ok(decoded) = decode_within(decoder) else {
+            return Ok(None);
+        };
+        let size = (decoded.width(), decoded.height());
+        let count = (size.0 as usize).saturating_mul(size.1 as usize);
+        let luma = |r: u8, g: u8, b: u8| {
+            ((77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(b) + 128) >> 8) as u8
+        };
+        let (mut color, alpha) = match decoded {
+            DynamicImage::ImageLuma8(gray) => (gray.into_raw(), None),
+            DynamicImage::ImageLumaA8(gray) => {
+                split_alpha(gray.pixels().map(|pixel| ([pixel[0]], pixel[1])), count)
+            }
+            DynamicImage::ImageRgb8(rgb) => (
+                rgb.pixels()
+                    .map(|pixel| luma(pixel[0], pixel[1], pixel[2]))
+                    .collect(),
+                None,
+            ),
+            other => split_alpha(
+                other
+                    .into_rgba8()
+                    .pixels()
+                    .map(|pixel| ([luma(pixel[0], pixel[1], pixel[2])], pixel[3])),
+                count,
+            ),
+        };
+        if effect == ImageEffect::BlackWhite {
+            for y in &mut color {
+                *y = if *y >= 128 { 255 } else { 0 };
+            }
+        }
+        Ok(Some(Self(Arc::new(BitmapPixels {
+            source: source.clone(),
+            effect,
+            size,
+            colorspace: ImageColorspace::Luma,
             color,
             alpha,
             _charge: charge,
@@ -396,9 +514,42 @@ impl Bitmap {
     }
 }
 
+fn decode_within(mut decoder: impl ImageDecoder) -> ImageResult<DynamicImage> {
+    let (width, height) = decoder.dimensions();
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(width);
+    limits.max_image_height = Some(height);
+    limits.max_alloc = Some(LIVE_BITMAP_BYTES);
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    DynamicImage::from_decoder(decoder)
+}
+
+fn split_alpha<const N: usize>(
+    pixels: impl Iterator<Item = ([u8; N], u8)>,
+    count: usize,
+) -> (Vec<u8>, Option<Vec<u8>>) {
+    let mut color = Vec::with_capacity(count.saturating_mul(N));
+    let mut alpha: Option<Vec<u8>> = None;
+    for (index, (channels, opacity)) in pixels.enumerate() {
+        color.extend_from_slice(&channels);
+        if let Some(alpha) = &mut alpha {
+            alpha.push(opacity);
+        } else if opacity != 255 {
+            let mut values = Vec::with_capacity(count);
+            values.resize(index, 255);
+            values.push(opacity);
+            alpha = Some(values);
+        }
+    }
+    (color, alpha)
+}
+
 impl Hash for Bitmap {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.source.hash(state);
+        (Arc::as_ptr(&self.0.source) as usize).hash(state);
+        self.0.source.len().hash(state);
+        self.0.effect.hash(state);
     }
 }
 
@@ -424,30 +575,60 @@ impl CustomImage for Bitmap {
     }
 
     fn color_space(&self) -> ImageColorspace {
-        ImageColorspace::Rgb
+        self.0.colorspace
     }
 }
 
-fn glyphs(surface: &mut Surface, run: &GlyphRun, fonts: &mut FontBook) -> Result<(), String> {
+#[derive(Default)]
+struct DrawScratch {
+    glyph_ids: Vec<u32>,
+    local_x: Vec<f32>,
+    glyphs: Vec<KrillaGlyph>,
+    faces: HashMap<FaceId, Option<Font>>,
+    fallbacks: HashMap<(FaceId, bool), Option<(FaceId, Font)>>,
+}
+
+fn glyphs(
+    surface: &mut Surface,
+    run: &GlyphRun,
+    fonts: &mut FontBook,
+    scratch: &mut DrawScratch,
+) -> Result<(), String> {
     if run.glyphs.is_empty() || run.size <= 0.0 {
         return Ok(());
     }
-    if fonts.embedding(run.face).is_none() {
-        return Err(format!(
-            "page uses font face {} that is no longer indexed; write the previous document's pages before rendering another",
-            run.face
-        ));
-    }
-    let (font, glyph_ids) = if let Some(font) = fonts.pdf_font(run.face) {
-        (font, run.glyphs.iter().map(|(glyph, _)| *glyph).collect())
+    let primary = match scratch.faces.entry(run.face) {
+        Entry::Occupied(entry) => entry.get().clone(),
+        Entry::Vacant(entry) => {
+            if fonts.embedding(run.face).is_none() {
+                return Err(format!(
+                    "page uses font face {} that is no longer indexed; write the previous document's pages before rendering another",
+                    run.face
+                ));
+            }
+            entry.insert(fonts.pdf_font(run.face)).clone()
+        }
+    };
+    scratch.glyph_ids.clear();
+    let font = if let Some(font) = primary {
+        scratch
+            .glyph_ids
+            .extend(run.glyphs.iter().map(|(glyph, _)| *glyph));
+        font
     } else {
-        let (face, font) = substitute(fonts, run).ok_or_else(|| {
-            format!(
-                "font face {} cannot be loaded and has no substitute",
-                run.face
-            )
-        })?;
-        (font, substitute_glyphs(fonts, run, face))
+        let (face, font) = scratch
+            .fallbacks
+            .entry((run.face, run.bold_stroke.is_some()))
+            .or_insert_with(|| substitute(fonts, run))
+            .clone()
+            .ok_or_else(|| {
+                format!(
+                    "font face {} cannot be loaded and has no substitute",
+                    run.face
+                )
+            })?;
+        substitute_glyphs(fonts, run, face, &mut scratch.glyph_ids);
+        font
     };
     let scale = run.scale_x.max(0.05);
     let skew = if run.italic { -0.22 } else { 0.0 };
@@ -465,66 +646,68 @@ fn glyphs(surface: &mut Surface, run: &GlyphRun, fonts: &mut FontBook) -> Result
         ..PdfStroke::default()
     });
     surface.set_stroke(bold);
-    draw_text(surface, run, scale, font, &glyph_ids);
+    draw_text(surface, run, scale, font, scratch);
     surface.set_stroke(None);
     surface.pop();
     Ok(())
 }
 
-fn substitute(fonts: &mut FontBook, run: &GlyphRun) -> Option<(usize, krilla::text::Font)> {
+fn substitute(fonts: &mut FontBook, run: &GlyphRun) -> Option<(FaceId, Font)> {
     let (face, _) = fonts.fallback(run.face, run.bold_stroke.is_some())?;
     let font = fonts.pdf_font(face)?;
     Some((face, font))
 }
 
-fn substitute_glyphs(fonts: &mut FontBook, run: &GlyphRun, face: usize) -> Vec<u32> {
-    run.glyphs
-        .iter()
-        .enumerate()
-        .map(|(index, _)| {
-            run.ranges
-                .get(index)
-                .and_then(|range| run.text.get(range.clone()))
-                .and_then(|cluster| cluster.chars().next())
-                .and_then(|character| fonts.glyph(face, character))
-                .map_or(0, |info| info.glyph)
-        })
-        .collect()
+fn substitute_glyphs(fonts: &mut FontBook, run: &GlyphRun, face: FaceId, glyph_ids: &mut Vec<u32>) {
+    glyph_ids.extend((0..run.glyphs.len()).map(|index| {
+        run.ranges
+            .get(index)
+            .and_then(|range| run.text.get(range.clone()))
+            .and_then(|cluster| cluster.chars().next())
+            .and_then(|character| fonts.glyph(face, character))
+            .map_or(0, |info| info.glyph)
+    }));
 }
 
 fn draw_text(
     surface: &mut Surface,
     run: &GlyphRun,
     scale: f32,
-    font: krilla::text::Font,
-    glyph_ids: &[u32],
+    font: Font,
+    scratch: &mut DrawScratch,
 ) {
-    let local: Vec<f32> = run.glyphs.iter().map(|(_, x)| x / scale).collect();
-    if local.is_empty() {
+    let DrawScratch {
+        glyph_ids,
+        local_x,
+        glyphs,
+        ..
+    } = scratch;
+    local_x.clear();
+    local_x.extend(run.glyphs.iter().map(|(_, x)| x / scale));
+    let Some(&start) = local_x.first() else {
         return;
-    }
-    let glyphs: Vec<KrillaGlyph> = (0..local.len())
-        .map(|index| {
-            let advance = local
-                .get(index + 1)
-                .map_or(0.0, |next| (next - local[index]) / run.size);
-            let range = run.ranges.get(index).cloned().unwrap_or(0..0);
-            KrillaGlyph::new(
-                GlyphId::new(glyph_ids.get(index).copied().unwrap_or(0)),
-                advance,
-                0.0,
-                0.0,
-                0.0,
-                range,
-                None,
-            )
-            .with_pdf_character_spacing(run.pdf_character_spacing.unwrap_or(0.0))
-        })
-        .collect();
+    };
+    glyphs.clear();
+    glyphs.extend((0..local_x.len()).map(|index| {
+        let advance = local_x
+            .get(index + 1)
+            .map_or(0.0, |next| (next - local_x[index]) / run.size);
+        let range = run.ranges.get(index).cloned().unwrap_or(0..0);
+        KrillaGlyph::new(
+            GlyphId::new(glyph_ids.get(index).copied().unwrap_or(0)),
+            advance,
+            0.0,
+            0.0,
+            0.0,
+            range,
+            None,
+        )
+        .with_pdf_character_spacing(run.pdf_character_spacing.unwrap_or(0.0))
+    }));
     surface.set_fill(Some(fill(run.color, 1.0)));
     surface.draw_glyphs(
-        Point::from_xy(local[0], 0.0),
-        &glyphs,
+        Point::from_xy(start, 0.0),
+        glyphs,
         font,
         &run.text,
         run.size,
@@ -569,6 +752,7 @@ mod tests {
         });
         let mut page = document.start_page();
         let mut surface = page.surface();
+        let mut scratch = DrawScratch::default();
         for (x, text, spacing) in [
             (10.0, "SECTION_0", Some(2.0)),
             (110.0, "0", Some(2.0)),
@@ -590,7 +774,7 @@ mod tests {
                 text: text.into(),
                 ranges: (0..text.len()).map(|i| i..i + 1).collect(),
             };
-            glyphs(&mut surface, &run, &mut fonts).unwrap();
+            glyphs(&mut surface, &run, &mut fonts, &mut scratch).unwrap();
         }
         surface.finish();
         page.finish();
@@ -622,6 +806,18 @@ mod tests {
         drop(clone);
         assert!(budget.charge(LIVE_BITMAP_BYTES).is_ok());
         assert_eq!(budget.0.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn alpha_is_kept_only_for_translucent_pixels_and_covers_every_pixel() {
+        assert_eq!(
+            split_alpha([([1], 255), ([2], 255)].into_iter(), 2),
+            (vec![1, 2], None)
+        );
+        assert_eq!(
+            split_alpha([([1], 255), ([2], 7), ([3], 255)].into_iter(), 3),
+            (vec![1, 2, 3], Some(vec![255, 7, 255]))
+        );
     }
 
     #[test]

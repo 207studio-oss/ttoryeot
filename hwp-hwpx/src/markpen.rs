@@ -5,17 +5,39 @@ use hwp_model::model::{Markpen, RunItem, TrackMark};
 use super::dom::Node;
 use super::header::color;
 
+fn is_marker(name: &str) -> bool {
+    matches!(
+        name,
+        "markpenBegin" | "markpenEnd" | "deleteBegin" | "insertBegin" | "deleteEnd" | "insertEnd"
+    )
+}
+
 #[derive(Default)]
 pub(super) struct Markpens {
     position: u32,
     open: Vec<Option<(u32, u32)>>,
     ranges: Vec<Markpen>,
     malformed: bool,
+    unmarked: bool,
     open_tracks: BTreeMap<(String, bool), Vec<u32>>,
     tracks: Vec<TrackMark>,
 }
 
 impl Markpens {
+    pub fn for_paragraph(paragraph: &Node) -> Self {
+        let marked = paragraph
+            .all("run")
+            .flat_map(|run| &run.children)
+            .any(|child| {
+                is_marker(&child.name)
+                    || (child.name == "t" && child.children.iter().any(|c| is_marker(&c.name)))
+            });
+        Self {
+            unmarked: !marked,
+            ..Self::default()
+        }
+    }
+
     pub fn marker(&mut self, node: &Node) -> bool {
         match node.name.as_str() {
             "markpenBegin" => {
@@ -56,6 +78,9 @@ impl Markpens {
     }
 
     pub fn advance(&mut self, items: &[RunItem]) {
+        if self.unmarked {
+            return;
+        }
         for item in items {
             let width = match item {
                 RunItem::Text(text) => text.encode_utf16().count(),

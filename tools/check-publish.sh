@@ -9,5 +9,5 @@ if command -v hstn >/dev/null 2>&1; then set -- hstn cargo; else set -- cargo; f
 cd "$repo"
 "$@" publish --dry-run --locked --allow-dirty \
     --config 'patch.crates-io.ttoryeot-krilla.path="vendor/krilla"' \
-    -p hwp-model -p hwp-hwp5 -p hwp-hwpml -p hwp-hwpx -p ttoryeot-equation -p ttoryeot-layout -p ttoryeot-hwp-core -p ttoryeot \
+    -p ttoryeot-metafile -p hwp-model -p hwp-hwp3 -p hwp-hwp5 -p hwp-hwpml -p hwp-hwpx -p ttoryeot-doc -p ttoryeot-docx -p ttoryeot-rtf -p ttoryeot-equation -p ttoryeot-fonts -p ttoryeot-layout -p ttoryeot-hwp-core -p ttoryeot \
     -p ttoryeot-raster -p ttoryeot-alloc -p ttoryeot-cli -p ttoryeot-mcp

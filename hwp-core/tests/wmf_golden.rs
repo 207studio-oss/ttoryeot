@@ -45,10 +45,12 @@ fn count_blob(
     if blob.data.starts_with(b"BM") {
         check_bmp(&blob.data);
         *converted += 1;
-    } else if parsed.warnings.iter().any(|warning| {
-        warning.kind == WarningKind::UnsupportedObject
-            && warning.detail == format!("{id}: WMF vector-only")
-    }) {
+    } else if hwp_core::metafile::parse(&blob.data).is_ok()
+        || parsed.warnings.iter().any(|warning| {
+            warning.kind == WarningKind::UnsupportedObject
+                && warning.detail == format!("{id}: WMF vector-only")
+        })
+    {
         *vector += 1;
     } else {
         *unsupported += 1;

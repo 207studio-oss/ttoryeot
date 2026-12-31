@@ -13,4 +13,8 @@ categories = ["rendering", "multimedia::images"]
 
 [dependencies]
 hayro = { version = "0.8.0", default-features = false }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 png = "0.18"
+ttoryeot-fonts.workspace = true
+ttoryeot-layout.workspace = true
+vello_cpu = { version = "0.3", default-features = false, features = ["std", "text", "u8_pipeline"] }

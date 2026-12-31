@@ -9,5 +9,6 @@ description = "Shared document model, normalization and frame encoding for HWP"
 readme = "../README.md"
 
 [dependencies]
+ttoryeot-metafile.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

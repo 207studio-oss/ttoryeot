@@ -1,5 +1,27 @@
 use crate::model::{Point, Rect, Transform};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Ink {
+    pub min_x: f32,
+    pub max_x: f32,
+    pub min_y: f32,
+    pub max_y: f32,
+}
+
+impl Ink {
+    pub fn width(&self) -> f32 {
+        self.max_x - self.min_x
+    }
+
+    pub fn height(&self) -> f32 {
+        self.max_y - self.min_y
+    }
+
+    pub fn mid_y(&self) -> f32 {
+        (self.min_y + self.max_y) / 2.0
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Affine {
     pub a: f64,

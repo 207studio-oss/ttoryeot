@@ -1,29 +1,30 @@
-use super::block::Block;
 use hwp_model::{Cell, Table};
-use std::collections::HashMap;
 
 pub(crate) const FIT_TOLERANCE: f64 = 100.0;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Boundary {
     Row,
     Column,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Side {
     Start,
     End,
 }
 
+type Key = (Boundary, i64, Side);
+
 struct Span {
+    key: Key,
     start: i64,
     end: i64,
     cell: usize,
 }
 
 pub(crate) struct TableIndex {
-    edges: HashMap<(Boundary, i64, Side), Vec<Span>>,
+    edges: Vec<Span>,
     starting: Vec<(i32, usize)>,
     spanning: Vec<usize>,
     pub header_rows: usize,
@@ -40,7 +41,7 @@ pub(crate) fn col_span(cell: &Cell) -> std::ops::Range<i64> {
 
 impl TableIndex {
     pub fn new(table: &Table) -> Self {
-        let mut edges: HashMap<(Boundary, i64, Side), Vec<Span>> = HashMap::new();
+        let mut edges: Vec<Span> = Vec::with_capacity(table.cells.len() * 4);
         for (cell, value) in table.cells.iter().enumerate() {
             let (rows, cols) = (row_span(value), col_span(value));
             for (boundary, at, side, along) in [
@@ -49,24 +50,23 @@ impl TableIndex {
                 (Boundary::Row, rows.start, Side::Start, &cols),
                 (Boundary::Row, rows.end, Side::End, &cols),
             ] {
-                edges.entry((boundary, at, side)).or_default().push(Span {
+                edges.push(Span {
+                    key: (boundary, at, side),
                     start: along.start,
                     end: along.end,
                     cell,
                 });
             }
         }
-        for spans in edges.values_mut() {
-            spans.sort_by_key(|span| span.start);
-            let mut covered = i64::MIN;
-            spans.retain(|span| {
-                let free = span.start >= covered;
-                if free {
-                    covered = span.end;
-                }
-                free
-            });
-        }
+        edges.sort_by_key(|span| (span.key, span.start));
+        let mut held: Option<(Key, i64)> = None;
+        edges.retain(|span| {
+            let free = held.is_none_or(|(key, covered)| key != span.key || span.start >= covered);
+            if free {
+                held = Some((span.key, span.end));
+            }
+            free
+        });
         let mut starting: Vec<(i32, usize)> = table
             .cells
             .iter()
@@ -103,8 +103,14 @@ impl TableIndex {
             .map(|(_, cell)| *cell)
     }
 
+    fn spans(&self, key: Key) -> &[Span] {
+        let from = self.edges.partition_point(|span| span.key < key);
+        let rest = &self.edges[from..];
+        &rest[..rest.partition_point(|span| span.key == key)]
+    }
+
     pub fn at(&self, boundary: Boundary, at: i64, side: Side, position: i64) -> Option<usize> {
-        let spans = self.edges.get(&(boundary, at, side))?;
+        let spans = self.spans((boundary, at, side));
         let span = spans[..spans.partition_point(|span| span.start <= position)].last()?;
         (position < span.end).then_some(span.cell)
     }
@@ -116,10 +122,7 @@ impl TableIndex {
         side: Side,
         along: std::ops::Range<i64>,
     ) -> impl Iterator<Item = usize> + '_ {
-        let spans = self
-            .edges
-            .get(&(boundary, at, side))
-            .map_or(&[][..], Vec::as_slice);
+        let spans = self.spans((boundary, at, side));
         let from = spans.partition_point(|span| span.end <= along.start);
         spans[from..]
             .iter()
@@ -166,16 +169,25 @@ pub(crate) fn stored_row_heights(table: &Table) -> Vec<f64> {
     heights
 }
 
+pub(crate) fn has_stored_split(table: &Table) -> bool {
+    table.cells.iter().any(|cell| {
+        let mut last: Option<f64> = None;
+        cell.paragraphs
+            .iter()
+            .flat_map(|para| &para.line_segs)
+            .any(|seg| {
+                let restarts = last.is_some_and(|last| seg.vertpos <= last + 0.5);
+                last = Some(seg.vertpos);
+                restarts
+            })
+    })
+}
+
 fn is_split(table: &Table) -> bool {
     if table.page_break_mode == "NONE" || table.rows <= 0 {
         return false;
     }
-    if table.cells.iter().any(|cell| {
-        Block::stored(&cell.paragraphs)
-            .fragments(&cell.paragraphs, None)
-            .len()
-            > 1
-    }) {
+    if has_stored_split(table) {
         return true;
     }
     let spacing = table.cell_spacing.max(0.0);

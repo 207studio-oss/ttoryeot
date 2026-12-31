@@ -70,10 +70,10 @@ fn expected_fills() -> Value {
 #[test]
 fn page_border_fill_three_kinds() {
     let body = section(&[
-        border_record(2, [100, 200, 300, 400], 7),
+        border_record(1 | 2, [100, 200, 300, 400], 7),
         rec::record(74, 2, &[0; 28]),
-        border_record(1 | 4 | (1 << 3), [500, 600, 700, 800], 8),
-        border_record(2 | 4 | (2 << 3), [-32768, -1, 32767, 1417], 65535),
+        border_record(4 | (1 << 3), [500, 600, 700, 800], 8),
+        border_record(1 | 2 | 4 | (2 << 3), [-32768, -1, 32767, 1417], 65535),
     ]);
     let other = section(&[border_record(1, [1, 2, 3, 4], 99)]);
     let parsed = hwp5(&[body, other]);

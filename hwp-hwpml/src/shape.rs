@@ -113,6 +113,10 @@ pub(super) fn parse_picture<C: ShapeContext>(
     picture.z_order = shape.map_or(0, |s| id(s, "ZOrder"));
     if let Some(image) = node.first("IMAGE") {
         picture.binary_id = image.attr("BinItem").unwrap_or("").to_string();
+        let effect = enum_name(image, "Effect", "RealPic");
+        if effect != "REAL_PIC" {
+            picture.effect = effect;
+        }
     }
     if let Some(comp) = component {
         picture.flip_h = comp.bool("HorzFlip");

@@ -22,12 +22,14 @@ HWP/HWPX 바이트
 | 크레이트 | 종류 | 책임 |
 |---|---|---|
 | `hwp-core` (패키지 `ttoryeot-hwp-core`) | 엔진 라이브러리 | 형식 판별, 파서 선택, 응답 프레임 API |
+| `ttoryeot-metafile` | 엔진 라이브러리 | WMF·EMF 읽기, SVG 내보내기, DIB→BMP (의존 없음) |
 | `hwp-model` | 엔진 라이브러리 | 문서 모델, 정규화, 프레임 직렬화 |
 | `hwp-hwp5` | 엔진 라이브러리 | HWP5 읽기 |
 | `hwp-hwpml` | 엔진 라이브러리 | HWPML 읽기, XML 트리 |
 | `hwp-hwpx` | 엔진 라이브러리 | HWPX 읽기, HWPX·HWPML 편집 |
 | `ttoryeot-equation` | 엔진 라이브러리 | 수식 스크립트와 글자 치수에 따른 수식 배치 |
-| `ttoryeot-layout` | 엔진 라이브러리 | 글꼴, 쪽 배치, 장면과 구성 요소 |
+| `ttoryeot-fonts` | 엔진 라이브러리 | 글꼴 색인, 글자 치수, 폭 표, 대체 규칙, HFT 폭 |
+| `ttoryeot-layout` | 엔진 라이브러리 | 쪽 배치, 장면과 구성 요소 |
 | `ttoryeot` | 엔진 라이브러리 | 변환 API, PDF 쓰기 |
 | `ttoryeot-raster` | 엔진 라이브러리 | PDF 쪽 전체 또는 일부를 PNG로 변환 |
 | `ttoryeot-cli` | OSS 실행 파일 | 명령줄 인터페이스, 운영체제 글꼴 폴더, `hwp-dump` |
@@ -48,7 +50,9 @@ HWP/HWPX 바이트
 
 플랫폼 모듈은 엔진을 쓰고, 엔진은 플랫폼 모듈을 쓰지 않습니다. `hwp-core`와 `ttoryeot`이 기존 공개 API를 내보냅니다.
 `hwp-hwpx`의 편집기는 두 XML 형식을 모두 지원하므로 `hwp-hwpml`도 씁니다. 수식 배치는 글꼴을 직접 찾지 않고
-`ttoryeot-layout`이 구현하는 `Metrics`로 글자 폭과 잉크 영역을 구합니다.
+`ttoryeot-layout`이 구현하는 `Metrics`로 글자 폭과 잉크 영역을 구합니다. 잉크 영역 `Ink`는 `hwp-model`에 두어
+`ttoryeot-equation`과 `ttoryeot-fonts`가 서로 의존하지 않습니다.
+`ttoryeot-metafile`은 문서 모델을 모릅니다. 그림 경고는 `hwp_model::wmf`가 만듭니다.
 
 ```text
 ttoryeot-license-issuer ──▶ ttoryeot-license ◀── ttoryeot-server
@@ -60,7 +64,8 @@ CLI, MCP, C ABI v1, 서버 ──▶ ttoryeot-raster
 CLI, MCP, FFI v0, C ABI v1, 서버 ──▶ ttoryeot-alloc
 
 ttoryeot ──▶ hwp-core ──▶ hwp-hwp5, hwp-hwpx, hwp-hwpml ──▶ hwp-model
-ttoryeot ──▶ ttoryeot-layout ──▶ ttoryeot-equation ──▶ hwp-model
+ttoryeot ──▶ ttoryeot-layout ──▶ ttoryeot-equation, ttoryeot-fonts ──▶ hwp-model
+hwp-model ──▶ ttoryeot-metafile
 ```
 
 엔진과 OSS 플랫폼은 AGPL-3.0-only, 공용 할당자는 MIT OR Apache-2.0을 따릅니다.
@@ -113,7 +118,7 @@ PR과 수동 실행도 전체 검사입니다. 모듈 경계, 모듈 제거, Lin
 `hayro-syntax`는 `flate2`의 `zlib-rs` 기능을 켭니다. PDF 쓰기는 `flate2`를 거치지 않고 `miniz_oxide`를
 직접 부르므로, `hayro`를 함께 빌드해도 PDF 바이트는 그대로입니다.
 
-Mac·Windows 데스크톱 앱과 상용 모듈은 비공개 저장소에서 관리하며, 이 공개 미러에는 AGPL-3.0-only 엔진·CLI·MCP·FFI·채점기와 MIT/Apache-2.0 공용 크레이트만 포함합니다. iOS 앱은 이 저장소에 없습니다.
+Mac·Windows 데스크톱 앱은 `ttoryeot-desktop/`에 있습니다. iOS 앱은 이 저장소에 없습니다.
 
 ## 파서
 
@@ -187,7 +192,7 @@ Mac·Windows 데스크톱 앱과 상용 모듈은 비공개 저장소에서 관�
 1. **글꼴** — `FontBook`이 색인할 때 글꼴 파일을 읽어 이름표를 남기고, 실제로 쓰는 얼굴만 보관합니다.
    문서에 내장된 HWP5 `BinData`·HWPX `isEmbedded` 글꼴은 문서별 메모리 색인으로 붙이며
    디스크에 쓰지 않습니다. 문서가 적은 글꼴 이름은 후보 전체에서 내장 얼굴 → 설치된 얼굴
-   차례로 찾고, 후보에서 모두 실패할 때만 `data/font-subst.tsv`의 대체 규칙을 같은 차례로
+   차례로 찾고, 후보에서 모두 실패할 때만 `ttoryeot-fonts/data/font-subst.tsv`의 대체 규칙을 같은 차례로
    씁니다. 이름을 모두 찾지 못하면 포함 가능한 색인 얼굴을 순서대로 시도합니다. OS/2
    `fsType`이 PDF 글꼴 자료 포함을 막는 얼굴은 배치에도 쓰지 않고, 글꼴이 없을
    때와 같은 대체 사슬로 그립니다. 윤곽선도 글꼴 자료이므로 포함 금지 얼굴에서는 그리지

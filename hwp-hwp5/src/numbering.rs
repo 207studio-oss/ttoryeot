@@ -29,33 +29,34 @@ pub fn numbering_raw(bytes: &[u8]) -> Result<Vec<NumberingRaw>, Fatal> {
     }
     let mut warnings: Vec<Warning> = Vec::new();
     let doc_info = read_doc_info(&mut file, &streams, header.compressed, &mut warnings)?;
+    let mut output = Vec::new();
+    let records = doc_info.records(&streams.record_budget, &mut warnings);
     if !warnings.is_empty() {
         return Err(Fatal::Internal(
             "numbering DocInfo is unreadable or truncated".into(),
         ));
     }
-    let mut output = Vec::new();
-    collect(doc_info.records(), &mut 0, &mut output);
+    collect(&records, &mut output);
     Ok(output)
 }
 
-fn collect(records: &[Record], numbering_id: &mut u32, output: &mut Vec<NumberingRaw>) {
+fn collect(records: &[Record<&[u8]>], output: &mut Vec<NumberingRaw>) {
+    let mut numbering_id = 0u32;
     for record in records {
         if record.tag == T_NUMBERING {
-            *numbering_id = numbering_id.saturating_add(1);
+            numbering_id = numbering_id.saturating_add(1);
             let mut reader = record.reader();
             for level in 1..=7 {
                 let Some(head) = numbering_head(&mut reader) else {
                     break;
                 };
                 output.push(NumberingRaw {
-                    numbering_id: *numbering_id,
+                    numbering_id,
                     level,
                     attr: head.attr,
                     code: ((head.attr >> 5) & 0x1F) as u8,
                 });
             }
         }
-        collect(&record.children, numbering_id, output);
     }
 }

@@ -1035,3 +1035,129 @@ fn stored_paragraph_after_a_reflowed_one_starts_below_it() {
     let b = second[0];
     assert!((b - last_a - 16.0).abs() < 0.5, "A ends {last_a}, B at {b}");
 }
+
+#[test]
+fn font_space_uses_original_profile_advance_when_substituted() {
+    let mut doc = one_line(0.0, vec![RunItem::Text("A B".to_string())]);
+    doc.font_faces = BTreeMap::from([("latin".to_string(), vec![FontFace::new("함초롬바탕")])]);
+    doc.char_prs[0].use_font_space = true;
+    let chars = placed_chars(&doc);
+    let x = |want: char| chars.iter().find(|(ch, _)| *ch == want).unwrap().1;
+    let gap = x('B') - x('A');
+    let profile = ttoryeot::profile::Profiles::builtin()
+        .index_styled("함초롬바탕", "latin", false, false)
+        .map(|i| ttoryeot::profile::Profiles::builtin().get(i))
+        .expect("함초롬바탕 profile");
+    let expected_a = (profile.advance('A').unwrap() * 250.0 + 0.501).floor() * (72.0 / 1800.0);
+    let expected_space = profile.advance(' ').unwrap() * 10.0;
+    assert!(
+        (gap - (expected_a + expected_space)).abs() < 0.02,
+        "gap {gap}, expected {}",
+        expected_a + expected_space
+    );
+}
+
+#[test]
+fn bold_and_italic_profiles_match_styled_original_widths() {
+    let measure = |font: &str, text: &str, bold: bool, italic: bool| {
+        let mut doc = one_line(0.0, vec![RunItem::Text(text.to_string())]);
+        doc.font_faces = BTreeMap::from([("latin".to_string(), vec![FontFace::new(font)])]);
+        doc.char_prs[0].bold = bold;
+        doc.char_prs[0].italic = italic;
+        let chars = placed_chars(&doc);
+        chars.last().unwrap().1 - chars.first().unwrap().1
+    };
+    let mg_reg = measure("맑은 고딕", "MMMMM.", false, false);
+    let mg_bold = measure("맑은 고딕", "MMMMM.", true, false);
+    assert!(
+        (mg_bold - mg_reg).abs() > 0.5,
+        "Malgun Bold ({mg_bold}) should differ from Regular ({mg_reg})"
+    );
+    let tnr_reg = measure("Times New Roman", "aaaaa.", false, false);
+    let tnr_it = measure("Times New Roman", "aaaaa.", false, true);
+    assert!(
+        (tnr_reg - tnr_it).abs() > 0.5,
+        "TNR Italic ({tnr_it}) should differ from Regular ({tnr_reg})"
+    );
+}
+
+#[test]
+fn proportional_hangul_and_expanded_symbols_follow_exact_profile_widths() {
+    let mut doc = one_line(0.0, vec![RunItem::Text("A가A개A기A".to_string())]);
+    doc.font_faces = BTreeMap::from([
+        ("hangul".to_string(), vec![FontFace::new("휴먼굵은샘체")]),
+        ("latin".to_string(), vec![FontFace::new("Liberation Sans")]),
+    ]);
+    doc.char_prs[0].font_ref =
+        BTreeMap::from([("hangul".to_string(), 0), ("latin".to_string(), 0)]);
+    let xs: Vec<f32> = placed_chars(&doc)
+        .into_iter()
+        .filter(|(ch, _)| *ch == 'A')
+        .map(|(_, x)| x)
+        .collect();
+    assert_eq!(xs.len(), 4, "expected 4 A markers: {xs:?}");
+    let step_ga = xs[1] - xs[0];
+    let step_gae = xs[2] - xs[1];
+    let step_gi = xs[3] - xs[2];
+    assert!(
+        (step_gae - step_ga).abs() > 0.5,
+        "proportional hangul widths should differ: 가={step_ga} 개={step_gae} 기={step_gi}"
+    );
+    let sam = ttoryeot::profile::Profiles::builtin()
+        .index_styled("휴먼굵은샘체", "hangul", false, false)
+        .map(|i| ttoryeot::profile::Profiles::builtin().get(i))
+        .expect("휴먼굵은샘체");
+    let expected_diff = (sam.advance('개').unwrap() - sam.advance('가').unwrap()) * 10.0;
+    assert!(
+        ((step_gae - step_ga) - expected_diff).abs() < 0.08,
+        "diff {} vs expected {expected_diff}",
+        step_gae - step_ga
+    );
+
+    let mut sym_doc = one_line(0.0, vec![RunItem::Text("A⑪A±AαA\u{3000}A".to_string())]);
+    sym_doc.font_faces = BTreeMap::from([
+        ("symbol".to_string(), vec![FontFace::new("함초롬바탕")]),
+        ("other".to_string(), vec![FontFace::new("함초롬바탕")]),
+        ("latin".to_string(), vec![FontFace::new("함초롬바탕")]),
+    ]);
+    sym_doc.char_prs[0].font_ref = BTreeMap::from([
+        ("symbol".to_string(), 0),
+        ("other".to_string(), 0),
+        ("latin".to_string(), 0),
+    ]);
+    let sxs: Vec<f32> = placed_chars(&sym_doc)
+        .into_iter()
+        .filter(|(ch, _)| *ch == 'A')
+        .map(|(_, x)| x)
+        .collect();
+    assert_eq!(sxs.len(), 5, "expected 5 A markers: {sxs:?}");
+    let hcr = ttoryeot::profile::Profiles::builtin()
+        .index_styled("함초롬바탕", "symbol", false, false)
+        .map(|i| ttoryeot::profile::Profiles::builtin().get(i))
+        .expect("함초롬바탕");
+    let a_w = (hcr.advance('A').unwrap() * 250.0 + 0.501).floor() * (72.0 / 1800.0);
+    for (idx, ch) in ['⑪', '±', 'α', '\u{3000}'].into_iter().enumerate() {
+        let got = sxs[idx + 1] - sxs[idx] - a_w;
+        let expected = if ch == '\u{3000}' {
+            hcr.advance(ch).unwrap() * 10.0
+        } else {
+            (hcr.advance(ch).unwrap() * 250.0 + 0.501).floor() * (72.0 / 1800.0)
+        };
+        assert!(
+            (got - expected).abs() < 0.05,
+            "symbol {ch:?}: got {got}, expected {expected}"
+        );
+    }
+}
+
+#[test]
+fn narrow_substituted_ascii_keeps_single_run_with_uniform_shrink() {
+    let run = stored_line_run("강원교육새음 Medium", 60000.0);
+    assert_eq!(run.text, "ABCDEFGHIJABCDEFGHIJABCDEFGHIJ");
+    assert!(
+        run.scale_x < 0.96,
+        "expected uniform shrink: {}",
+        run.scale_x
+    );
+    assert!(run.pdf_character_spacing.is_some());
+}

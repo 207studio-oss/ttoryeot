@@ -819,3 +819,358 @@ mod page_border {
         assert!(matches!(&items[4], Item::Glyphs(run) if run.text == "B"));
     }
 }
+
+#[test]
+fn non_split_table_taller_than_page_splits_at_row_boundary() {
+    let mut t = table(
+        3,
+        1,
+        (0..3)
+            .map(|r| {
+                let mut c = cell(
+                    r,
+                    0,
+                    vec![
+                        text(&format!("row{r}a")),
+                        text(&format!("row{r}b")),
+                        text(&format!("row{r}c")),
+                    ],
+                );
+                c.height = 3_000.0;
+                c
+            })
+            .collect(),
+    );
+    t.height = 6_000.0;
+    let mut doc = document(vec![paragraph(vec![RunItem::Table(t)])]);
+    doc.sections[0].page.height = 10_000.0;
+    let (pages, all) = lines(&doc);
+    assert!(pages >= 2);
+    assert_eq!(count(&all, "row0a"), 1);
+    assert_eq!(count(&all, "row2c"), 1);
+}
+
+#[test]
+fn splittable_table_after_heading_starts_on_first_page() {
+    let mut t = table(
+        4,
+        1,
+        (0..4)
+            .map(|r| {
+                let mut c = cell(r, 0, vec![text(&format!("trow{r}"))]);
+                c.height = 3_000.0;
+                c
+            })
+            .collect(),
+    );
+    t.height = 12_000.0;
+    let mut doc = document(vec![text("Heading"), paragraph(vec![RunItem::Table(t)])]);
+    doc.sections[0].page.height = 11_000.0;
+    let layout = crate::render_with_text(&doc, &mut fonts());
+    assert!(layout.pages.len() >= 2);
+    let page1_text = layout.text[0].join(" ");
+    assert!(page1_text.contains("Heading"));
+    assert!(page1_text.contains("trow0"));
+}
+
+fn path_bbox(ops: &[crate::scene::PathOp]) -> (f32, f32, f32, f32) {
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for op in ops {
+        match *op {
+            crate::scene::PathOp::Move(x, y) | crate::scene::PathOp::Line(x, y) => {
+                xs.push(x);
+                ys.push(y);
+            }
+            crate::scene::PathOp::Cubic(x1, y1, x2, y2, x3, y3) => {
+                xs.extend([x1, x2, x3]);
+                ys.extend([y1, y2, y3]);
+            }
+            crate::scene::PathOp::Close => {}
+        }
+    }
+    let min_x = xs.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_x = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let min_y = ys.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_y = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    (min_x, min_y, max_x, max_y)
+}
+
+#[test]
+fn multiline_para_float_anchors_to_continuation_line_y() {
+    let mut p = paragraph(vec![
+        RunItem::Text("first line ".into()),
+        RunItem::Text("second line".into()),
+        RunItem::Shape(Shape {
+            width: 1_000.0,
+            height: 1_000.0,
+            fill_color: Some(0x112233),
+            line_width: 0.0,
+            pos: hwp_model::Pos {
+                treat_as_char: false,
+                vert_rel_to: "PARA".into(),
+                horz_rel_to: "PARA".into(),
+                text_wrap: "IN_FRONT_OF_TEXT".into(),
+                ..hwp_model::Pos::default()
+            },
+            ..Shape::default()
+        }),
+    ]);
+    p.line_segs = vec![
+        LineSeg {
+            textpos: 0,
+            vertpos: 0.0,
+            vertsize: 1_000.0,
+            textheight: 1_000.0,
+            baseline: 850.0,
+            spacing: 600.0,
+            horzpos: 0.0,
+            horzsize: 40_000.0,
+            ..LineSeg::default()
+        },
+        LineSeg {
+            textpos: 11,
+            vertpos: 1_600.0,
+            vertsize: 1_000.0,
+            textheight: 1_000.0,
+            baseline: 850.0,
+            spacing: 600.0,
+            horzpos: 0.0,
+            horzsize: 40_000.0,
+            ..LineSeg::default()
+        },
+    ];
+    let doc = document(vec![p]);
+    let pages = crate::render(&doc, &mut fonts());
+    let (_, min_y, _, _) = pages[0]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Fill {
+                color: 0x112233,
+                path,
+                ..
+            } => Some(path_bbox(path)),
+            _ => None,
+        })
+        .expect("floating shape");
+    assert!(min_y >= 14.0);
+}
+
+#[test]
+fn square_float_wraps_multiple_following_lines() {
+    let mut doc = document(vec![paragraph(vec![
+        RunItem::Shape(Shape {
+            width: 10_000.0,
+            height: 4_000.0,
+            fill_color: Some(0x445566),
+            line_width: 0.0,
+            pos: hwp_model::Pos {
+                treat_as_char: false,
+                vert_rel_to: "PARA".into(),
+                horz_rel_to: "COLUMN".into(),
+                text_wrap: "SQUARE".into(),
+                ..hwp_model::Pos::default()
+            },
+            ..Shape::default()
+        }),
+        RunItem::Text("word ".repeat(35)),
+    ])]);
+    doc.sections[0].page.width = 24_000.0;
+    doc.sections[0].page.margin_left = 0.0;
+    doc.sections[0].page.margin_right = 0.0;
+    let pages = crate::render(&doc, &mut fonts());
+    let glyph_xs: Vec<(f32, f32)> = pages[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Glyphs(run) => Some((run.origin.0, run.origin.1)),
+            _ => None,
+        })
+        .collect();
+    let shifted_lines = glyph_xs.iter().filter(|(x, _)| *x >= 95.0).count();
+    let unshifted_lines = glyph_xs.iter().filter(|(x, _)| *x < 5.0).count();
+    assert!(shifted_lines >= 2);
+    assert!(unshifted_lines >= 1);
+}
+
+#[test]
+fn underlined_centered_tabs_stay_inside_page_margins_and_consecutive_tabs_wrap() {
+    let mut doc = document(vec![paragraph(vec![
+        RunItem::Text("Label".into()),
+        RunItem::Tab,
+        RunItem::Tab,
+        RunItem::Tab,
+        RunItem::Tab,
+        RunItem::Tab,
+        RunItem::Tab,
+        RunItem::Tab,
+        RunItem::Tab,
+        RunItem::Tab,
+        RunItem::Tab,
+        RunItem::Tab,
+        RunItem::Tab,
+    ])]);
+    doc.char_prs.push(hwp_model::CharPr {
+        id: 0,
+        height: 1_000.0,
+        underline: "BOTTOM".into(),
+        ..hwp_model::CharPr::default()
+    });
+    doc.para_prs.push(ParaPr {
+        id: 0,
+        align: "CENTER".into(),
+        ..ParaPr::default()
+    });
+    doc.sections[0].tab_stop = 4_000.0;
+    doc.sections[0].page.width = 26_000.0;
+    doc.sections[0].page.margin_left = 2_000.0;
+    doc.sections[0].page.margin_right = 2_000.0;
+    let pages = crate::render(&doc, &mut fonts());
+    let max_x = pages[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Glyphs(run) => Some(run.origin.0),
+            Item::Fill { path, .. } => Some(path_bbox(path).2),
+            _ => None,
+        })
+        .fold(0.0f32, f32::max);
+    assert!(max_x <= 245.0);
+    let underline_ys: std::collections::BTreeSet<i32> = pages[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fill { path, .. } => Some(path_bbox(path).1.round() as i32),
+            _ => None,
+        })
+        .collect();
+    assert!(underline_ys.len() >= 2);
+}
+
+#[test]
+fn reflowed_at_least_cell_reserves_full_line_spacing() {
+    let mut t = table(1, 1, vec![cell(0, 0, vec![text("one"), text("two")])]);
+    t.cells[0].border_fill_id = 1;
+    let mut doc = document(vec![paragraph(vec![RunItem::Table(t)])]);
+    doc.para_prs.push(ParaPr {
+        id: 0,
+        line_spacing_type: "AT_LEAST".into(),
+        line_spacing: 2_000.0,
+        ..ParaPr::default()
+    });
+    doc.border_fills.push(BorderFill {
+        id: 1,
+        fill_color: Some(0xEEEEEE),
+        ..BorderFill::default()
+    });
+    let pages = crate::render(&doc, &mut fonts());
+    let (_, min_y, _, max_y) = pages[0]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Fill {
+                color: 0xEEEEEE,
+                path,
+                ..
+            } => Some(path_bbox(path)),
+            _ => None,
+        })
+        .expect("cell fill");
+    assert!(max_y - min_y >= 38.0);
+}
+
+#[test]
+fn non_displacing_para_float_anchors_to_displaced_line_top() {
+    let mut p = paragraph(vec![
+        RunItem::Shape(Shape {
+            width: 10_000.0,
+            height: 5_115.0,
+            fill_color: Some(0x111111),
+            line_width: 0.0,
+            pos: hwp_model::Pos {
+                treat_as_char: false,
+                vert_rel_to: "PARA".into(),
+                horz_rel_to: "COLUMN".into(),
+                text_wrap: "TOP_AND_BOTTOM".into(),
+                ..hwp_model::Pos::default()
+            },
+            ..Shape::default()
+        }),
+        RunItem::Shape(Shape {
+            width: 4_000.0,
+            height: 1_600.0,
+            fill_color: Some(0x223344),
+            line_width: 0.0,
+            pos: hwp_model::Pos {
+                treat_as_char: false,
+                vert_rel_to: "PARA".into(),
+                horz_rel_to: "PARA".into(),
+                text_wrap: "IN_FRONT_OF_TEXT".into(),
+                vert_offset: -4_326.0,
+                flow_with_text: true,
+                ..hwp_model::Pos::default()
+            },
+            ..Shape::default()
+        }),
+    ]);
+    p.line_segs = vec![LineSeg {
+        textpos: 0,
+        vertpos: 5_115.0,
+        vertsize: 1_600.0,
+        textheight: 1_600.0,
+        baseline: 1_360.0,
+        spacing: 960.0,
+        horzpos: 0.0,
+        horzsize: 40_000.0,
+        ..LineSeg::default()
+    }];
+    let doc = document(vec![p]);
+    let pages = crate::render(&doc, &mut fonts());
+    let (_, min_y, _, _) = pages[0]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Fill {
+                color: 0x223344,
+                path,
+                ..
+            } => Some(path_bbox(path)),
+            _ => None,
+        })
+        .expect("overlay shape");
+    assert!((min_y - 7.89).abs() < 0.5, "min_y={min_y}");
+}
+
+#[test]
+fn reflowed_at_least_cell_includes_para_after() {
+    let mut t = table(1, 1, vec![cell(0, 0, vec![text("line1")])]);
+    t.cells[0].border_fill_id = 1;
+    let mut doc = document(vec![paragraph(vec![RunItem::Table(t)])]);
+    doc.para_prs.push(ParaPr {
+        id: 0,
+        line_spacing_type: "AT_LEAST".into(),
+        line_spacing: 1_400.0,
+        next: 300.0,
+        ..ParaPr::default()
+    });
+    doc.border_fills.push(BorderFill {
+        id: 1,
+        fill_color: Some(0xDDDDDD),
+        ..BorderFill::default()
+    });
+    let pages = crate::render(&doc, &mut fonts());
+    let (_, min_y, _, max_y) = pages[0]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Fill {
+                color: 0xDDDDDD,
+                path,
+                ..
+            } => Some(path_bbox(path)),
+            _ => None,
+        })
+        .expect("cell fill");
+    assert!(max_y - min_y >= 16.5, "h={}", max_y - min_y);
+}

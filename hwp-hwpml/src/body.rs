@@ -752,6 +752,14 @@ fn parse_columns(node: &Node) -> ColumnDef {
                 .map(|column| num(column, "Gap", 0.0))
                 .find(|&gap| gap != 0.0)
                 .unwrap_or(columns.gap);
+            columns.gaps = table
+                .all("COLUMN")
+                .take(columns.widths.len().saturating_sub(1))
+                .map(|column| num(column, "Gap", 0.0))
+                .collect();
+            if columns.gaps.iter().all(|&gap| gap == 0.0) {
+                columns.gaps.clear();
+            }
         }
     }
     if let Some(line) = node.first("COLUMNLINE") {

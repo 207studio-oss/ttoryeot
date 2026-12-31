@@ -59,12 +59,9 @@ pub(super) fn decrypt(
             "distribution AES data has no complete block",
         ));
     }
-    let mut decrypted = Vec::with_capacity(blocks.len() * 16);
-    for bytes in blocks {
-        let mut block = Block::from(*bytes);
-        cipher.decrypt_block(&mut block);
-        decrypted.extend_from_slice(&block);
-    }
+    let mut plain = blocks.to_vec();
+    cipher.decrypt_blocks(Block::cast_slice_from_core_mut(&mut plain));
+    let decrypted = plain.into_flattened();
     warnings.push(Warning::new(
         WarningKind::DistributionDecrypted,
         section,

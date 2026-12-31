@@ -75,7 +75,7 @@ pub(crate) fn gradient(reader: &mut BinReader<'_>) -> Option<Gradient> {
     })
 }
 
-pub(super) fn image(reader: &mut BinReader<'_>) -> Option<ImageFill> {
+pub(crate) fn image(reader: &mut BinReader<'_>) -> Option<ImageFill> {
     if reader.remaining() < 6 {
         reader.skip(reader.remaining());
         return None;

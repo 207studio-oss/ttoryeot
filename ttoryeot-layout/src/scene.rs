@@ -77,6 +77,40 @@ pub struct GlyphRun {
     pub ranges: Vec<Range<usize>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImageEffect {
+    #[default]
+    None,
+    GrayScale,
+    BlackWhite,
+}
+
+impl ImageEffect {
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "GRAY_SCALE" => Self::GrayScale,
+            "BLACK_WHITE" => Self::BlackWhite,
+            _ => Self::None,
+        }
+    }
+
+    pub fn apply_rgb(self, rgb: u32) -> u32 {
+        match self {
+            Self::None => rgb,
+            Self::GrayScale | Self::BlackWhite => {
+                let r = (rgb >> 16) & 0xFF;
+                let g = (rgb >> 8) & 0xFF;
+                let b = rgb & 0xFF;
+                let mut y = (77 * r + 150 * g + 29 * b + 128) >> 8;
+                if self == Self::BlackWhite {
+                    y = if y >= 128 { 255 } else { 0 };
+                }
+                (y << 16) | (y << 8) | y
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum ImageData {
     Png(Arc<Vec<u8>>),
@@ -84,12 +118,21 @@ pub enum ImageData {
     Gif(Arc<Vec<u8>>),
     Webp(Arc<Vec<u8>>),
     Bmp(Arc<Vec<u8>>),
+    Filtered {
+        source: Arc<ImageData>,
+        effect: ImageEffect,
+    },
 }
 
 #[derive(Clone)]
 pub enum Item {
     Glyphs(GlyphRun),
     Fill {
+        path: Vec<PathOp>,
+        color: u32,
+        alpha: f32,
+    },
+    FillEvenOdd {
         path: Vec<PathOp>,
         color: u32,
         alpha: f32,

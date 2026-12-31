@@ -79,7 +79,7 @@ pub fn decode(bytes: &[u8]) -> Result<Cow<'_, [u8]>, Fatal> {
     if !rest.is_empty() {
         return Err(Fatal::CorruptDocument("Truncated UTF-16 HWPML".into()));
     }
-    let mut text = String::new();
+    let mut text = String::with_capacity((units.len() + units.len() / 2).min(MAX_XML_BYTES));
     for character in char::decode_utf16(units.iter().map(|unit| {
         if little {
             u16::from_le_bytes(*unit)
@@ -209,9 +209,24 @@ pub fn parse(bytes: &[u8], options: &ParseOptions) -> Result<Parsed, Fatal> {
 }
 
 pub fn read_root(bytes: &[u8]) -> Result<Node, Fatal> {
-    preflight(bytes)?;
-    let root =
-        dom::parse_hml(bytes).ok_or_else(|| Fatal::CorruptDocument("Invalid HWPML XML".into()))?;
+    if bytes.len() > MAX_XML_BYTES {
+        return Err(invalid_tree());
+    }
+    let mut preflight = Preflight::default();
+    let mut failure = None;
+    let root = dom::parse_hml_checked(bytes, &mut |event| {
+        preflight
+            .check(event)
+            .map_err(|error| failure = Some(error))
+            .ok()
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    let Some(root) = root else {
+        check_tree(bytes)?;
+        return Err(Fatal::CorruptDocument("Invalid HWPML XML".into()));
+    };
     if root.name != "HWPML" {
         return Err(Fatal::NotHwp);
     }
@@ -236,44 +251,58 @@ pub fn read_style_header(head: Node) -> Document {
     document
 }
 
-fn preflight(bytes: &[u8]) -> Result<(), Fatal> {
-    use quick_xml::{events::Event, Reader};
-    let invalid = || Fatal::CorruptDocument("Invalid or oversized HWPML XML tree".into());
-    if bytes.len() > MAX_XML_BYTES {
-        return Err(invalid());
-    }
-    let mut reader = Reader::from_reader(bytes);
-    let mut count = 0;
-    let mut attributes = 0;
-    let mut depth: usize = 0;
-    loop {
-        match reader.read_event().map_err(|_| invalid())? {
+fn invalid_tree() -> Fatal {
+    Fatal::CorruptDocument("Invalid or oversized HWPML XML tree".into())
+}
+
+#[derive(Default)]
+struct Preflight {
+    count: usize,
+    attributes: usize,
+    depth: usize,
+}
+
+impl Preflight {
+    fn check(&mut self, event: &quick_xml::events::Event<'_>) -> Result<(), Fatal> {
+        use quick_xml::events::Event;
+        match event {
             Event::Start(node) => {
-                count += 1;
-                depth += 1;
-                attributes += validate_attributes(&node)?;
-                if count > 100_000 || depth > 256 || attributes > 200_000 {
-                    return Err(invalid());
+                self.count += 1;
+                self.depth += 1;
+                self.attributes += validate_attributes(node)?;
+                if self.count > 100_000 || self.depth > 256 || self.attributes > 200_000 {
+                    return Err(invalid_tree());
                 }
             }
             Event::Empty(node) => {
-                count += 1;
-                attributes += validate_attributes(&node)?;
-                if count > 100_000 || depth >= 256 || attributes > 200_000 {
-                    return Err(invalid());
+                self.count += 1;
+                self.attributes += validate_attributes(node)?;
+                if self.count > 100_000 || self.depth >= 256 || self.attributes > 200_000 {
+                    return Err(invalid_tree());
                 }
             }
             Event::End(_) => {
-                depth = depth.checked_sub(1).ok_or_else(invalid)?;
+                self.depth = self.depth.checked_sub(1).ok_or_else(invalid_tree)?;
             }
-            Event::Text(text) if depth == 0 && !text.xml10_content().trim().is_empty() => {
-                return Err(invalid());
+            Event::Text(text) if self.depth == 0 && !text.xml10_content().trim().is_empty() => {
+                return Err(invalid_tree());
             }
-            Event::Eof => break,
             _ => {}
         }
+        Ok(())
     }
-    Ok(())
+}
+
+fn check_tree(bytes: &[u8]) -> Result<(), Fatal> {
+    use quick_xml::{events::Event, Reader};
+    let mut reader = Reader::from_reader(bytes);
+    let mut preflight = Preflight::default();
+    loop {
+        match reader.read_event().map_err(|_| invalid_tree())? {
+            Event::Eof => return Ok(()),
+            event => preflight.check(&event)?,
+        }
+    }
 }
 
 fn validate_attributes(node: &quick_xml::events::BytesStart<'_>) -> Result<usize, Fatal> {

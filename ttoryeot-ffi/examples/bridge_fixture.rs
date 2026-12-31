@@ -144,6 +144,7 @@ fn items() -> Vec<RunItem> {
         clip: Some([[10.5, 20.5], [30.5, 40.5]]),
         caption: Some(caption("picture caption")),
         outline: None,
+        effect: String::new(),
     };
     let child = ShapeChild {
         item: Box::new(RunItem::Picture(picture.clone())),
@@ -338,6 +339,7 @@ fn document() -> Document {
             heading_level: 3,
             tab_pr_id_ref: 4,
             border_fill_id_ref: 5,
+            border_offsets: Margins::default(),
             break_latin_word: "BREAK_WORD".to_string(),
             break_non_latin_word: "KEEP_WORD".to_string(),
             line_wrap: "BREAK".to_string(),
@@ -402,6 +404,7 @@ fn document() -> Document {
                 colors: vec![0x0A0B0C, 0xDDEEFF],
                 positions: vec![12.5, 87.5],
             }),
+            image_fill: None,
         }],
         numberings: vec![Numbering {
             id: 1,
@@ -472,6 +475,7 @@ fn document() -> Document {
                     gap: 500.0,
                     same_width: false,
                     widths: vec![12000.0, 18000.0],
+                    gaps: Vec::new(),
                     line_type: "DOT".to_string(),
                     line_width: 0.3,
                     line_color: 0x123456,

@@ -547,41 +547,32 @@ impl TextIndex {
             "<{p}{text_tag}>{}</{p}{text_tag}>",
             escape_text(text, p, scan.format)
         );
-        let mut patches: Vec<(usize, usize, Vec<u8>)> = Vec::new();
-        match (paragraph.run, paragraph.layout, paragraph.close) {
-            (Some(RunSlot::Open { close }), layout, _) => {
-                patches.push((close, close, t.into_bytes()));
-                patches.extend(layout.map(|(from, to)| (from, to, Vec::new())));
-            }
-            (Some(RunSlot::Empty { start, end }), layout, _) => {
-                let tag = std::str::from_utf8(&data[start..end]).map_err(|_| EditError::NotHwpx)?;
-                let open = tag
-                    .trim_end()
-                    .strip_suffix("/>")
-                    .ok_or(EditError::NotHwpx)?
-                    .trim_end();
-                patches.push((
-                    start,
-                    end,
-                    format!("{open}>{t}</{p}{run_tag}>").into_bytes(),
-                ));
-                patches.extend(layout.map(|(from, to)| (from, to, Vec::new())));
-            }
-            (None, Some((from, to)), _) => {
-                patches.push((
-                    from,
-                    to,
-                    format!("<{p}{run_tag} {run_attribute}=\"0\">{t}</{p}{run_tag}>").into_bytes(),
-                ));
-            }
-            (None, None, Some(close)) => {
-                patches.push((
-                    close,
-                    close,
-                    format!("<{p}{run_tag} {run_attribute}=\"0\">{t}</{p}{run_tag}>").into_bytes(),
-                ));
-            }
-            (None, None, None) => return Err(EditError::NotFound),
+        let expand =
+            |range: std::ops::Range<usize>, tag: &str, inner: &str| -> Result<Patch, EditError> {
+                let open = data[range.clone()]
+                    .strip_suffix(b"/>")
+                    .ok_or_else(|| scan.format.malformed())?
+                    .trim_ascii_end();
+                Ok((
+                    range.start + open.len(),
+                    range.end,
+                    format!(">{inner}</{p}{tag}>").into_bytes(),
+                ))
+            };
+        let mut patches = Vec::new();
+        if let Some(run) = paragraph.run {
+            patches.push(match run {
+                RunSlot::Open { close } => (close, close, t.into_bytes()),
+                RunSlot::Empty { start, end } => expand(start..end, run_tag, &t)?,
+            });
+            patches.extend(paragraph.layout.map(|(from, to)| (from, to, Vec::new())));
+        } else {
+            let run = format!("<{p}{run_tag} {run_attribute}=\"0\">{t}</{p}{run_tag}>");
+            patches.push(match (paragraph.layout, paragraph.close) {
+                (Some((from, to)), _) => (from, to, run.into_bytes()),
+                (None, Some(close)) => (close, close, run.into_bytes()),
+                (None, None) => expand(paragraph.range.clone(), scan.format.paragraph(), &run)?,
+            });
         }
         Ok((scan, patches))
     }
@@ -1025,6 +1016,7 @@ pub(crate) fn scan_section(
                 if !starts && local == format.paragraph() {
                     paragraphs.push(Paragraph {
                         prefix: prefix.clone(),
+                        range: before..after,
                         ..Paragraph::default()
                     });
                 }

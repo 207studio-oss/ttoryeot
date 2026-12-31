@@ -1,17 +1,20 @@
+use crate::hash::FxHashMap;
+use crate::key::KeyBuf;
 use hwp_model::{BlobKind, Document};
 use skrifa::attribute::Style;
+use skrifa::charmap::MappingIndex;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::{FileRef, TableProvider};
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use unicode_normalization::UnicodeNormalization;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 pub type FaceId = usize;
 
@@ -23,10 +26,7 @@ fn next_generation() -> u64 {
 }
 
 pub fn key(name: &str) -> String {
-    name.nfc()
-        .flat_map(char::to_lowercase)
-        .filter(|character| !character.is_whitespace())
-        .collect()
+    KeyBuf::new(name).into_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +94,7 @@ struct FaceInfo {
     name: Option<String>,
     embedded: bool,
     korean_family: Option<String>,
+    coverage: OnceLock<Coverage>,
 }
 
 #[derive(Clone, Copy)]
@@ -109,25 +110,139 @@ pub struct FaceMetrics {
     pub x_height: f32,
 }
 
-pub use ttoryeot_equation::Ink;
+pub use hwp_model::geometry::Ink;
 
 type Bytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
+const ASCII_FIRST: u32 = 0x20;
+
 struct Loaded {
     data: Bytes,
-    pdf: Option<krilla::text::Font>,
+    index: u32,
+    mapping: MappingIndex,
+    upem: f32,
+    pdf: OnceLock<Option<krilla::text::Font>>,
     metrics: FaceMetrics,
-    glyphs: HashMap<char, Option<GlyphInfo>>,
+    ascii: [Option<GlyphInfo>; 96],
+    ascii_mean: OnceLock<Option<f32>>,
+    glyphs: FxHashMap<char, Option<GlyphInfo>>,
     inks: HashMap<String, Ink>,
+}
+
+impl Loaded {
+    fn new(data: Bytes, index: u32) -> Option<Self> {
+        let font = FontRef::from_index((*data).as_ref(), index).ok()?;
+        let metrics = font.metrics(Size::unscaled(), LocationRef::default());
+        let upem = f32::from(metrics.units_per_em.max(1));
+        let metrics = FaceMetrics {
+            ascent: metrics.ascent / upem,
+            descent: -metrics.descent / upem,
+            x_height: metrics.x_height.map_or(0.5, |height| height / upem),
+        };
+        let mapping = MappingIndex::new(&font);
+        let charmap = mapping.charmap(&font);
+        let advances = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+        let ascii = std::array::from_fn(|at| {
+            let glyph = charmap.map(ASCII_FIRST + at as u32)?;
+            Some(GlyphInfo {
+                glyph: glyph.to_u32(),
+                advance: advances.advance_width(glyph)? / upem,
+            })
+        });
+        Some(Self {
+            data,
+            index,
+            mapping,
+            upem,
+            pdf: OnceLock::new(),
+            metrics,
+            ascii,
+            ascii_mean: OnceLock::new(),
+            glyphs: FxHashMap::default(),
+            inks: HashMap::new(),
+        })
+    }
+
+    fn glyph(&mut self, character: char) -> Option<GlyphInfo> {
+        let slot = u32::from(character).wrapping_sub(ASCII_FIRST) as usize;
+        if let Some(hit) = self.ascii.get(slot) {
+            return *hit;
+        }
+        if let Some(hit) = self.glyphs.get(&character) {
+            return *hit;
+        }
+        let font = FontRef::from_index((*self.data).as_ref(), self.index).ok()?;
+        let hit = self
+            .mapping
+            .charmap(&font)
+            .map(character)
+            .and_then(|glyph| {
+                let advance = font
+                    .glyph_metrics(Size::unscaled(), LocationRef::default())
+                    .advance_width(glyph)?;
+                Some(GlyphInfo {
+                    glyph: glyph.to_u32(),
+                    advance: advance / self.upem,
+                })
+            });
+        self.glyphs.insert(character, hit);
+        hit
+    }
+
+    fn ascii_mean(&self) -> Option<f32> {
+        const SAMPLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        *self.ascii_mean.get_or_init(|| {
+            let mut sum = 0.0f32;
+            let mut count = 0u32;
+            for &byte in SAMPLE {
+                if let Some(info) = self.ascii[usize::from(byte) - ASCII_FIRST as usize]
+                    && info.glyph != 0
+                    && info.advance > 0.0
+                {
+                    sum += info.advance;
+                    count += 1;
+                }
+            }
+            (count > 0).then_some(sum / count as f32)
+        })
+    }
+}
+
+#[derive(Default, Clone)]
+struct BaseIndex {
+    faces: Vec<Option<FaceInfo>>,
+    count: usize,
+    names: FxHashMap<String, Vec<FaceId>>,
+}
+
+impl BaseIndex {
+    fn insert(&mut self, id: FaceId, info: FaceInfo, keys: Vec<String>) {
+        self.faces.resize_with(id, || None);
+        self.faces.push(Some(info));
+        self.count += 1;
+        for name in keys {
+            self.names.entry(name).or_default().push(id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct DocumentIndex {
+    faces: BTreeMap<FaceId, FaceInfo>,
+    names: HashMap<String, Vec<FaceId>>,
+}
+
+struct Parsed {
+    info: FaceInfo,
+    keys: Vec<String>,
 }
 
 #[derive(Default)]
 pub struct FontBook {
-    faces: BTreeMap<FaceId, FaceInfo>,
-    names: HashMap<String, Vec<FaceId>>,
+    base: Arc<BaseIndex>,
+    document: DocumentIndex,
     files: HashMap<PathBuf, Bytes>,
-    loaded: HashMap<FaceId, Loaded>,
-    coverage: HashMap<FaceId, Coverage>,
+    loaded: Vec<Option<Box<Loaded>>>,
     next_face: FaceId,
     hft: crate::hft::HftIndex,
     generation: u64,
@@ -156,54 +271,28 @@ impl FontBook {
         files.retain(|path| !is_hft_info(path));
         let mut seen = HashSet::new();
         files.retain(|path| seen.insert(path.clone()));
-        for path in files {
-            if !book.index_path_header_only(&path) {
-                let Ok(bytes) = std::fs::read(&path) else {
-                    continue;
-                };
-                book.index_file(&path, &bytes, None, false);
-            }
+        let mut base = BaseIndex::default();
+        for parsed in scan_files(&files).into_iter().flatten() {
+            base.insert(book.next_face, parsed.info, parsed.keys);
+            book.next_face += 1;
         }
+        book.base = Arc::new(base);
         book.generation = next_generation();
         book
     }
 
     pub fn clone_index(&self) -> Self {
-        let mut faces = BTreeMap::new();
-        for (&id, face) in &self.faces {
-            if !face.embedded {
-                faces.insert(id, face.clone());
-            }
-        }
-        let mut names: HashMap<String, Vec<FaceId>> = HashMap::new();
-        for (name, ids) in &self.names {
-            let kept: Vec<FaceId> = ids
-                .iter()
-                .copied()
-                .filter(|id| faces.contains_key(id))
-                .collect();
-            if !kept.is_empty() {
-                names.insert(name.clone(), kept);
-            }
-        }
-        let coverage = self
-            .coverage
-            .iter()
-            .filter(|(id, _)| faces.contains_key(id))
-            .map(|(&id, cov)| (id, cov.clone()))
-            .collect();
-        let generation = if faces.len() == self.faces.len() {
+        let generation = if self.document.faces.is_empty() {
             self.generation
         } else {
             next_generation()
         };
         Self {
             generation,
-            faces,
-            names,
+            base: Arc::clone(&self.base),
+            document: DocumentIndex::default(),
             files: HashMap::new(),
-            loaded: HashMap::new(),
-            coverage,
+            loaded: Vec::new(),
             next_face: self.next_face,
             hft: self.hft.clone(),
         }
@@ -259,7 +348,7 @@ impl FontBook {
             if let Some(names) = aliases.get(blob.id.as_str()) {
                 for id in &ids {
                     for name in names {
-                        let keys = self.names.entry(key(name)).or_default();
+                        let keys = self.document.names.entry(key(name)).or_default();
                         if !keys.contains(id) {
                             keys.push(*id);
                         }
@@ -274,12 +363,12 @@ impl FontBook {
         added
     }
 
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.generation
     }
 
     pub fn document_face_count(&self) -> usize {
-        self.faces.values().filter(|face| face.embedded).count()
+        self.document.faces.len()
     }
 
     pub fn clear_document(&mut self) {
@@ -287,23 +376,47 @@ impl FontBook {
     }
 
     fn detach_document(&mut self) {
-        let embedded: HashSet<FaceId> = self
-            .faces
-            .iter()
-            .filter(|(_, face)| face.embedded)
-            .map(|(id, _)| *id)
-            .collect();
-        if embedded.is_empty() {
+        if self.document.faces.is_empty() {
             return;
         }
         self.generation = next_generation();
-        self.faces.retain(|id, _| !embedded.contains(id));
-        for ids in self.names.values_mut() {
-            ids.retain(|id| !embedded.contains(id));
+        for &id in self.document.faces.keys() {
+            if let Some(slot) = self.loaded.get_mut(id) {
+                *slot = None;
+            }
         }
-        self.names.retain(|_, ids| !ids.is_empty());
-        self.loaded.retain(|id, _| !embedded.contains(id));
-        self.coverage.retain(|id, _| !embedded.contains(id));
+        self.document = DocumentIndex::default();
+    }
+
+    fn info(&self, id: FaceId) -> Option<&FaceInfo> {
+        match self.base.faces.get(id) {
+            Some(Some(info)) => Some(info),
+            _ => self.document.faces.get(&id),
+        }
+    }
+
+    fn all_faces(&self) -> impl Iterator<Item = (FaceId, &FaceInfo)> {
+        let base = self
+            .base
+            .faces
+            .iter()
+            .enumerate()
+            .filter_map(|(id, info)| Some((id, info.as_ref()?)));
+        base.chain(self.document.faces.iter().map(|(&id, info)| (id, info)))
+    }
+
+    fn insert(&mut self, parsed: Parsed) -> FaceId {
+        let id = self.next_face;
+        self.next_face += 1;
+        if parsed.info.embedded {
+            for name in parsed.keys {
+                self.document.names.entry(name).or_default().push(id);
+            }
+            self.document.faces.insert(id, parsed.info);
+        } else {
+            Arc::make_mut(&mut self.base).insert(id, parsed.info, parsed.keys);
+        }
+        id
     }
 
     fn index_file(
@@ -313,128 +426,32 @@ impl FontBook {
         memory: Option<&Bytes>,
         embedded: bool,
     ) -> Vec<FaceId> {
-        let mut added = Vec::new();
-        let Ok(file) = FileRef::new(bytes) else {
-            return added;
-        };
-        for (index, font) in file.fonts().enumerate() {
-            let Ok(font) = font else {
-                continue;
-            };
-            if let Some(id) = self.index_font(&font, path, index as u32, memory, embedded) {
-                added.push(id);
-            }
-        }
-        added
+        parse_file(path, bytes, memory, embedded)
+            .into_iter()
+            .map(|parsed| self.insert(parsed))
+            .collect()
     }
 
-    fn index_path_header_only(&mut self, path: &Path) -> bool {
-        let Ok(mut file) = File::open(path) else {
-            return true;
-        };
-        let Some(offsets) = read_face_offsets(&mut file) else {
-            return false;
-        };
-        const META_TAGS: [[u8; 4]; 8] = [
-            *b"OS/2", *b"STAT", *b"cmap", *b"fvar", *b"head", *b"hhea", *b"maxp", *b"name",
-        ];
-        let mut built = Vec::with_capacity(offsets.len());
-        for (index, offset) in offsets.into_iter().enumerate() {
-            let Some(mini) = read_minimal_sfnt(&mut file, offset, &META_TAGS) else {
-                return false;
-            };
-            built.push((index as u32, mini));
-        }
-        for (index, mini) in built {
-            let Ok(font) = FontRef::new(&mini) else {
-                continue;
-            };
-            self.index_font(&font, path, index, None, false);
-        }
-        true
-    }
-
-    fn index_font(
-        &mut self,
-        font: &FontRef<'_>,
-        path: &Path,
-        index: u32,
-        memory: Option<&Bytes>,
-        embedded: bool,
-    ) -> Option<FaceId> {
-        font.charmap().mappings().next()?;
-        font.head().ok()?;
-        let embedding = font.os2().map_or(Embedding::Unknown, |os2| {
-            Embedding::from_os2(os2.version(), os2.fs_type())
-        });
-        let name = font
-            .localized_strings(StringId::FAMILY_NAME)
-            .next()
-            .map(|name| name.to_string());
-        let korean_family = (!embedded && embedding.can_embed())
-            .then(|| {
-                font.localized_strings(StringId::FAMILY_NAME)
-                    .find(|name| {
-                        name.language()
-                            .is_some_and(|lang| lang == "ko" || lang.starts_with("ko-"))
-                    })
-                    .map(|name| name.to_string())
-            })
-            .flatten()
-            .filter(|name| !name.trim().is_empty());
-        let attributes = font.attributes();
-        let id = self.next_face;
-        self.next_face += 1;
-        self.faces.insert(
-            id,
-            FaceInfo {
-                path: path.to_path_buf(),
-                memory: memory.cloned(),
-                index,
-                weight: attributes.weight.value(),
-                italic: attributes.style != Style::Normal,
-                embedding,
-                name,
-                embedded,
-                korean_family,
-            },
-        );
-        let mut keys: Vec<String> = NAME_IDS
-            .iter()
-            .flat_map(|name_id| font.localized_strings(*name_id))
-            .map(|name| key(&name.to_string()))
-            .filter(|name| !name.is_empty())
-            .collect();
-        keys.sort();
-        keys.dedup();
-        for name in keys {
-            self.names.entry(name).or_default().push(id);
-        }
-        Some(id)
-    }
-
-    pub(crate) fn hft_latin(&mut self, name: &str, bold: bool, italic: bool) -> Option<usize> {
+    pub fn hft_latin(&mut self, name: &str, bold: bool, italic: bool) -> Option<usize> {
         self.hft.find(name, bold, italic)
     }
 
-    pub(crate) fn hft_advance(&self, id: usize, ch: char) -> Option<f32> {
+    pub fn hft_advance(&self, id: usize, ch: char) -> Option<f32> {
         self.hft.advance(id, ch)
     }
 
     pub fn face_count(&self) -> usize {
-        self.faces.len()
+        self.base.count + self.document.faces.len()
     }
 
     pub fn embeddable_faces(&self) -> impl Iterator<Item = FaceId> + '_ {
-        self.faces
-            .iter()
+        self.all_faces()
             .filter(|(_, face)| face.embedding.can_embed())
-            .map(|(id, _)| *id)
+            .map(|(id, _)| id)
     }
 
     pub fn any_face(&self) -> Option<FaceId> {
-        self.faces
-            .iter()
+        self.all_faces()
             .filter(|(_, face)| {
                 face.embedding.can_embed()
                     && !face
@@ -449,16 +466,16 @@ impl FontBook {
                     .then(a.italic.cmp(&b.italic))
                     .then(a_id.cmp(b_id))
             })
-            .map(|(id, _)| *id)
+            .map(|(id, _)| id)
             .or_else(|| self.embeddable_faces().next())
     }
 
     pub fn embedding(&self, id: FaceId) -> Option<Embedding> {
-        self.faces.get(&id).map(|face| face.embedding)
+        self.info(id).map(|face| face.embedding)
     }
 
     pub(crate) fn face_name(&self, id: FaceId) -> Option<&str> {
-        self.faces.get(&id)?.name.as_deref()
+        self.info(id)?.name.as_deref()
     }
 
     pub fn fallback(&self, id: FaceId, bold: bool) -> Option<(FaceId, bool)> {
@@ -472,16 +489,18 @@ impl FontBook {
     }
 
     pub fn file_name(&self, id: FaceId) -> Option<String> {
-        let info = self.faces.get(&id)?;
+        let info = self.info(id)?;
         let name = info.path.file_name()?.to_string_lossy();
         Some(format!("{name}#{}", info.index))
     }
 
     pub fn installed_families(&self) -> Vec<String> {
         let mut families: Vec<_> = self
+            .base
             .faces
-            .values()
-            .filter(|face| !face.embedded && face.embedding.can_embed())
+            .iter()
+            .flatten()
+            .filter(|face| face.embedding.can_embed())
             .filter_map(|face| {
                 let name = face.korean_family.as_ref().or(face.name.as_ref())?;
                 let name_key = key(name);
@@ -505,6 +524,16 @@ impl FontBook {
             .or_else(|| self.find_installed(name, bold))
     }
 
+    pub fn find_styled(
+        &self,
+        name: &str,
+        bold: bool,
+        italic: bool,
+    ) -> Option<(FaceId, bool, bool)> {
+        self.find_embedded_styled(name, bold, italic)
+            .or_else(|| self.find_installed_styled(name, bold, italic))
+    }
+
     pub(crate) fn find_embedded(&self, name: &str, bold: bool) -> Option<(FaceId, bool)> {
         self.pick(name, bold, true)
     }
@@ -513,104 +542,130 @@ impl FontBook {
         self.pick(name, bold, false)
     }
 
+    pub(crate) fn find_embedded_styled(
+        &self,
+        name: &str,
+        bold: bool,
+        italic: bool,
+    ) -> Option<(FaceId, bool, bool)> {
+        self.pick_styled(name, bold, italic, true)
+    }
+
+    pub(crate) fn find_installed_styled(
+        &self,
+        name: &str,
+        bold: bool,
+        italic: bool,
+    ) -> Option<(FaceId, bool, bool)> {
+        self.pick_styled(name, bold, italic, false)
+    }
+
     fn pick(&self, name: &str, bold: bool, embedded: bool) -> Option<(FaceId, bool)> {
-        let ids = self.names.get(&key(name))?;
+        self.pick_styled(name, bold, false, embedded)
+            .map(|(id, is_bold, _)| (id, is_bold))
+    }
+
+    fn pick_styled(
+        &self,
+        name: &str,
+        bold: bool,
+        italic: bool,
+        embedded: bool,
+    ) -> Option<(FaceId, bool, bool)> {
+        if embedded && self.document.faces.is_empty() {
+            return None;
+        }
+        self.pick_key(KeyBuf::new(name).as_str(), bold, italic, embedded)
+    }
+
+    pub(crate) fn pick_key(
+        &self,
+        key: &str,
+        bold: bool,
+        italic: bool,
+        embedded: bool,
+    ) -> Option<(FaceId, bool, bool)> {
+        let ids = if embedded {
+            self.document.names.get(key)?
+        } else {
+            self.base.names.get(key)?
+        };
         let target = if bold { 700.0 } else { 400.0 };
-        let id = *ids
+        let (id, face) = ids
             .iter()
-            .filter(|id| {
-                self.faces
-                    .get(*id)
-                    .is_some_and(|face| face.embedded == embedded && face.embedding.can_embed())
-            })
-            .min_by(|a, b| {
-                let da = (self.faces[*a].weight - target).abs();
-                let db = (self.faces[*b].weight - target).abs();
-                da.total_cmp(&db)
-                    .then_with(|| self.faces[*a].italic.cmp(&self.faces[*b].italic))
-                    .then(a.cmp(b))
+            .filter_map(|&id| Some((id, self.info(id)?)))
+            .filter(|(_, face)| face.embedding.can_embed())
+            .min_by(|(a_id, a), (b_id, b)| {
+                let da = (a.weight - target).abs();
+                let db = (b.weight - target).abs();
+                if italic {
+                    (!a.italic)
+                        .cmp(&(!b.italic))
+                        .then_with(|| da.total_cmp(&db))
+                        .then(a_id.cmp(b_id))
+                } else {
+                    da.total_cmp(&db)
+                        .then_with(|| a.italic.cmp(&b.italic))
+                        .then(a_id.cmp(b_id))
+                }
             })?;
-        Some((id, self.faces[&id].weight >= 600.0))
+        Some((id, face.weight >= 600.0, face.italic))
+    }
+
+    pub fn ascii_mean(&mut self, id: FaceId) -> Option<f32> {
+        self.load(id)?.ascii_mean()
+    }
+
+    fn is_loaded(&self, id: FaceId) -> bool {
+        self.loaded.get(id).is_some_and(Option::is_some)
     }
 
     fn load(&mut self, id: FaceId) -> Option<&mut Loaded> {
-        if !self.loaded.contains_key(&id) {
-            let info = self.faces.get(&id)?;
+        if !self.is_loaded(id) {
+            let info = self.info(id)?;
+            let index = info.index;
             let data = match info.memory.as_ref().or_else(|| self.files.get(&info.path)) {
                 Some(data) => data.clone(),
                 None => {
-                    let data: Bytes = Arc::new(std::fs::read(&info.path).ok()?);
-                    self.files.insert(info.path.clone(), data.clone());
+                    let path = info.path.clone();
+                    let data: Bytes = Arc::new(std::fs::read(&path).ok()?);
+                    self.files.insert(path, data.clone());
                     data
                 }
             };
-            let font = FontRef::from_index((*data).as_ref(), info.index).ok()?;
-            let metrics = font.metrics(Size::unscaled(), LocationRef::default());
-            let upem = f32::from(metrics.units_per_em.max(1));
-            let metrics = FaceMetrics {
-                ascent: metrics.ascent / upem,
-                descent: -metrics.descent / upem,
-                x_height: metrics.x_height.map_or(0.5, |height| height / upem),
-            };
-            let pdf = krilla::text::Font::new(data.clone().into(), info.index);
-            self.loaded.insert(
-                id,
-                Loaded {
-                    data,
-                    pdf,
-                    metrics,
-                    glyphs: HashMap::new(),
-                    inks: HashMap::new(),
-                },
-            );
+            let loaded = Box::new(Loaded::new(data, index)?);
+            if self.loaded.len() <= id {
+                self.loaded.resize_with(id + 1, || None);
+            }
+            self.loaded[id] = Some(loaded);
         }
-        self.loaded.get_mut(&id)
+        self.loaded.get_mut(id)?.as_deref_mut()
     }
 
     pub fn covers(&mut self, id: FaceId, character: char) -> bool {
-        if self.loaded.contains_key(&id) {
+        if self.is_loaded(id) {
             return self.glyph(id, character).is_some();
         }
-        if let Some(coverage) = self.coverage.get(&id) {
-            return coverage.contains(character);
-        }
-        let Some(info) = self.faces.get(&id) else {
+        let Some(info) = self.info(id) else {
             return false;
         };
-        let coverage = match info.memory.as_ref().or_else(|| self.files.get(&info.path)) {
-            Some(data) => Coverage::of((**data).as_ref(), info.index),
-            None => Coverage::from_path(&info.path, info.index).or_else(|| {
-                std::fs::read(&info.path)
-                    .ok()
-                    .and_then(|data| Coverage::of(&data, info.index))
-            }),
-        }
-        .unwrap_or_default();
-        let hit = coverage.contains(character);
-        self.coverage.insert(id, coverage);
-        hit
+        info.coverage
+            .get_or_init(|| {
+                match info.memory.as_ref().or_else(|| self.files.get(&info.path)) {
+                    Some(data) => Coverage::of((**data).as_ref(), info.index),
+                    None => Coverage::from_path(&info.path, info.index).or_else(|| {
+                        std::fs::read(&info.path)
+                            .ok()
+                            .and_then(|data| Coverage::of(&data, info.index))
+                    }),
+                }
+                .unwrap_or_default()
+            })
+            .contains(character)
     }
 
     pub fn glyph(&mut self, id: FaceId, character: char) -> Option<GlyphInfo> {
-        let index = self.faces.get(&id)?.index;
-        let loaded = self.load(id)?;
-        if let Some(hit) = loaded.glyphs.get(&character) {
-            return *hit;
-        }
-        let font = FontRef::from_index((*loaded.data).as_ref(), index).ok()?;
-        let hit = font.charmap().map(character).and_then(|glyph| {
-            let metrics = font.metrics(Size::unscaled(), LocationRef::default());
-            let upem = f32::from(metrics.units_per_em.max(1));
-            let advance = font
-                .glyph_metrics(Size::unscaled(), LocationRef::default())
-                .advance_width(glyph)?;
-            Some(GlyphInfo {
-                glyph: glyph.to_u32(),
-                advance: advance / upem,
-            })
-        });
-        loaded.glyphs.insert(character, hit);
-        hit
+        self.load(id)?.glyph(character)
     }
 
     pub fn metrics(&mut self, id: FaceId) -> FaceMetrics {
@@ -625,31 +680,162 @@ impl FontBook {
     }
 
     pub fn ink(&mut self, id: FaceId, text: &str) -> Ink {
-        let Some(index) = self.faces.get(&id).map(|face| face.index) else {
-            return Ink::default();
-        };
         let Some(loaded) = self.load(id) else {
             return Ink::default();
         };
         if let Some(hit) = loaded.inks.get(text) {
             return *hit;
         }
-        let ink = ink_of((*loaded.data).as_ref(), index, text);
+        let ink = ink_of((*loaded.data).as_ref(), loaded.index, text);
         loaded.inks.insert(text.to_string(), ink);
         ink
     }
 
     pub fn pdf_font(&mut self, id: FaceId) -> Option<krilla::text::Font> {
-        if !self.faces.get(&id)?.embedding.can_embed() {
+        if !self.info(id)?.embedding.can_embed() {
             return None;
         }
-        self.load(id)?.pdf.clone()
+        let loaded = self.load(id)?;
+        loaded
+            .pdf
+            .get_or_init(|| krilla::text::Font::new(loaded.data.clone().into(), loaded.index))
+            .clone()
     }
 
     pub fn display_font(&mut self, id: FaceId) -> Option<(Bytes, u32)> {
-        let index = self.faces.get(&id)?.index;
-        Some((self.load(id)?.data.clone(), index))
+        let loaded = self.load(id)?;
+        Some((loaded.data.clone(), loaded.index))
     }
+}
+
+fn parse_face(
+    font: &FontRef<'_>,
+    path: &Path,
+    index: u32,
+    memory: Option<&Bytes>,
+    embedded: bool,
+) -> Option<Parsed> {
+    font.charmap().mappings().next()?;
+    font.head().ok()?;
+    let embedding = font.os2().map_or(Embedding::Unknown, |os2| {
+        Embedding::from_os2(os2.version(), os2.fs_type())
+    });
+    let name = font
+        .localized_strings(StringId::FAMILY_NAME)
+        .next()
+        .map(|name| name.to_string());
+    let korean_family = (!embedded && embedding.can_embed())
+        .then(|| {
+            font.localized_strings(StringId::FAMILY_NAME)
+                .find(|name| {
+                    name.language()
+                        .is_some_and(|lang| lang == "ko" || lang.starts_with("ko-"))
+                })
+                .map(|name| name.to_string())
+        })
+        .flatten()
+        .filter(|name| !name.trim().is_empty());
+    let attributes = font.attributes();
+    let mut keys: Vec<String> = NAME_IDS
+        .iter()
+        .flat_map(|name_id| font.localized_strings(*name_id))
+        .map(|name| key(&name.to_string()))
+        .filter(|name| !name.is_empty())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    let info = FaceInfo {
+        path: path.to_path_buf(),
+        memory: memory.cloned(),
+        index,
+        weight: attributes.weight.value(),
+        italic: attributes.style != Style::Normal,
+        embedding,
+        name,
+        embedded,
+        korean_family,
+        coverage: OnceLock::new(),
+    };
+    Some(Parsed { info, keys })
+}
+
+fn parse_file(path: &Path, bytes: &[u8], memory: Option<&Bytes>, embedded: bool) -> Vec<Parsed> {
+    let Ok(file) = FileRef::new(bytes) else {
+        return Vec::new();
+    };
+    file.fonts()
+        .enumerate()
+        .filter_map(|(index, font)| parse_face(&font.ok()?, path, index as u32, memory, embedded))
+        .collect()
+}
+
+fn parse_headers(path: &Path) -> Option<Vec<Parsed>> {
+    const META_TAGS: [[u8; 4]; 5] = [*b"OS/2", *b"cmap", *b"head", *b"maxp", *b"name"];
+    let Ok(mut file) = File::open(path) else {
+        return Some(Vec::new());
+    };
+    let offsets = read_face_offsets(&mut file)?;
+    let mut tables = TableCache::default();
+    let mut built = Vec::with_capacity(offsets.len());
+    for offset in offsets {
+        built.push(read_minimal_sfnt(
+            &mut file,
+            offset,
+            &META_TAGS,
+            &mut tables,
+        )?);
+    }
+    Some(
+        built
+            .iter()
+            .enumerate()
+            .filter_map(|(index, mini)| {
+                let font = FontRef::new(mini).ok()?;
+                parse_face(&font, path, index as u32, None, false)
+            })
+            .collect(),
+    )
+}
+
+fn scan_file(path: &Path) -> Vec<Parsed> {
+    parse_headers(path).unwrap_or_else(|| {
+        std::fs::read(path).map_or_else(
+            |_| Vec::new(),
+            |bytes| parse_file(path, &bytes, None, false),
+        )
+    })
+}
+
+const PARALLEL_SCAN_FILES: usize = 8;
+
+fn scan_files(files: &[PathBuf]) -> Vec<Vec<Parsed>> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(files.len());
+    if files.len() < PARALLEL_SCAN_FILES || workers < 2 {
+        return files.iter().map(|path| scan_file(path)).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let slots: Vec<OnceLock<Vec<Parsed>>> = files.iter().map(|_| OnceLock::new()).collect();
+    let work = || {
+        loop {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(path) = files.get(at) else {
+                break;
+            };
+            let _ = slots[at].set(scan_file(path));
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+        }
+        work();
+    });
+    slots
+        .into_iter()
+        .map(|slot| slot.into_inner().unwrap_or_default())
+        .collect()
 }
 
 #[derive(Default, Clone)]
@@ -661,21 +847,34 @@ impl Coverage {
         let offsets = read_face_offsets(&mut file)?;
         let &offset = offsets.get(index as usize)?;
         const CMAP_TAGS: [[u8; 4]; 3] = [*b"cmap", *b"head", *b"maxp"];
-        let mini = read_minimal_sfnt(&mut file, offset, &CMAP_TAGS)?;
+        let mini = read_minimal_sfnt(&mut file, offset, &CMAP_TAGS, &mut TableCache::default())?;
         Self::of(&mini, 0)
     }
 
     fn of(data: &[u8], index: u32) -> Option<Self> {
         let font = FontRef::from_index(data, index).ok()?;
-        let mut codepoints: Vec<u32> = font.charmap().mappings().map(|(cp, _)| cp).collect();
-        codepoints.sort_unstable();
-        codepoints.dedup();
         let mut ranges: Vec<(u32, u32)> = Vec::new();
-        for codepoint in codepoints {
+        let mut ordered = true;
+        for (codepoint, _) in font.charmap().mappings() {
             match ranges.last_mut() {
-                Some((_, end)) if codepoint == *end + 1 => *end = codepoint,
-                _ => ranges.push((codepoint, codepoint)),
+                Some((start, end)) if codepoint >= *start && codepoint <= end.saturating_add(1) => {
+                    *end = (*end).max(codepoint);
+                }
+                last => {
+                    ordered &= last.is_none_or(|(_, end)| codepoint > *end);
+                    ranges.push((codepoint, codepoint));
+                }
             }
+        }
+        if !ordered {
+            ranges.sort_unstable();
+            ranges.dedup_by(|next, kept| {
+                let joins = next.0 <= kept.1.saturating_add(1);
+                if joins {
+                    kept.1 = kept.1.max(next.1);
+                }
+                joins
+            });
         }
         ranges.shrink_to_fit();
         Some(Self(ranges))
@@ -892,6 +1091,8 @@ const MAX_TTC_FACES: usize = 256;
 const MAX_SFNT_TABLES: usize = 256;
 const MAX_META_BYTES: usize = 4 * 1024 * 1024;
 
+type TableCache = FxHashMap<(u32, u32), Vec<u8>>;
+
 fn read_face_offsets(file: &mut File) -> Option<Vec<u64>> {
     let mut head = [0u8; 12];
     file.seek(SeekFrom::Start(0)).ok()?;
@@ -921,6 +1122,7 @@ fn read_minimal_sfnt(
     file: &mut File,
     face_offset: u64,
     wanted_tags: &[[u8; 4]],
+    tables: &mut TableCache,
 ) -> Option<Vec<u8>> {
     let mut sfnt_head = [0u8; 12];
     file.seek(SeekFrom::Start(face_offset)).ok()?;
@@ -932,7 +1134,7 @@ fn read_minimal_sfnt(
     let mut records_buf = vec![0u8; num_tables * 16];
     file.read_exact(&mut records_buf).ok()?;
 
-    struct Entry {
+    struct Record {
         tag: [u8; 4],
         checksum: u32,
         offset: u32,
@@ -954,7 +1156,7 @@ fn read_minimal_sfnt(
         if total_payload > MAX_META_BYTES {
             return None;
         }
-        selected.push(Entry {
+        selected.push(Record {
             tag,
             checksum,
             offset,
@@ -965,11 +1167,17 @@ fn read_minimal_sfnt(
         return None;
     }
     selected.sort_by_key(|entry| entry.offset);
-    let mut payloads: Vec<([u8; 4], u32, Vec<u8>)> = Vec::with_capacity(selected.len());
+    for entry in &selected {
+        if let Entry::Vacant(slot) = tables.entry((entry.offset, entry.length)) {
+            file.seek(SeekFrom::Start(u64::from(entry.offset))).ok()?;
+            let mut data = vec![0u8; entry.length as usize];
+            file.read_exact(&mut data).ok()?;
+            slot.insert(data);
+        }
+    }
+    let mut payloads: Vec<([u8; 4], u32, &[u8])> = Vec::with_capacity(selected.len());
     for entry in selected {
-        file.seek(SeekFrom::Start(u64::from(entry.offset))).ok()?;
-        let mut data = vec![0u8; entry.length as usize];
-        file.read_exact(&mut data).ok()?;
+        let data = tables.get(&(entry.offset, entry.length))?;
         payloads.push((entry.tag, entry.checksum, data));
     }
     payloads.sort_by_key(|(tag, _, _)| *tag);
@@ -1002,7 +1210,7 @@ fn read_minimal_sfnt(
     }
     for (_, _, data) in payloads {
         let pad = (4 - (data.len() & 3)) & 3;
-        out.extend_from_slice(&data);
+        out.extend_from_slice(data);
         out.resize(out.len() + pad, 0);
     }
     Some(out)
@@ -1010,10 +1218,11 @@ fn read_minimal_sfnt(
 
 #[cfg(test)]
 mod tests {
-    use super::{EMBEDDED_ROOT, Embedding, FaceInfo, FontBook, key};
+    use super::{EMBEDDED_ROOT, Embedding, FaceInfo, FontBook, Parsed, key};
     use crate::subst::Rules;
     use hwp_model::{Blob, BlobKind, Document, FontFace};
     use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
 
     #[test]
     fn coverage_answers_without_loading_the_face() {
@@ -1046,7 +1255,13 @@ mod tests {
             name: Some(path.to_string()),
             embedded,
             korean_family: None,
+            coverage: OnceLock::new(),
         }
+    }
+
+    fn add(book: &mut FontBook, info: FaceInfo, name: &str) {
+        let keys = vec![key(name)];
+        book.insert(Parsed { info, keys });
     }
 
     fn sfnt_record(bytes: &[u8], tag: &[u8; 4]) -> usize {
@@ -1133,11 +1348,16 @@ mod tests {
     #[test]
     fn embedded_faces_win_across_all_candidate_names() {
         let mut book = FontBook::default();
-        book.faces.insert(0, face("installed.ttf", 400.0, false));
-        book.names.insert(key("Installed Face"), vec![0]);
-        book.faces.insert(1, face("embedded.ttf", 400.0, true));
-        book.names.insert(key("Embedded Face"), vec![1]);
-        book.next_face = 2;
+        add(
+            &mut book,
+            face("installed.ttf", 400.0, false),
+            "Installed Face",
+        );
+        add(
+            &mut book,
+            face("embedded.ttf", 400.0, true),
+            "Embedded Face",
+        );
 
         let mut face = FontFace::new("Installed Face");
         face.default_name = Some("Embedded Face".to_string());
@@ -1150,11 +1370,8 @@ mod tests {
     #[test]
     fn installed_candidate_beats_an_embedded_fallback_name() {
         let mut book = FontBook::default();
-        book.faces.insert(0, face("installed.ttf", 400.0, false));
-        book.names.insert(key("함초롬바탕"), vec![0]);
-        book.faces.insert(1, face("embedded.ttf", 400.0, true));
-        book.names.insert(key("바탕"), vec![1]);
-        book.next_face = 2;
+        add(&mut book, face("installed.ttf", 400.0, false), "함초롬바탕");
+        add(&mut book, face("embedded.ttf", 400.0, true), "바탕");
 
         let resolved = Rules::builtin()
             .resolve(&book, &FontFace::new("함초롬바탕"), "hangul", false)
@@ -1183,9 +1400,8 @@ mod tests {
         let mut book = FontBook::default();
         assert_eq!(book.attach_document(&document), 1);
         assert!(
-            book.faces
-                .values()
-                .all(|face| face.path.starts_with(Path::new(EMBEDDED_ROOT)))
+            book.all_faces()
+                .all(|(_, face)| face.path.starts_with(Path::new(EMBEDDED_ROOT)))
         );
         let id = book.any_face().unwrap();
         book.trim_loaded();

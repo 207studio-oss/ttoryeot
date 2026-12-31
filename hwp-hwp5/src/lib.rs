@@ -18,7 +18,7 @@ mod summary;
 pub mod table;
 pub mod tags;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -26,6 +26,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use cfb::CompoundFile;
+use flate2::{Decompress, FlushDecompress, Status};
 
 use hwp_model::info::DocumentInfo;
 use hwp_model::model::{Blob, BlobKind, Document, Section};
@@ -84,7 +85,8 @@ impl StreamSet {
         let Ok(mut stream) = file.open_stream(format!("/{name}")) else {
             return Ok(None);
         };
-        let mut data = Vec::new();
+        let capacity = expected.min(self.read_budget.remaining.get());
+        let mut data = Vec::with_capacity(usize::try_from(capacity).unwrap_or(0));
         let read_failed = stream.read_to_end(&mut data).is_err();
         if !self.read_budget.charge(data.len()) {
             return Err(Fatal::CorruptDocument(
@@ -119,12 +121,11 @@ impl StreamSet {
     }
 
     fn compact_trailer_mismatch(&self, raw: &[u8], inflated: &Inflated) -> Option<&'static str> {
-        if !self.cipher.as_ref().is_some_and(|cipher| cipher.uses_des())
-            || inflated.outcome == (InflateOutcome::Failed { after: 0 })
-        {
+        let block = self.cipher.as_ref()?.block_size();
+        if inflated.outcome == (InflateOutcome::Failed { after: 0 }) {
             return None;
         }
-        match password::validate_compact_trailer(raw, inflated.consumed, &inflated.data) {
+        match password::validate_compact_trailer(raw, inflated.consumed, &inflated.data, block) {
             password::CompactTrailer::Mismatch(reason) => Some(reason),
             _ => None,
         }
@@ -157,23 +158,21 @@ pub fn parse(bytes: &[u8], options: &ParseOptions) -> Result<Parsed, Fatal> {
     let mut file = container::open(bytes)?;
     let mut streams = collect_streams(&file, bytes.len());
     let header = FileHeader::read(&mut file, &streams)?;
+    let mut password_retry_aes: Option<&str> = None;
     if header.needs_password()? {
-        if let Some(version) = header.encrypt_version {
-            if !password::supported_version(version) {
-                return Err(Fatal::UnsupportedEncryption(format!(
-                    "HWP5 EncryptVersion {version} is not supported (supported: 0 DES, 4 AES)"
-                )));
-            }
+        let version = header.encrypt_version.unwrap_or(0);
+        if !password::supported_version(version) {
+            return Err(Fatal::UnsupportedEncryption(format!(
+                "HWP5 EncryptVersion {version} is not supported (supported: 0/2 DES, 4 AES)"
+            )));
         }
         let supplied = options
             .password
             .as_deref()
             .ok_or(Fatal::PasswordProtected)?;
-        let version = header.encrypt_version.ok_or_else(|| {
-            Fatal::UnsupportedEncryption(
-                "HWP5 FileHeader is shorter than 48 bytes; EncryptVersion is missing".to_string(),
-            )
-        })?;
+        if version == 0 {
+            password_retry_aes = Some(supplied);
+        }
         streams.cipher = Some(
             password::PasswordCipher::new(supplied, version)
                 .expect("supported version constructs a cipher"),
@@ -201,12 +200,30 @@ pub fn parse(bytes: &[u8], options: &ParseOptions) -> Result<Parsed, Fatal> {
     }
 
     warn_section_gaps(&section_streams, section_prefix, &mut warnings);
+    let warnings_before_doc_info = warnings.len();
     let doc_info = read_doc_info(&mut file, &streams, compressed, &mut warnings)?;
-    let records = doc_info.records();
-    if streams.cipher.is_some()
-        && (records.first().map(|record| record.tag) != Some(T_DOCUMENT_PROPERTIES)
-            || !records.iter().any(|record| record.tag == T_ID_MAPPINGS))
-    {
+    let mut records = doc_info.records(&streams.record_budget, &mut warnings);
+    let valid_doc_info = |records: &[Record<&[u8]>]| {
+        records.first().map(|record| record.tag) == Some(T_DOCUMENT_PROPERTIES)
+            && record::roots(records).any(|record| record.tag == T_ID_MAPPINGS)
+    };
+    let retried;
+    if streams.cipher.is_some() && !valid_doc_info(&records) {
+        if let Some(supplied) = password_retry_aes {
+            let mut retry_warnings = Vec::new();
+            streams.cipher = Some(password::PasswordCipher::aes(supplied));
+            if let Ok(info) = read_doc_info(&mut file, &streams, compressed, &mut retry_warnings) {
+                retried = info;
+                let candidate = retried.records(&streams.record_budget, &mut retry_warnings);
+                if valid_doc_info(&candidate) {
+                    warnings.truncate(warnings_before_doc_info);
+                    warnings.extend(retry_warnings);
+                    records = candidate;
+                }
+            }
+        }
+    }
+    if streams.cipher.is_some() && !valid_doc_info(&records) {
         if matches!(doc_info, DocInfo::CipherTruncated) {
             return Err(Fatal::CorruptDocument(
                 "DocInfo is not a whole DES block; the document is truncated".to_string(),
@@ -214,14 +231,15 @@ pub fn parse(bytes: &[u8], options: &ParseOptions) -> Result<Parsed, Fatal> {
         }
         return Err(Fatal::WrongPassword);
     }
-    check_document_properties(records, section_streams.len(), &mut warnings);
+    check_document_properties(&records, section_streams.len(), &mut warnings);
 
     let mut document = Document {
         wchar_positions: true,
         ..Document::default()
     };
     let version = header.version;
-    let bin_data = docinfo::parse_doc_info(records, version, &mut document, &mut warnings);
+    let bin_data =
+        docinfo::parse_flat_doc_info(records.iter(), version, &mut document, &mut warnings);
     load_bin_data(
         &mut file,
         &streams,
@@ -305,7 +323,7 @@ pub fn parse(bytes: &[u8], options: &ParseOptions) -> Result<Parsed, Fatal> {
                 section,
                 &mut warnings,
             );
-            let value = para::parse_paragraph(paragraph, &mut context);
+            let value = para::parse_paragraph_record(paragraph, &mut context);
             context.section.paragraphs.push(value);
         }
         sections.push(parsed);
@@ -409,15 +427,16 @@ fn warn_section_gaps(sections: &[(u32, String)], prefix: &str, warnings: &mut Ve
 }
 
 enum DocInfo {
-    Records(Vec<Record>),
+    Data(Vec<u8>),
+    Missing,
     CipherTruncated,
 }
 
 impl DocInfo {
-    fn records(&self) -> &[Record] {
+    fn records(&self, budget: &Cell<usize>, warnings: &mut Vec<Warning>) -> Vec<Record<&[u8]>> {
         match self {
-            Self::Records(records) => records,
-            Self::CipherTruncated => &[],
+            Self::Data(data) => record::parse_flat(data, None, budget, warnings),
+            Self::Missing | Self::CipherTruncated => Vec::new(),
         }
     }
 }
@@ -434,7 +453,7 @@ fn read_doc_info<R: Read + std::io::Seek>(
             None,
             "DocInfo is unreadable",
         ));
-        return Ok(DocInfo::Records(Vec::new()));
+        return Ok(DocInfo::Missing);
     };
     if stream.size_mismatch {
         warnings.push(Warning::new(
@@ -471,12 +490,7 @@ fn read_doc_info<R: Read + std::io::Seek>(
     if streams.cipher.is_some() {
         data = normalize_protected_doc_info(data);
     }
-    Ok(DocInfo::Records(record::parse_within(
-        &data,
-        None,
-        &streams.record_budget,
-        warnings,
-    )))
+    Ok(DocInfo::Data(data))
 }
 
 fn normalize_protected_doc_info(data: Vec<u8>) -> Vec<u8> {
@@ -501,12 +515,11 @@ fn normalize_protected_doc_info(data: Vec<u8>) -> Vec<u8> {
 }
 
 fn check_document_properties(
-    records: &[Record],
+    records: &[Record<&[u8]>],
     section_count: usize,
     warnings: &mut Vec<Warning>,
 ) {
-    let properties: Vec<&Record> = records
-        .iter()
+    let properties: Vec<_> = record::roots(records)
         .filter(|record| record.tag == T_DOCUMENT_PROPERTIES)
         .collect();
     if properties.len() > 1 {
@@ -522,7 +535,7 @@ fn check_document_properties(
     if properties.data.len() < 2 {
         return;
     }
-    let declared = usize::from(BinReader::new(&properties.data).u16());
+    let declared = usize::from(BinReader::new(properties.data).u16());
     if declared != section_count {
         warnings.push(Warning::new(
             WarningKind::CountMismatch,
@@ -634,6 +647,8 @@ fn decode_bin_stream(
     } else {
         raw
     };
+    let mut data = data;
+    data.shrink_to_fit();
     ControlFlow::Continue(Some(if hwp_model::model::is_font_file(name) {
         (BlobKind::Font, Arc::new(data))
     } else {
@@ -644,6 +659,7 @@ fn decode_bin_stream(
     }))
 }
 
+const INFLATE_CHUNK: usize = 32 * 1024;
 const MAX_INFLATE: u64 = 512 * 1024 * 1024;
 const MAX_TOTAL_INFLATE: u64 = 1024 * 1024 * 1024;
 
@@ -686,12 +702,14 @@ fn warn_inflate(
 
 struct ByteBudget {
     remaining: Cell<u64>,
+    inflater: RefCell<Option<Decompress>>,
 }
 
 impl ByteBudget {
     fn new(limit: u64) -> Self {
         Self {
             remaining: Cell::new(limit),
+            inflater: RefCell::new(None),
         }
     }
 
@@ -704,7 +722,9 @@ impl ByteBudget {
     }
 
     fn inflate(&self, raw: &[u8]) -> Inflated {
-        let inflated = inflate_raw_limit(raw, self.remaining.get().min(MAX_INFLATE));
+        let mut inflater = self.inflater.borrow_mut();
+        let inflater = inflater.get_or_insert_with(|| Decompress::new(false));
+        let inflated = inflate_with(inflater, raw, self.remaining.get().min(MAX_INFLATE));
         self.remaining.set(
             self.remaining
                 .get()
@@ -714,11 +734,56 @@ impl ByteBudget {
     }
 }
 
+#[cfg(test)]
 fn inflate_raw_limit(raw: &[u8], limit: u64) -> Inflated {
+    inflate_with(&mut Decompress::new(false), raw, limit)
+}
+
+fn inflate_with(inflater: &mut Decompress, raw: &[u8], limit: u64) -> Inflated {
+    inflater.reset(false);
+    let max = usize::try_from(limit.saturating_add(1)).unwrap_or(usize::MAX);
+    let mut data = Vec::new();
+    let failed = loop {
+        if data.len() == data.capacity() {
+            let room = max - data.len().min(max);
+            if room == 0 {
+                break false;
+            }
+            data.reserve_exact(data.capacity().max(INFLATE_CHUNK).min(room));
+        }
+        let consumed = inflater.total_in() as usize;
+        let produced = data.len();
+        let input = &raw[consumed..];
+        let flush = if input.is_empty() {
+            FlushDecompress::Finish
+        } else {
+            FlushDecompress::None
+        };
+        match inflater.decompress_vec(input, &mut data, flush) {
+            Ok(Status::StreamEnd) => break false,
+            Ok(Status::Ok | Status::BufError) => {
+                if input.is_empty() && data.len() == produced {
+                    break true;
+                }
+                if inflater.total_in() as usize == consumed && data.len() == produced {
+                    return inflate_corrupt(raw, limit);
+                }
+            }
+            Err(_) => return inflate_corrupt(raw, limit),
+        }
+    };
+    finish_inflate(data, inflater.total_in() as usize, failed, limit)
+}
+
+fn inflate_corrupt(raw: &[u8], limit: u64) -> Inflated {
     let mut decoder = flate2::read::DeflateDecoder::new(raw).take(limit.saturating_add(1));
     let mut data = Vec::new();
     let failed = decoder.read_to_end(&mut data).is_err();
     let consumed = decoder.get_ref().total_in() as usize;
+    finish_inflate(data, consumed, failed, limit)
+}
+
+fn finish_inflate(mut data: Vec<u8>, consumed: usize, failed: bool, limit: u64) -> Inflated {
     let outcome = if data.len() as u64 > limit {
         data.truncate(limit as usize);
         InflateOutcome::LimitReached

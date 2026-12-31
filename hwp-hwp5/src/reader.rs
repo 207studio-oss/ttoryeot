@@ -37,8 +37,20 @@ impl<'a> BinReader<'a> {
         self.u8() as i8
     }
 
+    fn array<const N: usize>(&mut self) -> [u8; N] {
+        if let Some(chunk) = self
+            .data
+            .get(self.position..)
+            .and_then(|rest| rest.first_chunk::<N>())
+        {
+            self.position += N;
+            return *chunk;
+        }
+        std::array::from_fn(|_| self.u8())
+    }
+
     pub fn u16(&mut self) -> u16 {
-        u16::from_le_bytes([self.u8(), self.u8()])
+        u16::from_le_bytes(self.array())
     }
 
     pub fn i16(&mut self) -> i16 {
@@ -46,7 +58,7 @@ impl<'a> BinReader<'a> {
     }
 
     pub fn u32(&mut self) -> u32 {
-        u32::from_le_bytes([self.u8(), self.u8(), self.u8(), self.u8()])
+        u32::from_le_bytes(self.array())
     }
 
     pub fn i32(&mut self) -> i32 {
@@ -54,9 +66,7 @@ impl<'a> BinReader<'a> {
     }
 
     pub fn f64(&mut self) -> f64 {
-        let low = u64::from(self.u32());
-        let high = u64::from(self.u32());
-        f64::from_bits(low | (high << 32))
+        f64::from_le_bytes(self.array())
     }
 
     pub fn skip(&mut self, count: usize) {
@@ -81,14 +91,20 @@ impl<'a> BinReader<'a> {
             self.skip(self.remaining());
             return String::new();
         }
-        let units: Vec<u16> = self
+        let units = self
             .bytes(size)
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .collect();
-        String::from_utf16(&units).unwrap_or_default()
+            .map(|pair| u16::from_le_bytes(*pair));
+        let mut text = String::with_capacity(chars);
+        for unit in char::decode_utf16(units) {
+            let Ok(character) = unit else {
+                return String::new();
+            };
+            text.push(character);
+        }
+        text
     }
 
     pub fn hwp_string(&mut self) -> String {

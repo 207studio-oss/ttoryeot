@@ -1,7 +1,9 @@
 #[path = "support/mod.rs"]
 mod support;
 
-use hwp_core::hwpx::edit::{fill_empty_paragraph, find_text, replace_text, EditError, Editor};
+use hwp_core::hwpx::edit::{
+    fill_empty_paragraph, find_text, replace_text, Check, EditError, Editor, TextIndex,
+};
 use hwp_core::hwpx::zip::MiniZip;
 use hwp_core::model::RunItem;
 use hwp_core::{parse, ParagraphOrigin, ParseOptions};
@@ -667,6 +669,46 @@ fn fills_an_empty_paragraph_found_by_its_origin() {
         Err(EditError::NotFound)
     );
     assert_eq!(fill_empty_paragraph(&bytes, 0, 1, "").unwrap(), bytes);
+}
+
+#[test]
+fn fills_only_the_selected_self_closing_hwpx_paragraph() {
+    let before =
+        section(r#"<hp:p id="1"/><hp:p id="2" paraPrIDRef="7" styleIDRef="3" /><hp:p id="3"/>"#);
+    let bytes = package(&before);
+    let edited = fill_empty_paragraph(&bytes, 0, 1, "새 글 & <값>\n둘째").unwrap();
+    let expected = before.replace(
+        r#"styleIDRef="3" />"#,
+        r#"styleIDRef="3"><hp:run charPrIDRef="0"><hp:t>새 글 &amp; &lt;값&gt;<hp:lineBreak/>둘째</hp:t></hp:run></hp:p>"#,
+    );
+    assert_eq!(read(&edited, "Contents/section0.xml"), expected);
+    assert_container_is_consistent(&edited);
+}
+
+#[test]
+fn previews_and_saves_a_self_closing_hml_paragraph() {
+    let xml = r#"<HWPML><BODY><SECTION><P/><P ParaShape="7"/></SECTION></BODY></HWPML>"#;
+    let origin = ParagraphOrigin {
+        section: 0,
+        ordinal: 1,
+    };
+    let index = TextIndex::open_native(xml.as_bytes()).unwrap();
+    let preview = index
+        .preview_empty(origin, "한글")
+        .unwrap()
+        .paragraph()
+        .unwrap();
+    let edited = Editor::open_native(xml.as_bytes())
+        .unwrap()
+        .fill_empty_paragraph(0, 1, "한글", Check::Full)
+        .unwrap();
+    let parsed = parse(&edited, &ParseOptions::default()).unwrap();
+    let paragraphs = &parsed.document.sections[0].paragraphs;
+    assert!(paragraphs[0].runs.is_empty());
+    assert_eq!(paragraphs[1], preview);
+    assert_eq!(preview.origin, Some(origin));
+    assert_eq!(preview.para_pr_id, 7);
+    assert_eq!(preview.runs[0].items, [RunItem::Text("한글".into())]);
 }
 
 #[test]

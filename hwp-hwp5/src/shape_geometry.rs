@@ -4,9 +4,9 @@ use super::super::tags::{
 };
 use super::ShapeComponent;
 use hwp_model::model::{Arc, Connector, ConnectorPoint, HwpUnit, Point, Shape};
-pub(crate) fn apply_geometry(
+pub(crate) fn apply_geometry<D: AsRef<[u8]>>(
     shape: &mut Shape,
-    component_record: &Record,
+    component_record: &Record<D>,
     component: &ShapeComponent,
     origin: Point,
 ) {
@@ -19,6 +19,7 @@ pub(crate) fn apply_geometry(
     shape.arrow_end = component.arrow_end.clone();
     shape.gradient = component.gradient.clone();
     shape.image_fill = component.image_fill.clone();
+    shape.rotation = component.rotation;
     let local = |x: i32, y: i32| {
         let point = component.matrix.apply([f64::from(x), f64::from(y)]);
         [point[0] - origin[0], point[1] - origin[1]]
@@ -35,7 +36,7 @@ pub(crate) fn apply_geometry(
         let x2 = reader.i32();
         let y2 = reader.i32();
         shape.points = vec![local(x1, y1), local(x2, y2)];
-        if component_record.data.starts_with(b"loc$") {
+        if component_record.data.as_ref().starts_with(b"loc$") {
             let mut connector = Connector {
                 kind: if reader.remaining() >= 4 {
                     Connector::kind_from_code(reader.u32())
@@ -73,7 +74,7 @@ pub(crate) fn apply_geometry(
         };
         let mut reader = polygon.reader();
         let count = reader.i32();
-        let available = polygon.data.len().saturating_sub(4) / 8;
+        let available = polygon.data.as_ref().len().saturating_sub(4) / 8;
         let count = if count <= 0 {
             0
         } else {
@@ -103,7 +104,7 @@ pub(crate) fn apply_geometry(
         .find(|child| child.tag == T_SC_ARC)
     {
         shape.kind = "arc".to_string();
-        if arc.data.len() >= 25 {
+        if arc.data.as_ref().len() >= 25 {
             let mut reader = arc.reader();
             let kind = match reader.u8() {
                 1 => "PIE",

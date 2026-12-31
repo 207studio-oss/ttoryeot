@@ -16,6 +16,16 @@ pub fn code_span(text: &str) -> String {
     format!("{fence}{pad}{text}{pad}{fence}")
 }
 
+pub fn write_all(document: &Document) -> String {
+    let mut writer = Writer::new(document);
+    for section in &document.sections {
+        for paragraph in &section.paragraphs {
+            writer.paragraph(paragraph);
+        }
+    }
+    finish(writer)
+}
+
 pub(crate) fn write(document: &Document, wanted: &HashMap<usize, BTreeSet<usize>>) -> String {
     let mut writer = Writer::new(document);
     for (index, section) in document.sections.iter().enumerate() {
@@ -28,6 +38,10 @@ pub(crate) fn write(document: &Document, wanted: &HashMap<usize, BTreeSet<usize>
             }
         }
     }
+    finish(writer)
+}
+
+fn finish(writer: Writer<'_>) -> String {
     let mut out = writer.blocks.join("\n\n");
     for (index, note) in writer.notes.iter().enumerate() {
         out.push_str(&format!("\n\n[^{}]: {note}", index + 1));

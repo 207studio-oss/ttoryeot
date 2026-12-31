@@ -455,6 +455,23 @@ fn inflation_bombs_spend_one_budget_and_stop_the_storage_walk() {
 }
 
 #[test]
+fn uncompressed_png_bindata_without_compress_attribute_loads_without_warning() {
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let parsed = document(
+        r#"<BINDATALIST Count="1"><BINITEM BinData="1" Format="png" Type="Embedding"/></BINDATALIST>"#,
+        &["<P/>"],
+        &format!(
+            r#"<BINDATASTORAGE><BINDATA Encoding="Base64" Id="1">{png_b64}</BINDATA></BINDATASTORAGE>"#
+        ),
+    );
+    assert_eq!(parsed.document.bins.len(), 1);
+    assert!(parsed.document.bins[0]
+        .data
+        .starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(parsed.warnings.is_empty());
+}
+
+#[test]
 fn a_reparsed_section_continues_the_note_numbers_of_the_sections_before_it() {
     let note = |tag: &str, inner: &str| {
         format!("<{tag}><PARALIST><P><TEXT>{inner}</TEXT></P></PARALIST></{tag}>")
@@ -564,4 +581,27 @@ fn default_header_and_footer_come_from_head_resolution() {
     let text = |paragraphs: &[hwp_model::Paragraph]| paragraphs[0].runs[0].items.clone();
     assert_eq!(text(&section.header), [RunItem::Text("top".into())]);
     assert_eq!(text(&section.footer), [RunItem::Text("bottom".into())]);
+}
+
+#[test]
+fn uneven_column_gaps_and_paragraph_border_offsets_are_kept() {
+    let parsed = document(
+        r#"<PARASHAPELIST><PARASHAPE Id="0"><PARABORDER BorderFill="1" OffsetLeft="11" OffsetRight="22" OffsetTop="33" OffsetBottom="44"/></PARASHAPE></PARASHAPELIST>"#,
+        &[
+            r#"<P><TEXT><COLDEF Count="3" SameSize="false"><COLUMNTABLE><COLUMN Width="6552" Gap="873"/><COLUMN Width="12234" Gap="500"/><COLUMN Width="12236" Gap="0"/></COLUMNTABLE></COLDEF></TEXT></P>"#,
+        ],
+        "",
+    );
+    let columns = parsed.document.sections[0].paragraphs[0]
+        .columns
+        .as_ref()
+        .expect("columns");
+    assert_eq!(columns.widths, [6552.0, 12234.0, 12236.0]);
+    assert_eq!(columns.gaps, [873.0, 500.0]);
+    assert_eq!(columns.gap, 873.0);
+    let offsets = &parsed.document.para_prs[0].border_offsets;
+    assert_eq!(
+        [offsets.left, offsets.right, offsets.top, offsets.bottom],
+        [11.0, 22.0, 33.0, 44.0]
+    );
 }

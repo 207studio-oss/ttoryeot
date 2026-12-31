@@ -51,30 +51,32 @@ pub struct Frame {
 }
 
 impl Frame {
-    fn put(&mut self, other: &Frame, x: f32, y: f32) {
-        for run in &other.runs {
-            self.runs.push(Run {
-                x: run.x + x,
-                y: run.y + y,
-                ..run.clone()
-            });
+    fn put(&mut self, mut other: Frame, x: f32, y: f32) {
+        for run in &mut other.runs {
+            run.x += x;
+            run.y += y;
         }
-        for rule in &other.rules {
-            self.rules.push(Rule {
-                x: rule.x + x,
-                y: rule.y + y,
-                ..*rule
-            });
+        for rule in &mut other.rules {
+            rule.x += x;
+            rule.y += y;
         }
-        for seg in &other.segs {
-            self.segs.push(Seg {
-                a: (seg.a.0 + x, seg.a.1 + y),
-                b: (seg.b.0 + x, seg.b.1 + y),
-                ..*seg
-            });
+        for seg in &mut other.segs {
+            seg.a = (seg.a.0 + x, seg.a.1 + y);
+            seg.b = (seg.b.0 + x, seg.b.1 + y);
         }
+        absorb(&mut self.runs, other.runs);
+        absorb(&mut self.rules, other.rules);
+        absorb(&mut self.segs, other.segs);
         self.asc = self.asc.max(other.asc - y);
         self.desc = self.desc.max(other.desc + y);
+    }
+}
+
+fn absorb<T>(into: &mut Vec<T>, mut from: Vec<T>) {
+    if into.is_empty() {
+        *into = from;
+    } else {
+        into.append(&mut from);
     }
 }
 
@@ -118,7 +120,7 @@ impl<M: Metrics> Layout<'_, M> {
             Node::Script(base, sub, sup) => {
                 let (boxed, class) = self.frame(base, size);
                 (
-                    self.scripts(&boxed, sub.as_deref(), sup.as_deref(), size),
+                    self.scripts(boxed, sub.as_deref(), sup.as_deref(), size),
                     class,
                 )
             }
@@ -170,28 +172,24 @@ impl<M: Metrics> Layout<'_, M> {
             if let Some(before) = previous {
                 x += spacing(before, class) * size;
             }
-            out.put(&placed, x, 0.0);
-            x += placed.width;
+            let width = placed.width;
+            out.put(placed, x, 0.0);
+            x += width;
             previous = Some(class);
         }
         out.width = x;
         out
     }
 
-    fn scripts(
-        &mut self,
-        base: &Frame,
-        sub: Option<&Node>,
-        sup: Option<&Node>,
-        size: f32,
-    ) -> Frame {
+    fn scripts(&mut self, base: Frame, sub: Option<&Node>, sup: Option<&Node>, size: f32) -> Frame {
+        let (base_width, base_asc, base_desc) = (base.width, base.asc, base.desc);
         let mut out = Frame::default();
         out.put(base, 0.0, 0.0);
         let script_size = size * SCRIPT_SCALE;
         let upper = sup.map(|node| self.boxed(node, script_size));
         let lower = sub.map(|node| self.boxed(node, script_size));
-        let mut rise = (SUP_RISE * size).max(base.asc - 0.36 * size);
-        let mut drop = (SUB_DROP * size).max(base.desc + 0.15 * size);
+        let mut rise = (SUP_RISE * size).max(base_asc - 0.36 * size);
+        let mut drop = (SUB_DROP * size).max(base_desc + 0.15 * size);
         if let (Some(upper), Some(lower)) = (&upper, &lower) {
             let required = upper.desc + lower.asc + ROW_GAP * size;
             let shift = (required - rise - drop).max(0.0) / 2.0;
@@ -200,14 +198,14 @@ impl<M: Metrics> Layout<'_, M> {
         }
         let mut width = 0.0f32;
         if let Some(placed) = upper {
-            out.put(&placed, base.width, -rise);
             width = width.max(placed.width);
+            out.put(placed, base_width, -rise);
         }
         if let Some(placed) = lower {
-            out.put(&placed, base.width, drop);
             width = width.max(placed.width);
+            out.put(placed, base_width, drop);
         }
-        out.width = base.width + width;
+        out.width = base_width + width;
         out
     }
 
@@ -221,16 +219,12 @@ impl<M: Metrics> Layout<'_, M> {
         let margin = FRAC_MARGIN * size;
         let width = top.width.max(bottom.width) + 2.0 * pad;
         let mut out = Frame::default();
-        out.put(
-            &top,
-            margin + (width - top.width) / 2.0,
-            -(axis + thickness / 2.0 + gap + top.desc),
-        );
-        out.put(
-            &bottom,
-            margin + (width - bottom.width) / 2.0,
-            -axis + thickness / 2.0 + gap + bottom.asc,
-        );
+        let top_x = margin + (width - top.width) / 2.0;
+        let top_y = -(axis + thickness / 2.0 + gap + top.desc);
+        out.put(top, top_x, top_y);
+        let bottom_x = margin + (width - bottom.width) / 2.0;
+        let bottom_y = -axis + thickness / 2.0 + gap + bottom.asc;
+        out.put(bottom, bottom_x, bottom_y);
         if bar {
             out.rules.push(Rule {
                 x: margin,
@@ -263,7 +257,8 @@ impl<M: Metrics> Layout<'_, M> {
             let placed = self.boxed(index, size * SCRIPT_SCALE * SCRIPT_SCALE);
             let right = ink.min_x + 0.35 * size;
             shift = (placed.width - right).max(0.0);
-            out.put(&placed, shift + right - placed.width, -0.47 * size);
+            let x = shift + right - placed.width;
+            out.put(placed, x, -0.47 * size);
         }
         let content_x = shift + (ink.max_x - 0.1 * size).max(ink.min_x + 0.3 * size);
         let bar_x = (shift + ink.max_x - 0.03 * size).min(content_x);
@@ -281,10 +276,11 @@ impl<M: Metrics> Layout<'_, M> {
             width: content_x + inner.width + 0.1 * size - bar_x,
             height: thickness,
         });
-        out.put(&inner, content_x, 0.0);
+        let inner_width = inner.width;
+        out.put(inner, content_x, 0.0);
         out.asc = out.asc.max(-bar_top);
         out.desc = out.desc.max(y - ink.min_y * stretch);
-        out.width = content_x + inner.width + 0.16 * size;
+        out.width = content_x + inner_width + 0.16 * size;
         out
     }
 
@@ -326,18 +322,21 @@ impl<M: Metrics> Layout<'_, M> {
             desc: content.desc,
             ..Frame::default()
         };
+        let left = left.map(|left| self.delim(left, &content, size, false));
+        let right = right.map(|right| self.delim(right, &content, size, false));
         let mut x = 0.0;
-        if let Some(left) = left {
-            let placed = self.delim(left, &content, size, false);
-            out.put(&placed, 0.0, 0.0);
-            x = placed.width;
+        if let Some(placed) = left {
+            let width = placed.width;
+            out.put(placed, 0.0, 0.0);
+            x = width;
         }
-        out.put(&content, x, 0.0);
-        x += content.width;
-        if let Some(right) = right {
-            let placed = self.delim(right, &content, size, false);
-            out.put(&placed, x, 0.0);
-            x += placed.width;
+        let content_width = content.width;
+        out.put(content, x, 0.0);
+        x += content_width;
+        if let Some(placed) = right {
+            let width = placed.width;
+            out.put(placed, x, 0.0);
+            x += width;
         }
         out.width = x;
         out
@@ -407,9 +406,11 @@ impl<M: Metrics> Layout<'_, M> {
             .collect();
         let mut body = Frame::default();
         let mut y = top;
-        for (row_index, row) in placed.iter().enumerate() {
+        for (row_index, row) in placed.into_iter().enumerate() {
             y += row_asc[row_index];
-            for (column, ((cell, width), x)) in row.iter().zip(&widths).zip(&offsets).enumerate() {
+            for (column, ((cell, width), x)) in
+                row.into_iter().zip(&widths).zip(&offsets).enumerate()
+            {
                 let slack = width - cell.width;
                 let dx = match kind {
                     GridKind::Cases | GridKind::Lpile => 0.0,
@@ -448,25 +449,28 @@ impl<M: Metrics> Layout<'_, M> {
         if fences.0.is_none() && fences.1.is_none() {
             return body;
         }
+        let left = fences.0.map(|left| self.delim(left, &body, size, true));
+        let right = fences.1.map(|right| self.delim(right, &body, size, true));
         let mut out = Frame::default();
         let mut x = 0.0;
-        if let Some(left) = fences.0 {
-            let placed = self.delim(left, &body, size, true);
-            out.put(&placed, 0.0, 0.0);
-            x = placed.width
+        if let Some(placed) = left {
+            let width = placed.width;
+            out.put(placed, 0.0, 0.0);
+            x = width
                 + if kind == GridKind::Cases {
                     0.0
                 } else {
                     0.1 * size
                 };
         }
-        out.put(&body, x, 0.0);
-        x += body.width;
-        if let Some(right) = fences.1 {
+        let body_width = body.width;
+        out.put(body, x, 0.0);
+        x += body_width;
+        if let Some(placed) = right {
             x += 0.1 * size;
-            let placed = self.delim(right, &body, size, true);
-            out.put(&placed, x, 0.0);
-            x += placed.width;
+            let width = placed.width;
+            out.put(placed, x, 0.0);
+            x += width;
         }
         out.width = x;
         out
@@ -490,20 +494,18 @@ impl<M: Metrics> Layout<'_, M> {
                 .width
                 .max(lower.as_ref().map_or(0.0, |frame| frame.width))
                 .max(upper.as_ref().map_or(0.0, |frame| frame.width));
-            out.put(&operator, (width - operator.width) / 2.0, drop);
-            if let Some(lower) = &lower {
-                out.put(
-                    lower,
-                    (width - lower.width) / 2.0,
-                    drop + operator.desc + lower.asc,
-                );
+            let (asc, desc) = (operator.asc, operator.desc);
+            let x = (width - operator.width) / 2.0;
+            out.put(operator, x, drop);
+            if let Some(lower) = lower {
+                let x = (width - lower.width) / 2.0;
+                let y = drop + desc + lower.asc;
+                out.put(lower, x, y);
             }
-            if let Some(upper) = &upper {
-                out.put(
-                    upper,
-                    (width - upper.width) / 2.0,
-                    drop - operator.asc - upper.desc,
-                );
+            if let Some(upper) = upper {
+                let x = (width - upper.width) / 2.0;
+                let y = drop - asc - upper.desc;
+                out.put(upper, x, y);
             }
             out.width = width;
             return out;
@@ -533,34 +535,31 @@ impl<M: Metrics> Layout<'_, M> {
                 .width
                 .max(lower.as_ref().map_or(0.0, |frame| frame.width))
                 .max(upper.as_ref().map_or(0.0, |frame| frame.width));
-            out.put(&operator, (width - operator.width) / 2.0, 0.0);
-            if let Some(lower) = &lower {
-                out.put(
-                    lower,
-                    (width - lower.width) / 2.0,
-                    ink_bottom + 0.05 * size + lower.asc,
-                );
+            let x = (width - operator.width) / 2.0;
+            out.put(operator, x, 0.0);
+            if let Some(lower) = lower {
+                let x = (width - lower.width) / 2.0;
+                let y = ink_bottom + 0.05 * size + lower.asc;
+                out.put(lower, x, y);
             }
-            if let Some(upper) = &upper {
-                out.put(
-                    upper,
-                    (width - upper.width) / 2.0,
-                    ink_top - 0.05 * size - upper.desc,
-                );
+            if let Some(upper) = upper {
+                let x = (width - upper.width) / 2.0;
+                let y = ink_top - 0.05 * size - upper.desc;
+                out.put(upper, x, y);
             }
             out.width = width;
         } else {
-            out.put(&operator, 0.0, 0.0);
-            let mut width = operator.width;
-            if let Some(lower) = &lower {
-                let x = operator.width * 0.59;
-                out.put(lower, x, ink_bottom + 0.21 * size);
+            out.put(operator, 0.0, 0.0);
+            let mut width = operator_width;
+            if let Some(lower) = lower {
+                let x = operator_width * 0.59;
                 width = width.max(x + lower.width);
+                out.put(lower, x, ink_bottom + 0.21 * size);
             }
-            if let Some(upper) = &upper {
-                let x = operator.width * 1.04;
-                out.put(upper, x, ink_top + 0.35 * size);
+            if let Some(upper) = upper {
+                let x = operator_width * 1.04;
                 width = width.max(x + upper.width);
+                out.put(upper, x, ink_top + 0.35 * size);
             }
             out.width = width;
         }
@@ -570,47 +569,48 @@ impl<M: Metrics> Layout<'_, M> {
     fn accent(&mut self, accent: Accent, inner: &Node, size: f32) -> Frame {
         let content = self.boxed(inner, size);
         let mut out = Frame::default();
-        out.put(&content, 0.0, 0.0);
-        out.width = content.width;
+        let (content_width, content_asc, content_desc) = (content.width, content.asc, content.desc);
+        out.put(content, 0.0, 0.0);
+        out.width = content_width;
         let thickness = BAR_THICKNESS * size;
         match accent {
             Accent::Overline => {
-                let y = -(content.asc + 0.18 * size);
+                let y = -(content_asc + 0.18 * size);
                 out.rules.push(Rule {
                     x: 0.0,
                     y: y - thickness,
-                    width: content.width,
+                    width: content_width,
                     height: thickness,
                 });
                 out.asc = out.asc.max(-y + thickness);
             }
             Accent::Underline => {
-                let y = content.desc + 0.06 * size;
+                let y = content_desc + 0.06 * size;
                 out.rules.push(Rule {
                     x: 0.0,
                     y,
-                    width: content.width,
+                    width: content_width,
                     height: thickness,
                 });
                 out.desc = out.desc.max(y + thickness);
             }
             Accent::Vector => {
-                let y = -(content.asc + 0.2 * size);
+                let y = -(content_asc + 0.2 * size);
                 let head = 0.18 * size;
                 let width = 0.045 * size;
                 out.segs.push(Seg {
                     a: (0.0, y),
-                    b: (content.width, y),
+                    b: (content_width, y),
                     width,
                 });
                 out.segs.push(Seg {
-                    a: (content.width, y),
-                    b: (content.width - head, y - head / 2.0),
+                    a: (content_width, y),
+                    b: (content_width - head, y - head / 2.0),
                     width,
                 });
                 out.segs.push(Seg {
-                    a: (content.width, y),
-                    b: (content.width - head, y + head / 2.0),
+                    a: (content_width, y),
+                    b: (content_width - head, y + head / 2.0),
                     width,
                 });
                 out.asc = out.asc.max(-y + head / 2.0);
@@ -618,13 +618,13 @@ impl<M: Metrics> Layout<'_, M> {
             Accent::Mark(mark) => {
                 let glyph = self.glyphs.accent(mark);
                 let ink = self.metrics.ink(&glyph, Face::math(), size);
-                let y = -(content.asc + 0.04 * size) + ink.min_y;
+                let y = -(content_asc + 0.04 * size) + ink.min_y;
                 let width = self.metrics.width(&glyph, Face::math(), size);
                 out.runs.push(Run {
                     text: glyph,
                     face: Face::math(),
                     size,
-                    x: (content.width - width) / 2.0,
+                    x: (content_width - width) / 2.0,
                     y,
                     vs: 1.0,
                 });

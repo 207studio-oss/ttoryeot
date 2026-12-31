@@ -7,6 +7,7 @@ use des::cipher::Block as DesBlock;
 use des::Des;
 use sha1::{Digest, Sha1};
 
+const CFB1_BATCH_BYTES: usize = 32;
 const FOOTER_MARKER: [u8; 4] = [0x38, 0xa4, 0xce, 0x59];
 
 pub(super) enum PasswordCipher {
@@ -34,24 +35,31 @@ pub(super) enum CompactTrailer {
 }
 
 pub(super) fn supported_version(version: u32) -> bool {
-    matches!(version, 0 | 4)
+    matches!(version, 0 | 2 | 4)
 }
 
 impl PasswordCipher {
     pub(super) fn new(password: &str, version: u32) -> Option<Self> {
         match version {
-            0 => Some(Self::Des(Box::new(
+            0 | 2 => Some(Self::Des(Box::new(
                 Des::new_from_slice(&des_key(password)).expect("DES key is eight bytes"),
             ))),
-            4 => Some(Self::Aes(Box::new(
-                Aes128::new_from_slice(&aes_key(password)).expect("SHA-1 contains an AES-128 key"),
-            ))),
+            4 => Some(Self::aes(password)),
             _ => None,
         }
     }
 
-    pub(super) fn uses_des(&self) -> bool {
-        matches!(self, Self::Des(_))
+    pub(super) fn aes(password: &str) -> Self {
+        Self::Aes(Box::new(
+            Aes128::new_from_slice(&aes_key(password)).expect("SHA-1 contains an AES-128 key"),
+        ))
+    }
+
+    pub(super) fn block_size(&self) -> usize {
+        match self {
+            Self::Des(_) => 8,
+            Self::Aes(_) => 16,
+        }
     }
 
     pub(super) fn decrypt(&self, bytes: &mut Vec<u8>) -> Result<FooterIntegrity, StreamError> {
@@ -91,11 +99,12 @@ pub(super) fn validate_compact_trailer(
     raw: &[u8],
     consumed: usize,
     plain: &[u8],
+    block: usize,
 ) -> CompactTrailer {
     let Some(end) = consumed.checked_add(8) else {
         return CompactTrailer::Absent;
     };
-    let padding = (8 - end % 8) % 8;
+    let padding = (block - end % block) % block;
     if raw.len() != end + padding {
         return CompactTrailer::Absent;
     }
@@ -136,17 +145,22 @@ fn aes_key(password: &str) -> [u8; 16] {
 
 fn decrypt_aes(cipher: &Aes128, bytes: &mut [u8]) {
     let mut register = 0u128;
-    for byte in bytes {
-        let ciphertext = *byte;
-        let mut plaintext = 0;
-        for bit in (0..8).rev() {
-            let mut block = AesBlock::from(register.to_be_bytes());
-            cipher.encrypt_block(&mut block);
-            let input = (ciphertext >> bit) & 1;
-            plaintext |= (input ^ (block[0] >> 7)) << bit;
+    let mut batch = [AesBlock::default(); CFB1_BATCH_BYTES * 8];
+    for chunk in bytes.chunks_mut(CFB1_BATCH_BYTES) {
+        let blocks = &mut batch[..chunk.len() * 8];
+        let bits = chunk
+            .iter()
+            .flat_map(|&byte| (0..8).rev().map(move |bit| (byte >> bit) & 1));
+        for (block, input) in blocks.iter_mut().zip(bits) {
+            *block = AesBlock::from(register.to_be_bytes());
             register = (register << 1) | u128::from(input);
         }
-        *byte = plaintext;
+        cipher.encrypt_blocks(blocks);
+        for (byte, outputs) in chunk.iter_mut().zip(blocks.as_chunks::<8>().0) {
+            *byte ^= outputs
+                .iter()
+                .fold(0, |stream, block| (stream << 1) | (block[0] >> 7));
+        }
     }
 }
 
@@ -185,13 +199,41 @@ fn decrypt_des(cipher: &Des, bytes: &mut [u8]) -> Result<(), StreamError> {
 pub(super) fn protected_stream(name: &str) -> bool {
     name == "DocInfo"
         || name.starts_with("BodyText/")
+        || name.starts_with("ViewText/")
         || name.starts_with("BinData/")
         || name.starts_with("Scripts/")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{aes_key, des_key, validate_compact_trailer, CompactTrailer};
+    use aes::cipher::{BlockCipherEncrypt, KeyInit};
+    use aes::{Aes128, Block as AesBlock};
+
+    use super::{aes_key, decrypt_aes, des_key, validate_compact_trailer, CompactTrailer};
+
+    #[test]
+    fn batched_cfb1_matches_bit_serial_decryption() {
+        let cipher = Aes128::new(&aes_key("helloworld").into());
+        let ciphertext: Vec<u8> = (0..200u32).map(|index| (index * 151 + 7) as u8).collect();
+        let mut register = 0u128;
+        let expected: Vec<u8> = ciphertext
+            .iter()
+            .map(|&byte| {
+                (0..8).rev().fold(0, |plain, bit| {
+                    let mut block = AesBlock::from(register.to_be_bytes());
+                    cipher.encrypt_block(&mut block);
+                    let input = (byte >> bit) & 1;
+                    register = (register << 1) | u128::from(input);
+                    plain | ((input ^ (block[0] >> 7)) << bit)
+                })
+            })
+            .collect();
+        for length in [0, 1, 31, 32, 33, 64, 200] {
+            let mut bytes = ciphertext[..length].to_vec();
+            decrypt_aes(&cipher, &mut bytes);
+            assert_eq!(bytes, expected[..length]);
+        }
+    }
 
     #[test]
     fn compact_trailer_checks_crc_length_padding_and_alignment() {
@@ -203,28 +245,28 @@ mod tests {
         raw[consumed..consumed + 4].copy_from_slice(&crc32fast::hash(plain).to_le_bytes());
         raw[consumed + 4..end].copy_from_slice(&(plain.len() as u32).to_le_bytes());
         assert_eq!(
-            validate_compact_trailer(&raw, consumed, plain),
+            validate_compact_trailer(&raw, consumed, plain, 8),
             CompactTrailer::Valid
         );
         raw[end + padding - 1] = 1;
         assert_eq!(
-            validate_compact_trailer(&raw, consumed, plain),
+            validate_compact_trailer(&raw, consumed, plain, 8),
             CompactTrailer::Mismatch("zero padding")
         );
         raw[end + padding - 1] = 0;
         raw[consumed] ^= 1;
         assert_eq!(
-            validate_compact_trailer(&raw, consumed, plain),
+            validate_compact_trailer(&raw, consumed, plain, 8),
             CompactTrailer::Mismatch("CRC32")
         );
         raw[consumed] ^= 1;
         raw[consumed + 4] = 4;
         assert_eq!(
-            validate_compact_trailer(&raw, consumed, plain),
+            validate_compact_trailer(&raw, consumed, plain, 8),
             CompactTrailer::Mismatch("length")
         );
         assert_eq!(
-            validate_compact_trailer(&raw[..raw.len() - 1], consumed, plain),
+            validate_compact_trailer(&raw[..raw.len() - 1], consumed, plain, 8),
             CompactTrailer::Absent
         );
     }

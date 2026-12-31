@@ -10,7 +10,7 @@ The Ttoryeot SDK is available under AGPL-3.0-only. Commercial use under separate
 
 - 출처: <https://github.com/edwardkim/rhwp> (커밋 `680111ec7bea2fe11110de18c3676ba5a1cf7847`)
 - 사용 허가: MIT License
-- 옮긴 것: `ttoryeot-layout/data/font-subst.tsv`의 한/글 글꼴 치환 규칙 표. rhwp의
+- 옮긴 것: `ttoryeot-fonts/data/font-subst.tsv`의 한/글 글꼴 치환 규칙 표. rhwp의
   `src/renderer/font_rule_projections/layout_name.rs`에 있는 영문 칸 규칙 35개, HFT 규칙 117개,
   TTF 규칙 19개와 각 규칙의 언어 칸 조건, `src/renderer/style_resolver.rs`의 조회 순서를 옮겼습니다.
 - 옮기지 않은 것: rhwp의 글자 폭 표. 또렷은 글꼴 파일에서 직접 잽니다.

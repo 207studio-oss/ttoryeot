@@ -14,9 +14,18 @@ use super::dom::{self, Node};
 use super::edit::XmlFormat;
 use super::header::color;
 use super::markpen::Markpens;
+use super::shape::blank_shape;
 use super::{narrow, Package, MASTER_PAGE_PREFIX};
 
 const MODEL_BUDGET: usize = 512 << 20;
+const HWPUNIT_PER_MM: f64 = 7200.0 / 25.4;
+
+fn column_width(section: &Section) -> f64 {
+    let page = &section.page;
+    let body = page.width - page.margin_left - page.margin_right - page.gutter;
+    let count = f64::from(section.columns.max(1));
+    ((body - section.column_gap * (count - 1.0)) / count).max(0.0)
+}
 
 struct ModelBudget {
     left: usize,
@@ -145,6 +154,7 @@ struct Parser<'a> {
     max_depth: usize,
     nesting_warned: bool,
     in_master_page: bool,
+    note_line_columns: Option<f64>,
 }
 
 pub(super) fn read_section(
@@ -159,12 +169,15 @@ pub(super) fn read_section(
     let mut paragraphs = Vec::new();
     let mut track_changes = false;
     let depth_limited = dom::for_each_root_child(data, &mut |node| {
-        track_changes |= has_track_change(node);
+        track_changes |= node.has_track_change;
         if node.name == "p" {
             paragraphs.extend(parser.parse_paragraph(node));
         }
     });
     let mut section = parser.section;
+    if let Some(columns) = parser.note_line_columns {
+        section.footnote_shape.line_length = column_width(&section) * columns;
+    }
     let master_refs = parser.master_refs;
     let Some(depth_limited) = depth_limited else {
         warnings.truncate(warnings_before);
@@ -222,12 +235,6 @@ pub(super) fn read_text_paragraph(data: &[u8], origin: ParagraphOrigin) -> Optio
     parser.parse_paragraph(&node)
 }
 
-fn has_track_change(node: &Node) -> bool {
-    ["deleteBegin", "insertBegin"]
-        .iter()
-        .any(|marker| node.name == *marker || node.find(marker).is_some())
-}
-
 impl<'a> Parser<'a> {
     fn new(
         state: &'a mut DocumentState,
@@ -248,6 +255,7 @@ impl<'a> Parser<'a> {
             max_depth,
             nesting_warned: false,
             in_master_page: false,
+            note_line_columns: None,
         }
     }
 
@@ -288,7 +296,7 @@ impl<'a> Parser<'a> {
             },
             ..Paragraph::default()
         };
-        let mut markpens = Markpens::default();
+        let mut markpens = Markpens::for_paragraph(node);
         for run_node in node.all("run") {
             if !self.state.budget.spend(size_of::<Run>()) {
                 break;
@@ -536,16 +544,29 @@ impl<'a> Parser<'a> {
 
     fn parse_footnote_pr(&mut self, node: &Node) {
         let mut shape = NoteShape::default();
+        self.note_line_columns = None;
         if let Some(format) = node.find("autoNumFormat") {
             if let Some(kind) = format.attr("type") {
                 shape.format = note_format_code(kind);
             }
         }
         if let Some(line) = node.find("noteLine") {
-            if let Some(length) = line.num("length") {
-                shape.line_length = length;
-            }
             shape.line_type = note_line_type(line.attr("type"));
+            match line.attr("length").map(str::trim) {
+                Some("0") => {
+                    shape.line_length = 0.0;
+                    shape.line_type = 0;
+                }
+                Some("5cm") => shape.line_length = 50.0 * HWPUNIT_PER_MM,
+                Some("2cm") => shape.line_length = 20.0 * HWPUNIT_PER_MM,
+                Some("Column/3") => self.note_line_columns = Some(1.0 / 3.0),
+                Some("Column") => self.note_line_columns = Some(1.0),
+                _ => {
+                    if let Some(length) = line.num("length") {
+                        shape.line_length = length;
+                    }
+                }
+            }
             shape.line_width = note_width(line.attr("width"));
             shape.line_color = color(line.attr("color")).unwrap_or(0);
         }
@@ -575,25 +596,36 @@ impl<'a> Parser<'a> {
             z_order: narrow(node.int("zOrder").unwrap_or(0)),
             repeat_header: node.bool("repeatHeader"),
             page_break_mode: node.attr("pageBreak").unwrap_or("CELL").to_string(),
-            ..Table::default()
+            width: 0.0,
+            height: 0.0,
+            pos: Pos::default(),
+            out_margins: Margins::default(),
+            in_margins: Margins::default(),
+            cell_zones: Vec::new(),
+            cells: Vec::new(),
+            caption: None,
         };
-        if let Some(size) = node.first("sz") {
+        let [size, pos, out_margin, in_margin, caption, zones, zones_camel] = node.first_each([
+            "sz",
+            "pos",
+            "outMargin",
+            "inMargin",
+            "caption",
+            "cellzoneList",
+            "cellZoneList",
+        ]);
+        if let Some(size) = size {
             table.width = size.num("width").unwrap_or(0.0);
             table.height = size.num("height").unwrap_or(0.0);
         }
-        table.pos = parse_pos(node);
-        table.out_margins = parse_margins(node.first("outMargin"));
-        table.in_margins = parse_margins(node.first("inMargin"));
-        table.caption = parse_caption(node.first("caption"), &mut |paragraph| {
-            self.parse_paragraph(paragraph)
-        });
+        table.pos = parse_pos(size, pos);
+        table.out_margins = parse_margins(out_margin);
+        table.in_margins = parse_margins(in_margin);
+        table.caption = parse_caption(caption, &mut |paragraph| self.parse_paragraph(paragraph));
         if let Some(text_wrap) = node.attr("textWrap") {
             table.pos.text_wrap = text_wrap.to_string();
         }
-        if let Some(zones) = node
-            .first("cellzoneList")
-            .or_else(|| node.first("cellZoneList"))
-        {
+        if let Some(zones) = zones.or(zones_camel) {
             table.cell_zones = zones
                 .children
                 .iter()
@@ -614,40 +646,63 @@ impl<'a> Parser<'a> {
                 if !self.state.budget.spend(size_of::<Cell>()) {
                     break;
                 }
-                let mut cell = Cell {
-                    border_fill_id: narrow(cell_node.int("borderFillIDRef").unwrap_or(0)),
-                    header: cell_node.bool("header"),
-                    ..Cell::default()
-                };
-                if let Some(address) = cell_node.first("cellAddr") {
-                    cell.col = narrow(address.int("colAddr").unwrap_or(0));
-                    cell.row = narrow(address.int("rowAddr").unwrap_or(0));
-                }
-                if let Some(span) = cell_node.first("cellSpan") {
-                    cell.col_span = narrow(span.int("colSpan").unwrap_or(1));
-                    cell.row_span = narrow(span.int("rowSpan").unwrap_or(1));
-                }
-                if let Some(size) = cell_node.first("cellSz") {
-                    cell.width = size.num("width").unwrap_or(0.0);
-                    cell.height = size.num("height").unwrap_or(0.0);
-                }
-                let margin = cell_node.first("cellMargin");
-                cell.has_margin = cell_node
+                let [address, span, size, margin, list] = cell_node.first_each([
+                    "cellAddr",
+                    "cellSpan",
+                    "cellSz",
+                    "cellMargin",
+                    "subList",
+                ]);
+                let has_margin = cell_node
                     .attr("hasMargin")
                     .map_or(margin.is_some(), |value| matches!(value, "1" | "true"));
-                if cell.has_margin {
-                    cell.margins = parse_margins(margin);
+                let (col, row) = address.map_or((0, 0), |address| {
+                    (
+                        narrow(address.int("colAddr").unwrap_or(0)),
+                        narrow(address.int("rowAddr").unwrap_or(0)),
+                    )
+                });
+                let (col_span, row_span) = span.map_or((1, 1), |span| {
+                    (
+                        narrow(span.int("colSpan").unwrap_or(1)),
+                        narrow(span.int("rowSpan").unwrap_or(1)),
+                    )
+                });
+                let (width, height) = size.map_or((0.0, 0.0), |size| {
+                    (
+                        size.num("width").unwrap_or(0.0),
+                        size.num("height").unwrap_or(0.0),
+                    )
+                });
+                let margins = if has_margin {
+                    parse_margins(margin)
                 } else {
-                    cell.margins = table.in_margins.clone();
-                }
-                if let Some(list) = cell_node.first("subList") {
-                    cell.vert_align = list.attr("vertAlign").unwrap_or("TOP").to_string();
-                    cell.line_wrap = list.attr("lineWrap").unwrap_or("BREAK").to_string();
-                    cell.paragraphs = list
-                        .all("p")
+                    table.in_margins.clone()
+                };
+                let attr = |name: &str, default: &str| {
+                    list.and_then(|list| list.attr(name))
+                        .unwrap_or(default)
+                        .to_string()
+                };
+                let cell = Cell {
+                    col,
+                    row,
+                    col_span,
+                    row_span,
+                    width,
+                    height,
+                    border_fill_id: narrow(cell_node.int("borderFillIDRef").unwrap_or(0)),
+                    margins,
+                    vert_align: attr("vertAlign", "TOP"),
+                    line_wrap: attr("lineWrap", "BREAK"),
+                    paragraphs: list
+                        .into_iter()
+                        .flat_map(|list| list.all("p"))
                         .filter_map(|paragraph| self.parse_paragraph(paragraph))
-                        .collect();
-                }
+                        .collect(),
+                    has_margin,
+                    header: cell_node.bool("header"),
+                };
                 table.cells.push(cell);
             }
         }
@@ -732,27 +787,46 @@ where
     F: FnMut(&Node) -> Option<Paragraph>,
 {
     let mut picture = Picture::default();
-    if let Some(size) = node.first("sz") {
+    let [size, pos, out_margin, image, flip, rotation, clip, dimension, caption, line] = node
+        .first_each([
+            "sz",
+            "pos",
+            "outMargin",
+            "img",
+            "flip",
+            "rotationInfo",
+            "imgClip",
+            "imgDim",
+            "caption",
+            "lineShape",
+        ]);
+    if let Some(size) = size {
         picture.width = size.num("width").unwrap_or(0.0);
         picture.height = size.num("height").unwrap_or(0.0);
     }
-    picture.pos = parse_pos(node);
-    picture.out_margins = parse_margins(node.first("outMargin"));
+    picture.pos = parse_pos(size, pos);
+    picture.out_margins = parse_margins(out_margin);
     if let Some(text_wrap) = node.attr("textWrap") {
         picture.pos.text_wrap = text_wrap.to_string();
     }
     picture.z_order = narrow(node.int("zOrder").unwrap_or(0));
-    if let Some(image) = node.first("img").or_else(|| node.find("img")) {
+    if let Some(image) = image.or_else(|| node.find("img")) {
         picture.binary_id = image.attr("binaryItemIDRef").unwrap_or("").to_string();
+        if let Some(effect) = image
+            .attr("effect")
+            .filter(|effect| !effect.is_empty() && *effect != "REAL_PIC")
+        {
+            picture.effect = effect.to_string();
+        }
     }
-    if let Some(flip) = node.first("flip") {
+    if let Some(flip) = flip {
         picture.flip_h = flip.bool("horizontal");
         picture.flip_v = flip.bool("vertical");
     }
-    if let Some(rotation) = node.first("rotationInfo") {
+    if let Some(rotation) = rotation {
         picture.rotation = rotation.num("angle").unwrap_or(0.0);
     }
-    if let Some(clip) = node.first("imgClip") {
+    if let Some(clip) = clip {
         let left = clip.num("left").unwrap_or(0.0);
         let top = clip.num("top").unwrap_or(0.0);
         let right = clip.num("right").unwrap_or(0.0);
@@ -761,12 +835,12 @@ where
             picture.clip = Some([[left, top], [right - left, bottom - top]]);
         }
     }
-    if let Some(dimension) = node.first("imgDim") {
+    if let Some(dimension) = dimension {
         picture.orig_width = dimension.num("dimwidth").unwrap_or(0.0);
         picture.orig_height = dimension.num("dimheight").unwrap_or(0.0);
     }
-    picture.caption = parse_caption(node.first("caption"), paragraph);
-    if let Some(line) = node.first("lineShape") {
+    picture.caption = parse_caption(caption, paragraph);
+    if let Some(line) = line {
         let style = line.attr("style").unwrap_or("SOLID");
         if style != "NONE" {
             let width = line.num("width").unwrap_or(0.0) / 7200.0 * 25.4;
@@ -799,23 +873,20 @@ where
 }
 
 fn parse_equation(node: &Node) -> Shape {
-    let mut shape = Shape {
-        kind: "equation".to_string(),
-        line_type: "NONE".to_string(),
-        ..Shape::default()
-    };
-    if let Some(size) = node.first("sz") {
+    let [size, pos, out_margin, script] = node.first_each(["sz", "pos", "outMargin", "script"]);
+    let mut shape = blank_shape("equation", parse_pos(size, pos), parse_margins(out_margin));
+    shape.line_type.push_str("NONE");
+    shape.text_vert_align.push_str("TOP");
+    if let Some(size) = size {
         shape.width = size.num("width").unwrap_or(0.0);
         shape.height = size.num("height").unwrap_or(0.0);
     }
-    shape.pos = parse_pos(node);
-    shape.out_margins = parse_margins(node.first("outMargin"));
     shape.z_order = narrow(node.int("zOrder").unwrap_or(0));
     if let Some(text_wrap) = node.attr("textWrap") {
         shape.pos.text_wrap = text_wrap.to_string();
     }
     let mut equation = Equation {
-        script: node.first("script").map(Node::all_text).unwrap_or_default(),
+        script: script.map(Node::all_text).unwrap_or_default(),
         ..Equation::default()
     };
     if let Some(size) = node.num("baseUnit").and_then(equation_size) {
@@ -830,27 +901,43 @@ fn parse_equation(node: &Node) -> Shape {
     shape
 }
 
-pub(super) fn parse_pos(object: &Node) -> Pos {
-    let mut pos = Pos::default();
-    if let Some(size) = object.first("sz") {
-        pos.width_rel_to = size.attr("widthRelTo").unwrap_or("ABSOLUTE").to_string();
-        pos.height_rel_to = size.attr("heightRelTo").unwrap_or("ABSOLUTE").to_string();
-    }
-    let Some(node) = object.first("pos") else {
-        return pos;
+pub(super) fn parse_pos(size: Option<&Node>, node: Option<&Node>) -> Pos {
+    let relative = |name: &str| {
+        size.and_then(|size| size.attr(name))
+            .unwrap_or("ABSOLUTE")
+            .to_string()
     };
-    pos.treat_as_char = node.bool("treatAsChar");
-    pos.vert_rel_to = node.attr("vertRelTo").unwrap_or("PARA").to_string();
-    pos.horz_rel_to = node.attr("horzRelTo").unwrap_or("COLUMN").to_string();
-    pos.vert_align = node.attr("vertAlign").unwrap_or("TOP").to_string();
-    pos.horz_align = node.attr("horzAlign").unwrap_or("LEFT").to_string();
-    pos.vert_offset = node.num("vertOffset").unwrap_or(0.0);
-    pos.horz_offset = node.num("horzOffset").unwrap_or(0.0);
-    pos.flow_with_text = node.bool("flowWithText");
-    pos.allow_overlap = node.bool("allowOverlap");
-    pos.affect_l_spacing = node.bool("affectLSpacing");
-    pos.text_wrap = node.attr("textWrap").unwrap_or("SQUARE").to_string();
-    pos
+    let Some(node) = node else {
+        return Pos {
+            width_rel_to: relative("widthRelTo"),
+            height_rel_to: relative("heightRelTo"),
+            ..Pos::default()
+        };
+    };
+    let signed_offset = |name: &str| {
+        let value = node.num(name).unwrap_or(0.0);
+        if value.fract() == 0.0 && value > f64::from(i32::MAX) && value <= f64::from(u32::MAX) {
+            f64::from((value as u32) as i32)
+        } else {
+            value
+        }
+    };
+    let attr = |name: &str, default: &str| node.attr(name).unwrap_or(default).to_string();
+    Pos {
+        treat_as_char: node.bool("treatAsChar"),
+        vert_rel_to: attr("vertRelTo", "PARA"),
+        horz_rel_to: attr("horzRelTo", "COLUMN"),
+        width_rel_to: relative("widthRelTo"),
+        height_rel_to: relative("heightRelTo"),
+        vert_align: attr("vertAlign", "TOP"),
+        horz_align: attr("horzAlign", "LEFT"),
+        vert_offset: signed_offset("vertOffset"),
+        horz_offset: signed_offset("horzOffset"),
+        flow_with_text: node.bool("flowWithText"),
+        allow_overlap: node.bool("allowOverlap"),
+        affect_l_spacing: node.bool("affectLSpacing"),
+        text_wrap: attr("textWrap", "SQUARE"),
+    }
 }
 
 pub(super) fn parse_margins(node: Option<&Node>) -> Margins {

@@ -1,10 +1,12 @@
+use std::borrow::Cow;
+
 use hwp_model::model::{LineSeg, Memo, Paragraph, RangeTag, Run, RunItem};
 use hwp_model::report::{Warning, WarningKind};
 use hwp_model::HwpUnit;
 
 use super::columns::parse_columns;
 use super::control::{
-    auto_number_supscript, list_groups, parse_control, parse_nested, ParseContext,
+    auto_number_supscript, list_groups, parse_control_record, parse_nested, ParseContext,
 };
 use super::record::Record;
 use super::tags::{
@@ -62,14 +64,18 @@ fn warn_lone_surrogate(unit: u16, context: &mut ParseContext<'_>) {
     }
 }
 
-fn tab_item(chars: &[u16], index: usize) -> RunItem {
+fn unit(chars: &[[u8; 2]], index: usize) -> u16 {
+    u16::from_le_bytes(chars[index])
+}
+
+fn tab_item(chars: &[[u8; 2]], index: usize) -> RunItem {
     if index + 2 >= chars.len() {
         return RunItem::Tab;
     }
-    let bits = u32::from(chars[index + 1]) | (u32::from(chars[index + 2]) << 16);
+    let bits = u32::from(unit(chars, index + 1)) | (u32::from(unit(chars, index + 2)) << 16);
     let width = bits as i32;
     let info = if index + 7 < chars.len() {
-        chars[index + 3]
+        unit(chars, index + 3)
     } else {
         0
     };
@@ -94,7 +100,22 @@ fn tab_item(chars: &[u16], index: usize) -> RunItem {
     }
 }
 
+fn entry_position(entry: &[u8; 8]) -> u32 {
+    u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]])
+}
+
+fn entry_id(entry: &[u8; 8]) -> i32 {
+    i32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]])
+}
+
 pub fn parse_paragraph(record: &Record, context: &mut ParseContext<'_>) -> Paragraph {
+    parse_paragraph_record(record, context)
+}
+
+pub(super) fn parse_paragraph_record<D: AsRef<[u8]>>(
+    record: &Record<D>,
+    context: &mut ParseContext<'_>,
+) -> Paragraph {
     let mut paragraph = Paragraph::default();
     let mut reader = record.reader();
     let _text_length = reader.u32() & 0x7FFF_FFFF;
@@ -131,69 +152,57 @@ pub fn parse_paragraph(record: &Record, context: &mut ParseContext<'_>) -> Parag
         }
     }
 
-    let mut shape_at = Vec::new();
-    if let Some(char_shape) = record
+    let entries = record
         .children
         .iter()
         .find(|child| child.tag == T_PARA_CHAR_SHAPE)
-    {
-        let mut shape_reader = char_shape.reader();
-        while shape_reader.remaining() >= 8 {
-            let position = shape_reader.u32();
-            let id = shape_reader.u32() as i32;
-            shape_at.push((position, id));
-        }
+        .map_or(&[][..], |shapes| shapes.data.as_ref().as_chunks::<8>().0);
+    let mut shape_at = Cow::Borrowed(entries);
+    if !shape_at.is_sorted_by_key(entry_position) {
+        shape_at.to_mut().sort_by_key(entry_position);
     }
-    shape_at.sort_by_key(|&(start, _)| start);
-    if shape_at.is_empty() {
-        let id = context
+    let fallback_id = if shape_at.is_empty() {
+        context
             .document
             .styles
             .get(paragraph.style_id as usize)
             .map(|style| style.char_pr_id)
-            .unwrap_or(0);
-        shape_at.push((0, id));
-    }
+            .unwrap_or(0)
+    } else {
+        0
+    };
 
-    let controls: Vec<&Record> = record
+    let mut controls = record
         .children
         .iter()
-        .filter(|child| child.tag == T_CTRL_HEADER)
-        .collect();
+        .filter(|child| child.tag == T_CTRL_HEADER);
     if context.state.is_top_level() {
-        paragraph.columns = controls.iter().find_map(|record| parse_columns(record));
+        paragraph.columns = controls.clone().find_map(parse_columns);
     }
-    let mut control_cursor = 0usize;
 
-    let mut chars = Vec::new();
-    if let Some(text) = record
+    let chars = record
         .children
         .iter()
         .find(|child| child.tag == T_PARA_TEXT)
-    {
-        let mut text_reader = text.reader();
-        while text_reader.remaining() >= 2 {
-            chars.push(text_reader.u16());
-        }
-    }
+        .map_or(&[][..], |text| text.data.as_ref().as_chunks::<2>().0);
 
     let mut position = 0u32;
     let mut current = Run {
-        char_pr_id: shape_at[0].1,
+        char_pr_id: shape_at.first().map_or(fallback_id, entry_id),
         ..Run::default()
     };
     let mut buffer = String::new();
     let mut index = 0usize;
     let mut run_cursor = 0usize;
     while index < chars.len() {
-        let code = chars[index];
+        let code = unit(chars, index);
         while shape_at
             .get(run_cursor + 1)
-            .is_some_and(|&(start, _)| start <= position)
+            .is_some_and(|entry| entry_position(entry) <= position)
         {
             run_cursor += 1;
         }
-        let shape = shape_at[run_cursor].1;
+        let shape = shape_at.get(run_cursor).map_or(fallback_id, entry_id);
         if shape != current.char_pr_id {
             flush_text(&mut buffer, &mut current);
             let finished = std::mem::replace(
@@ -245,7 +254,7 @@ pub fn parse_paragraph(record: &Record, context: &mut ParseContext<'_>) -> Parag
                 position += 1;
             }
             9 => {
-                current.items.push(tab_item(&chars, index));
+                current.items.push(tab_item(chars, index));
                 index += 8;
                 position += 8;
             }
@@ -255,10 +264,9 @@ pub fn parse_paragraph(record: &Record, context: &mut ParseContext<'_>) -> Parag
                 position += 8;
             }
             1..=3 | 11 | 12 | 14..=18 | 21..=23 => {
-                let (item, supscript) = if let Some(control) = controls.get(control_cursor) {
-                    control_cursor += 1;
+                let (item, supscript) = if let Some(control) = controls.next() {
                     (
-                        parse_control(control, context),
+                        parse_control_record(control, context),
                         auto_number_supscript(control),
                     )
                 } else {
@@ -285,7 +293,7 @@ pub fn parse_paragraph(record: &Record, context: &mut ParseContext<'_>) -> Parag
             }
             _ => {
                 if (0xD800..=0xDBFF).contains(&code) {
-                    if let Some(&low) = chars.get(index + 1) {
+                    if let Some(low) = chars.get(index + 1).map(|&low| u16::from_le_bytes(low)) {
                         if (0xDC00..=0xDFFF).contains(&low) {
                             let value = 0x1_0000
                                 + ((u32::from(code) - 0xD800) << 10)
@@ -324,10 +332,11 @@ pub fn parse_paragraph(record: &Record, context: &mut ParseContext<'_>) -> Parag
         }
     }
 
-    while control_cursor < controls.len() && context.state.run_items_left.is_some() {
-        let control = controls[control_cursor];
-        control_cursor += 1;
-        if let Some(item) = parse_control(control, context) {
+    while context.state.run_items_left.is_some() {
+        let Some(control) = controls.next() else {
+            break;
+        };
+        if let Some(item) = parse_control_record(control, context) {
             if !context.take_run_item() {
                 break;
             }
@@ -368,7 +377,10 @@ pub fn parse_paragraph(record: &Record, context: &mut ParseContext<'_>) -> Parag
     paragraph
 }
 
-fn parse_memos(children: &[Record], context: &mut ParseContext<'_>) -> Vec<Memo> {
+fn parse_memos<D: AsRef<[u8]>>(
+    children: &[Record<D>],
+    context: &mut ParseContext<'_>,
+) -> Vec<Memo> {
     let mut memos = Vec::new();
     let mut index = 0;
     while index < children.len() {
@@ -383,8 +395,8 @@ fn parse_memos(children: &[Record], context: &mut ParseContext<'_>) -> Vec<Memo>
             .position(|child| child.tag == T_MEMO_LIST)
             .map_or(children.len(), |offset| index + 1 + offset);
         let paragraphs = list_groups(&children[index + 1..end])
-            .first()
-            .map_or_else(Vec::new, |group| parse_nested(&group.paragraphs, context));
+            .next()
+            .map_or_else(Vec::new, |group| parse_nested(group.paragraphs(), context));
         memos.push(Memo {
             shape_id,
             paragraphs,

@@ -2,12 +2,13 @@ use super::block::{Block, FragmentLimits, Lines};
 use super::index::{
     Boundary, FIT_TOLERANCE, Side, TableIndex, col_span, row_span, stored_row_heights,
 };
-use super::object::{Edge, LineGrid, border_items, frame_items};
+use super::object::{Edge, LineGrid, Shared, border_items, frame_edges, frame_items, multi_rail};
 use super::record::Flags;
 use super::{Renderer, body_height, body_rect, page_scale, pt};
 use crate::components::Kind;
 use crate::scene::{Item, Rect};
-use hwp_model::{Cell, Paragraph, RunItem, Section, Table, line_ranges};
+use hwp_model::{Border, BorderFill, Cell, Paragraph, RunItem, Section, Table, line_ranges};
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -77,7 +78,197 @@ fn index_in(value: i32, len: usize) -> Option<usize> {
     usize::try_from(value).ok().filter(|value| *value < len)
 }
 
-type Fills<'f> = HashMap<i32, &'f hwp_model::BorderFill>;
+type Fills<'f> = HashMap<i32, &'f BorderFill>;
+
+fn has_bg(fill: &BorderFill) -> bool {
+    fill.fill_color.is_some() || fill.gradation.is_some() || fill.image_fill.is_some()
+}
+
+fn cell_fill<'f>(table: &Table, fills: &Fills<'f>, cell: &Cell) -> Option<&'f BorderFill> {
+    let own = fills.get(&cell.border_fill_id).copied();
+    if cell.border_fill_id != 0 && own.is_some() {
+        return own;
+    }
+    table
+        .cell_zones
+        .iter()
+        .rev()
+        .find(|zone| {
+            (zone.start_row..=zone.end_row).contains(&cell.row)
+                && (zone.start_col..=zone.end_col).contains(&cell.col)
+        })
+        .and_then(|zone| fills.get(&zone.border_fill_id).copied())
+        .or(own)
+}
+
+fn cell_bg_fill<'f>(table: &Table, fills: &Fills<'f>, cell: &Cell) -> Option<&'f BorderFill> {
+    let own = fills.get(&cell.border_fill_id).copied();
+    if cell.border_fill_id != 0
+        && let Some(fill) = own
+        && has_bg(fill)
+    {
+        return Some(fill);
+    }
+    table
+        .cell_zones
+        .iter()
+        .rev()
+        .find_map(|zone| {
+            ((zone.start_row..=zone.end_row).contains(&cell.row)
+                && (zone.start_col..=zone.end_col).contains(&cell.col))
+            .then(|| fills.get(&zone.border_fill_id).copied())
+            .flatten()
+            .filter(|fill| has_bg(fill))
+        })
+        .or(own)
+}
+
+fn shown(border: &Border) -> bool {
+    border.border_type != "NONE" && !border.border_type.is_empty() && border.width > 0.0
+}
+
+fn style_rank(kind: &str) -> u8 {
+    match kind {
+        kind if multi_rail(kind) => 7,
+        "LONG_DASH" => 5,
+        "DASH" => 4,
+        "DASH_DOT" => 3,
+        "DASH_DOT_DOT" => 2,
+        "DOT" | "CIRCLE" => 1,
+        _ => 6,
+    }
+}
+
+fn darkness(color: u32) -> u32 {
+    let channel = |shift: u32| (color >> shift) & 0xFF;
+    255_000 - (299 * channel(16) + 587 * channel(8) + 114 * channel(0))
+}
+
+fn precedence(a: &Border, b: &Border) -> Ordering {
+    match (shown(a), shown(b)) {
+        (true, true) => a
+            .width
+            .total_cmp(&b.width)
+            .then_with(|| style_rank(&a.border_type).cmp(&style_rank(&b.border_type)))
+            .then_with(|| darkness(a.color).cmp(&darkness(b.color))),
+        (a, b) => a.cmp(&b),
+    }
+}
+
+struct Adjacency<'t, 'f> {
+    table: &'t Table,
+    index: &'t TableIndex,
+    fills: &'t Fills<'f>,
+    rows: &'t [(usize, f64)],
+    columns: usize,
+}
+
+impl<'f> Adjacency<'_, 'f> {
+    fn opposing(&self, side: usize, line: i64, position: i64) -> Option<&'f Border> {
+        let (boundary, facing) = match side {
+            0 => (Boundary::Column, Side::End),
+            1 => (Boundary::Column, Side::Start),
+            2 => (Boundary::Row, Side::End),
+            _ => (Boundary::Row, Side::Start),
+        };
+        let cell = &self.table.cells[self.index.at(boundary, line, facing, position)?];
+        index_in(cell.col, self.columns)?;
+        let fill = cell_fill(self.table, self.fills, cell)?;
+        Some([&fill.right, &fill.left, &fill.bottom, &fill.top][side])
+    }
+
+    fn line(&self, side: usize, cell: &Cell, first: usize, last: usize) -> Option<i64> {
+        let (rows, cols) = (row_span(cell), col_span(cell));
+        let touches = |upper: usize, line: i64| {
+            let below = self.rows.get(upper + 1)?;
+            (self.rows[upper].0 + 1 == below.0).then_some(line)
+        };
+        match side {
+            0 => Some(cols.start),
+            1 => Some(cols.end),
+            2 => {
+                let upper = first.checked_sub(1)?;
+                (self.rows[first].0 as i64 == rows.start).then_some(())?;
+                touches(upper, rows.start)
+            }
+            _ => {
+                (self.rows[last].0 as i64 + 1 == rows.end).then_some(())?;
+                touches(last, rows.end)
+            }
+        }
+    }
+
+    fn resolve(
+        &self,
+        fill: &'f BorderFill,
+        cell: &Cell,
+        (first, last): (usize, usize),
+        (col, end): (usize, usize),
+        (xs, ys): (&[f32], &[f32]),
+        origin: (f32, f32),
+    ) -> Shared<'f> {
+        let mut shared = Shared::own(fill);
+        for side in 0..4 {
+            let Some(line) = self.line(side, cell, first, last) else {
+                continue;
+            };
+            let own = shared.own[side];
+            let positions = if side < 2 { first..last + 1 } else { col..end };
+            let (start, stop) = (positions.start, positions.end);
+            let mut spans: Vec<(f32, f32)> = Vec::new();
+            let mut lost = false;
+            let mut open = false;
+            for at in positions {
+                let position = if side < 2 { self.rows[at].0 } else { at };
+                let other = self.opposing(side, line, position as i64);
+                let (winner, won) = match other {
+                    None => (own, true),
+                    Some(other) => match precedence(own, other) {
+                        Ordering::Greater => (own, true),
+                        Ordering::Less => (other, false),
+                        Ordering::Equal if !shown(own) => (own, true),
+                        Ordering::Equal if side % 2 == 1 => (own, true),
+                        Ordering::Equal => (other, false),
+                    },
+                };
+                if at == start {
+                    shared.ends[side][0] = winner;
+                }
+                if at + 1 == stop {
+                    shared.ends[side][1] = winner;
+                }
+                if won {
+                    let (axis, base) = if side < 2 {
+                        (ys, origin.1)
+                    } else {
+                        (xs, origin.0)
+                    };
+                    let from = if at == start {
+                        f32::NEG_INFINITY
+                    } else {
+                        base + axis[at]
+                    };
+                    let to = if at + 1 == stop {
+                        f32::INFINITY
+                    } else {
+                        base + axis[at + 1]
+                    };
+                    match spans.last_mut() {
+                        Some(previous) if open => previous.1 = to,
+                        _ => spans.push((from, to)),
+                    }
+                } else {
+                    lost = true;
+                }
+                open = won;
+            }
+            if lost {
+                shared.spans[side] = Some(spans);
+            }
+        }
+        shared
+    }
+}
 
 fn vertical_at<'f>(
     table: &Table,
@@ -91,7 +282,7 @@ fn vertical_at<'f>(
         .into_iter()
         .filter_map(|side| {
             let cell = &table.cells[index.at(Boundary::Column, boundary, side, row)?];
-            let fill = fills.get(&cell.border_fill_id)?;
+            let fill = cell_fill(table, fills, cell)?;
             let border = if side == Side::End {
                 &fill.right
             } else {
@@ -128,7 +319,7 @@ fn crossing_double<'f>(
         };
         [line - 1, line].into_iter().filter_map(move |position| {
             let other = &table.cells[index.at(Boundary::Column, boundary, side, position)?];
-            let fill = fills.get(&other.border_fill_id)?;
+            let fill = cell_fill(table, fills, other)?;
             let border = if position < line {
                 (row_span(other).end == line).then_some(&fill.bottom)?
             } else {
@@ -139,7 +330,7 @@ fn crossing_double<'f>(
     };
     let cross = edges(true).max_by(|a, b| a.width.total_cmp(&b.width))?;
     let own = edges(false).map(|border| border.width).fold(0.0, f64::max);
-    (cross.border_type.starts_with("DOUBLE") && cross.width > own).then_some(cross)
+    (multi_rail(&cross.border_type) && cross.width > own).then_some(cross)
 }
 
 fn left_neighbor<'t>(
@@ -180,22 +371,22 @@ fn border_joins(
         } else {
             (across.end, Side::End)
         };
-        let border = |fill: &hwp_model::BorderFill| {
+        fn border(fill: &BorderFill, vertical: bool, low: bool) -> (&str, f64) {
             let border = match (vertical, low) {
                 (false, true) => &fill.top,
                 (false, false) => &fill.bottom,
                 (true, true) => &fill.left,
                 (true, false) => &fill.right,
             };
-            (border.border_type.clone(), border.width)
-        };
-        let Some(own) = fills.get(&cell.border_fill_id).map(|fill| border(fill)) else {
+            (border.border_type.as_str(), border.width)
+        }
+        let Some(own) = cell_fill(table, fills, cell).map(|fill| border(fill, vertical, low))
+        else {
             return false;
         };
         index.at(boundary, line, side, next).is_some_and(|other| {
-            fills
-                .get(&table.cells[other].border_fill_id)
-                .is_some_and(|fill| border(fill) == own)
+            cell_fill(table, fills, &table.cells[other])
+                .is_some_and(|fill| border(fill, vertical, low) == own)
         })
     };
     if vertical {
@@ -242,10 +433,39 @@ fn header_bottom_drawn(
         .peekable();
     above.peek().is_some()
         && above.all(|cell| {
-            fills
-                .get(&table.cells[cell].border_fill_id)
+            cell_fill(table, fills, &table.cells[cell])
                 .is_some_and(|fill| fill.bottom.border_type != "NONE")
         })
+}
+
+fn cacheable(cell: &Cell) -> bool {
+    let flows = cell.paragraphs.iter().any(|para| para.line_segs.is_empty());
+    flows
+        && !cell
+            .paragraphs
+            .iter()
+            .flat_map(|para| &para.runs)
+            .flat_map(|run| &run.items)
+            .any(|item| {
+                matches!(
+                    item,
+                    RunItem::AutoNum(_) | RunItem::Table(_) | RunItem::Shape(_)
+                )
+            })
+}
+
+fn para_has_floating(para: &Paragraph) -> bool {
+    para.runs
+        .iter()
+        .flat_map(|run| &run.items)
+        .filter(|item| {
+            matches!(
+                item,
+                RunItem::Table(_) | RunItem::Picture(_) | RunItem::Shape(_)
+            )
+        })
+        .map(super::object_pos)
+        .any(|pos| !pos.treat_as_char && pos.vert_rel_to == "PARA" && pos.flow_with_text)
 }
 
 impl<'a> Renderer<'a> {
@@ -256,7 +476,7 @@ impl<'a> Renderer<'a> {
             .clone()
     }
 
-    pub(crate) fn grid(&mut self, table: &'a Table) -> (Vec<f64>, Vec<f64>) {
+    pub(crate) fn grid(&mut self, table: &'a Table) -> super::Grid {
         let key = table as *const Table as usize;
         if let Some(grid) = self.grids.get(&key) {
             return grid.clone();
@@ -397,8 +617,9 @@ impl<'a> Renderer<'a> {
                 }
             }
         }
-        self.grids.insert(key, (columns.clone(), rows.clone()));
-        (columns, rows)
+        let grid = Arc::new((columns, rows));
+        self.grids.insert(key, grid.clone());
+        grid
     }
 
     pub(crate) fn stacked_growth(&mut self, table: &'a Table, line_height: f64) -> f64 {
@@ -410,7 +631,8 @@ impl<'a> Renderer<'a> {
         {
             return 0.0;
         }
-        let (_, rows) = self.grid(table);
+        let grid = self.grid(table);
+        let rows = &grid.1;
         let height = rows.iter().sum::<f64>()
             + (rows.len() + 1) as f64 * spacing(table)
             + table.out_margins.top
@@ -468,9 +690,18 @@ impl<'a> Renderer<'a> {
         } else {
             Vec::new()
         };
-        self.squeezed(cell, |renderer| {
+        let reusable = cacheable(cell);
+        let key = (std::ptr::from_ref(cell) as usize, width.to_bits(), restack);
+        if reusable && let Some(block) = self.cell_blocks.get(&key) {
+            return block.clone();
+        }
+        let block = self.squeezed(cell, |renderer| {
             renderer.measure_block(&cell.paragraphs, width.max(0.0), &offsets)
-        })
+        });
+        if reusable {
+            self.cell_blocks.insert(key, block.clone());
+        }
+        block
     }
 
     fn cell_height(&mut self, cell: &'a Cell, block: &Block<'a>, only: Option<&Lines>) -> f64 {
@@ -485,9 +716,20 @@ impl<'a> Renderer<'a> {
                     },
                     None => (0..resolved.segs.len()).collect(),
                 };
+                let pp = renderer.para_pr(para.para_pr_id);
+                let use_box = para.line_segs.is_empty()
+                    && matches!(pp.line_spacing_type.as_str(), "AT_LEAST" | "FIXED");
+                let seg_count = resolved.segs.len();
                 for li in &selected {
                     let seg = &resolved.segs[*li];
-                    bottom = bottom.max(seg.vertpos + seg.vertsize);
+                    let h = if use_box {
+                        seg.vertsize
+                            + seg.spacing
+                            + if *li + 1 == seg_count { pp.next } else { 0.0 }
+                    } else {
+                        seg.vertsize
+                    };
+                    bottom = bottom.max(seg.vertpos + h);
                 }
                 bottom =
                     bottom.max(renderer.floating_bottom_in_segs(para, &resolved.segs, &selected));
@@ -507,6 +749,9 @@ impl<'a> Renderer<'a> {
         segs: &[hwp_model::LineSeg],
         selected: &[usize],
     ) -> f64 {
+        if !para_has_floating(para) {
+            return 0.0;
+        }
         let stream = self.atoms(para);
         let ranges = line_ranges(segs, stream.len());
         let mut bottom = 0.0f64;
@@ -539,9 +784,10 @@ impl<'a> Renderer<'a> {
         origin: (f32, f32),
         section: &'a Section,
     ) {
-        let (columns, natural) = self.grid(table);
+        let grid = self.grid(table);
+        let (columns, natural) = &*grid;
         let extra = if self.table_index(table).split {
-            self.merged_extra(table, &columns, &natural, None)
+            self.merged_extra(table, columns, natural, None)
         } else {
             vec![0.0; natural.len()]
         };
@@ -553,7 +799,7 @@ impl<'a> Renderer<'a> {
             .collect();
         self.draw_table_piece(
             table,
-            &columns,
+            columns,
             &rows,
             &|_| None,
             &HashMap::new(),
@@ -580,7 +826,8 @@ impl<'a> Renderer<'a> {
         } else {
             LineGrid::Scaled
         };
-        let spacing = pt(spacing(table));
+        let spacing_units = spacing(table);
+        let spacing = pt(spacing_units);
         let mut col_x = vec![spacing];
         for width in columns {
             col_x.push(col_x[col_x.len() - 1] + pt(*width) + spacing);
@@ -635,29 +882,35 @@ impl<'a> Renderer<'a> {
                 col_x[end] - col_x[col] - spacing,
                 row_y[last + 1] - row_y[first] - spacing,
             );
-            let span_text = if cell.row_span > 1 || cell.col_span > 1 {
-                format!("{}행 {}열 병합", cell.row_span.max(1), cell.col_span.max(1))
-            } else {
-                String::new()
-            };
-            self.rec.begin(
-                Kind::Cell,
-                &format!("{}행 {}열", cell.row + 1, cell.col + 1),
-                &span_text,
-                Flags::default(),
-            );
-            self.rec_extend(rect);
-            let fill = self.border_fills.get(&cell.border_fill_id).copied();
-            if let Some(fill) = fill {
-                match &fill.gradation {
-                    Some(gradient) => self.gradient_fill(rect, fill.fill_color, gradient),
+            if self.rec.is_on() {
+                let span_text = if cell.row_span > 1 || cell.col_span > 1 {
+                    format!("{}행 {}열 병합", cell.row_span.max(1), cell.col_span.max(1))
+                } else {
+                    String::new()
+                };
+                self.rec.begin(
+                    Kind::Cell,
+                    &format!("{}행 {}열", cell.row + 1, cell.col + 1),
+                    &span_text,
+                    Flags::default(),
+                );
+                self.rec_extend(rect);
+            }
+            let bg_fill = cell_bg_fill(table, &self.border_fills, cell);
+            if let Some(bg) = bg_fill {
+                match &bg.gradation {
+                    Some(gradient) => self.gradient_fill(rect, bg.fill_color, gradient),
                     None => {
-                        if let Some(color) = fill.fill_color {
+                        if let Some(color) = bg.fill_color {
                             self.fill(rect, color, 1.0);
                         }
                     }
                 }
+                if let Some(image) = &bg.image_fill {
+                    self.image_fill(image, rect);
+                }
             }
+            let fill = cell_fill(table, &self.border_fills, cell);
             let margins = &cell.margins;
             let inner = Rect::new(
                 x + pt(margins.left),
@@ -690,28 +943,30 @@ impl<'a> Renderer<'a> {
             let prev_squeeze = self.cell_squeeze;
             self.cell_squeeze = cell.line_wrap == "SQUEEZE";
             self.add(Item::Clip(rect));
-            for (pi, (para, resolved)) in cell
-                .paragraphs
-                .iter()
-                .zip(&cell_paged.block.paragraphs)
-                .enumerate()
-            {
-                let lines = match &only {
-                    Some(only) => match only.get(&pi) {
-                        Some(lines) => Some(lines),
-                        None => continue,
-                    },
-                    None => None,
-                };
-                self.draw_resolved(
-                    para,
-                    &resolved.segs,
-                    (inner.x, inner.y + dy),
-                    inner.width,
-                    section,
-                    lines,
-                );
-            }
+            self.isolated_borders(|renderer| {
+                for (pi, (para, resolved)) in cell
+                    .paragraphs
+                    .iter()
+                    .zip(&cell_paged.block.paragraphs)
+                    .enumerate()
+                {
+                    let lines = match &only {
+                        Some(only) => match only.get(&pi) {
+                            Some(lines) => Some(lines),
+                            None => continue,
+                        },
+                        None => None,
+                    };
+                    renderer.draw_resolved(
+                        para,
+                        &resolved.segs,
+                        (inner.x, inner.y + dy),
+                        inner.width,
+                        section,
+                        lines,
+                    );
+                }
+            });
             self.cell_squeeze = prev_squeeze;
             self.add(Item::Pop);
             if let Some(fill) = fill {
@@ -744,8 +999,27 @@ impl<'a> Renderer<'a> {
                     }),
                     _ => [None; 2],
                 };
-                frame_items(
-                    fill,
+                let shared = if pt(spacing_units) == 0.0 {
+                    let adjacency = Adjacency {
+                        table,
+                        index: &index,
+                        fills: &self.border_fills,
+                        rows,
+                        columns: columns.len(),
+                    };
+                    adjacency.resolve(
+                        fill,
+                        cell,
+                        (first, last),
+                        (col, end),
+                        (&col_x, &row_y),
+                        origin,
+                    )
+                } else {
+                    Shared::own(fill)
+                };
+                frame_edges(
+                    &shared,
                     rect,
                     grid,
                     (
@@ -826,7 +1100,8 @@ impl<'a> Renderer<'a> {
     ) -> Split<'a> {
         let index = self.table_index(table);
         let saved = index.split;
-        let (columns, natural) = self.grid(table);
+        let grid = self.grid(table);
+        let (columns, natural) = &*grid;
         let stored = stored_row_heights(table);
         let spacing = spacing(table);
         let count = natural.len();
@@ -842,9 +1117,7 @@ impl<'a> Renderer<'a> {
                 continue;
             };
             let margins = cell.margins.top + cell.margins.bottom;
-            let line = self
-                .border_fills
-                .get(&cell.border_fill_id)
+            let line = cell_fill(table, &self.border_fills, cell)
                 .filter(|fill| fill.bottom.border_type != "NONE")
                 .map_or(0.0, |fill| fill.bottom.width * 7200.0 / 25.4);
             cut_reserve[row] = cut_reserve[row].max(cell.margins.bottom - line);
@@ -855,7 +1128,7 @@ impl<'a> Renderer<'a> {
             for (k, fragment) in fragments.iter().enumerate() {
                 list[k] = list[k].max(lines_bottom(&block, fragment) + margins);
             }
-            let width = content_width(cell, &columns, spacing);
+            let width = content_width(cell, columns, spacing);
             let measured = self.cell_block(cell, width, !saved);
             content[row] = content[row].max(self.cell_height(cell, &measured, None) + margins);
             if cell.paragraphs.iter().any(|para| para.line_segs.is_empty()) {
@@ -1054,7 +1327,7 @@ impl<'a> Renderer<'a> {
                     drawn[*row] += *height;
                 }
             }
-            let extra = self.merged_extra(table, &columns, &natural, Some(&drawn));
+            let extra = self.merged_extra(table, columns, natural, Some(&drawn));
             let mut changed = false;
             for (row, extra) in extra.iter().enumerate() {
                 let height = natural[row] + extra;
@@ -1099,18 +1372,23 @@ impl<'a> Renderer<'a> {
             .clamp(0.0, capacity.max(0.0));
         let index = self.table_index(table);
         if !index.split {
+            let grid = self.grid(table);
+            let rows = &grid.1;
+            let total =
+                rows.iter().sum::<f64>() + f64::from(table.rows + 1) * spacing(table) + tail;
+            if total <= first_capacity + FIT_TOLERANCE {
+                return None;
+            }
             let paras = || table.cells.iter().flat_map(|cell| &cell.paragraphs);
             let reflowed = if table.pos.treat_as_char {
                 reflow && paras().all(|para| para.line_segs.is_empty())
             } else {
                 paras().any(|para| para.line_segs.is_empty())
             };
-            if !reflowed {
-                return None;
-            }
-            let (_, rows) = self.grid(table);
-            if rows.iter().sum::<f64>() + f64::from(table.rows + 1) * spacing(table) + tail
-                <= first_capacity + FIT_TOLERANCE
+            if !reflowed
+                && total <= capacity + FIT_TOLERANCE
+                && (total <= table.height + FIT_TOLERANCE
+                    || (table.rows <= 1 && table.height <= first_capacity + FIT_TOLERANCE))
             {
                 return None;
             }
@@ -1129,7 +1407,8 @@ impl<'a> Renderer<'a> {
         if pieces.len() < 2 && !stretched {
             return None;
         }
-        let (columns, _) = self.grid(table);
+        let grid = self.grid(table);
+        let columns = &grid.0;
         let mut seen = vec![0usize; table.cells.len()];
         let (mut x, mut y) = (rect.x, first_y);
         let first = pieces.iter().position(|piece| !piece.rows.is_empty())?;
@@ -1142,8 +1421,8 @@ impl<'a> Renderer<'a> {
             if i > 0 {
                 let old_column = self.column;
                 self.next_column(section, true);
-                x += (self.column as f32 - old_column as f32) * self.column_step;
-                y = origin.1 + pt(table.out_margins.top);
+                x += self.col_offset(self.column) - self.col_offset(old_column);
+                y = origin.1 + pt(self.zone_top + table.out_margins.top);
                 if i == first {
                     y += caption_top;
                 }
@@ -1169,7 +1448,7 @@ impl<'a> Renderer<'a> {
             let lookup = |ci: usize| fragments.get(&ci).copied().flatten();
             self.draw_table_piece(
                 table,
-                &columns,
+                columns,
                 &piece.rows,
                 &lookup,
                 &cells,
@@ -1186,8 +1465,52 @@ impl<'a> Renderer<'a> {
                 0.0
             };
             self.extend_columns(y - top, fragment.bottom() + below);
-            bottom = f64::from(y - origin.1 + below) * 100.0 + height + table.out_margins.bottom;
+            if !table.pos.treat_as_char && super::takes_space(&table.pos) {
+                self.floats.push(super::outer(fragment, &table.out_margins));
+            }
+            bottom = f64::from(y - (origin.1 + pt(self.zone_top)) + below) * 100.0
+                + height
+                + table.out_margins.bottom;
+            self.zone_bottom = self.zone_bottom.max(bottom);
         }
         Some(bottom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_multi_rail_crossing_is_recognised() {
+        for kind in ["SLIM_THICK", "THICK_SLIM", "SLIM_THICK_SLIM", "DOUBLE_SLIM"] {
+            let cross = BorderFill {
+                id: 1,
+                top: Border {
+                    border_type: kind.into(),
+                    width: 0.5,
+                    color: 0,
+                },
+                ..BorderFill::default()
+            };
+            let cell = |row, col, border_fill_id| Cell {
+                row,
+                col,
+                row_span: 1,
+                col_span: 1,
+                border_fill_id,
+                ..Cell::default()
+            };
+            let table = Table {
+                rows: 2,
+                cols: 2,
+                cells: vec![cell(0, 0, 0), cell(0, 1, 0), cell(1, 1, 1)],
+                ..Table::default()
+            };
+            let fills = Fills::from([(1, &cross)]);
+            let index = TableIndex::new(&table);
+            let found = crossing_double(&table, &index, &fills, &table.cells[0], 1, 1);
+            assert_eq!(found.map(|border| border.border_type.as_str()), Some(kind));
+        }
     }
 }

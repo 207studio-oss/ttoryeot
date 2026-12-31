@@ -75,8 +75,7 @@ fn password_flag_is_fatal() {
     };
     assert!(matches!(
         parse(&hwp5(0x2, &[0], 1), &with_password),
-        Err(Fatal::UnsupportedEncryption(detail))
-            if detail.contains("shorter than 48 bytes")
+        Err(Fatal::CorruptDocument(detail)) if detail.contains("DES block")
     ));
 }
 

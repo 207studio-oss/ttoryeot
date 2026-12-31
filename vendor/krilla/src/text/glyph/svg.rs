@@ -5,11 +5,8 @@ use crate::surface::Surface;
 use crate::text::Font;
 use crate::text::GlyphId;
 
-pub(crate) fn has_svg_data(font: &Font, glyph: GlyphId) -> bool {
-    font.font_ref()
-        .svg()
-        .map(|svg_table| svg_table.glyph_data(glyph.to_skrifa()).is_ok())
-        .is_ok()
+pub(crate) fn has_svg_data(font: &Font) -> bool {
+    font.has_svg()
 }
 
 /// Draw an SVG-based glyph on a surface.

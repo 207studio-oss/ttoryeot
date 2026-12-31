@@ -7,6 +7,7 @@ pub enum Format {
     Zip,
     Hwp3,
     Hwpml,
+    Rtf,
     Unknown,
 }
 
@@ -23,5 +24,37 @@ pub fn detect(bytes: &[u8]) -> Format {
     if hwp_hwpml::has_signature(bytes) {
         return Format::Hwpml;
     }
+    if ttoryeot_rtf::has_signature(bytes) {
+        return Format::Rtf;
+    }
     Format::Unknown
+}
+
+pub fn is_hwpx(bytes: &[u8]) -> bool {
+    detect(bytes) == Format::Zip && !ttoryeot_docx::is_docx_zip(bytes)
+}
+
+pub fn format_name(bytes: &[u8]) -> &'static str {
+    match detect(bytes) {
+        Format::Cfb => {
+            if ttoryeot_doc::is_doc_cfb(bytes) {
+                "doc"
+            } else if ttoryeot_docx::is_encrypted_ooxml_cfb(bytes) {
+                "docx"
+            } else {
+                "hwp5"
+            }
+        }
+        Format::Zip => {
+            if ttoryeot_docx::is_docx_zip(bytes) {
+                "docx"
+            } else {
+                "hwpx"
+            }
+        }
+        Format::Hwp3 => "hwp3",
+        Format::Hwpml => "hwpml",
+        Format::Rtf => "rtf",
+        Format::Unknown => "unknown",
+    }
 }

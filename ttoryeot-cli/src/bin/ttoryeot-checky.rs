@@ -2,6 +2,7 @@ use clap::Parser;
 use hwp_core::{BlobKind, Document, Fatal, ParseOptions, SCHEMA_VERSION, Warning, parse};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -11,6 +12,11 @@ mod output;
 mod password;
 #[path = "../stdout.rs"]
 mod stdout;
+
+use output::InputGuard;
+
+#[global_allocator]
+static ALLOCATOR: ttoryeot_alloc::Allocator = ttoryeot_alloc::Allocator;
 
 #[derive(Serialize)]
 struct Success<'a> {
@@ -81,9 +87,10 @@ struct Cli {
 }
 
 fn emit_json<T: Serialize>(value: &T) -> std::io::Result<()> {
-    let mut line = serde_json::to_vec(value)?;
-    line.push(b'\n');
-    stdout::write(&line)
+    stdout::write_with(|out| {
+        serde_json::to_writer(&mut *out, value)?;
+        out.write_all(b"\n")
+    })
 }
 
 fn report<T: Serialize>(value: &T, code: ExitCode) -> ExitCode {
@@ -110,15 +117,37 @@ fn export_assets(
     dir: &Path,
 ) -> std::io::Result<BTreeMap<String, String>> {
     std::fs::create_dir_all(dir)?;
+    let guard = InputGuard::new(input, dir)?;
     let mut assets = BTreeMap::new();
     for (idx, blob) in document.bins.iter().enumerate() {
         if blob.kind != BlobKind::Picture || blob.data.is_empty() {
             continue;
         }
-        let fname = format!("{}.{}", safe_stem(&blob.id, idx), sniff_ext(&blob.data));
+        let (ext, bytes): (&str, std::borrow::Cow<'_, [u8]>) =
+            if matches!(sniff_ext(&blob.data), "wmf" | "emf")
+                || hwp_core::metafile::is_metafile(&blob.data)
+            {
+                if let Ok(meta) = hwp_core::metafile::parse(&blob.data) {
+                    (
+                        "svg",
+                        std::borrow::Cow::Owned(hwp_core::metafile::to_svg(&meta).into_bytes()),
+                    )
+                } else {
+                    (
+                        sniff_ext(&blob.data),
+                        std::borrow::Cow::Borrowed(&blob.data),
+                    )
+                }
+            } else {
+                (
+                    sniff_ext(&blob.data),
+                    std::borrow::Cow::Borrowed(&blob.data),
+                )
+            };
+        let fname = format!("{}.{ext}", safe_stem(&blob.id, idx));
         let path = dir.join(&fname);
-        output::refuse_overwriting_input(input, &path)?;
-        ttoryeot::files::replace_file(&path, &blob.data)?;
+        guard.check(fname.as_ref())?;
+        ttoryeot::files::replace_file_unsynced(&path, &bytes)?;
         assets.insert(blob.id.clone(), fname);
     }
     Ok(assets)
@@ -149,6 +178,7 @@ fn main() -> ExitCode {
         Ok(parsed) => parsed,
         Err(fatal) => return refuse(&fatal),
     };
+    drop(bytes);
     parsed.document.sanitize_non_finite();
     let assets = match assets_dir
         .as_deref()
@@ -158,6 +188,7 @@ fn main() -> ExitCode {
         Ok(assets) => assets.unwrap_or_default(),
         Err(e) => return refuse(&Fatal::Internal(format!("asset export failed: {e}"))),
     };
+    parsed.document.bins.clear();
     report(
         &Success {
             schema: SCHEMA_VERSION,

@@ -2,7 +2,7 @@ use serde::{Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use super::{fix, fix_map, Gradient, HwpUnit};
+use super::{fix, fix_map, Gradient, HwpUnit, ImageFill};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,6 +109,8 @@ pub struct ParaPr {
     pub tab_pr_id_ref: i32,
     #[serde(rename = "borderFillIDRef")]
     pub border_fill_id_ref: i32,
+    #[serde(default, skip_serializing_if = "Margins::is_zero")]
+    pub border_offsets: Margins,
     pub break_latin_word: String,
     pub break_non_latin_word: String,
     pub line_wrap: String,
@@ -142,6 +144,7 @@ impl Default for ParaPr {
             heading_level: 0,
             tab_pr_id_ref: 0,
             border_fill_id_ref: 0,
+            border_offsets: Margins::default(),
             break_latin_word: "KEEP_WORD".to_string(),
             break_non_latin_word: "BREAK_WORD".to_string(),
             line_wrap: "BREAK".to_string(),
@@ -179,6 +182,7 @@ impl ParaPr {
             fix(value, 0.0);
         }
         fix(&mut self.line_spacing, 160.0);
+        self.border_offsets.fix_non_finite();
     }
 }
 
@@ -310,6 +314,8 @@ pub struct BorderFill {
     pub fill_color: Option<u32>,
     #[serde(rename = "gradient", serialize_with = "gradient_stops")]
     pub gradation: Option<Gradient>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_fill: Option<ImageFill>,
 }
 
 impl Default for BorderFill {
@@ -325,6 +331,7 @@ impl Default for BorderFill {
             back_slash: "NONE".to_string(),
             fill_color: None,
             gradation: None,
+            image_fill: None,
         }
     }
 }
@@ -503,6 +510,10 @@ pub struct Margins {
 }
 
 impl Margins {
+    pub fn is_zero(&self) -> bool {
+        self.left == 0.0 && self.right == 0.0 && self.top == 0.0 && self.bottom == 0.0
+    }
+
     pub fn fix_non_finite(&mut self) {
         for value in [
             &mut self.left,

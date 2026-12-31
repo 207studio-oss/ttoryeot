@@ -1,12 +1,15 @@
-use hwp_core::{Document, Fatal, ParseOptions, SCHEMA_VERSION, Warning, parse};
+use hwp_core::{Document, Fatal, ParseOptions, Parsed, SCHEMA_VERSION, Warning, parse};
 use serde::Serialize;
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[path = "../stdout.rs"]
 mod stdout;
+
+#[global_allocator]
+static ALLOCATOR: ttoryeot_alloc::Allocator = ttoryeot_alloc::Allocator;
 
 #[derive(Serialize)]
 struct Success<'a> {
@@ -129,11 +132,12 @@ fn read_input(path: &Path) -> Result<Vec<u8>, Fatal> {
 enum Response {
     Json(String),
     Frame(Vec<u8>),
+    Model(Box<Parsed>),
 }
 
-fn response(bytes: &[u8], format: OutputFormat, file: &str) -> Response {
+fn response(bytes: Vec<u8>, format: OutputFormat, file: &str) -> Response {
     if format == OutputFormat::NumberingRaw {
-        return match hwp_core::hwp5::numbering::numbering_raw(bytes) {
+        return match hwp_core::hwp5::numbering::numbering_raw(&bytes) {
             Ok(heads) => {
                 json_response(serde_json::json!({"file": file, "ok": true, "heads": heads}))
             }
@@ -141,9 +145,11 @@ fn response(bytes: &[u8], format: OutputFormat, file: &str) -> Response {
         };
     }
     if format == OutputFormat::Frame {
-        return Response::Frame(hwp_core::frame::parse_frame(bytes));
+        return Response::Frame(hwp_core::frame::parse_frame(&bytes));
     }
-    match parse(bytes, &ParseOptions::default()) {
+    let parsed = parse(&bytes, &ParseOptions::default());
+    drop(bytes);
+    match parsed {
         Ok(mut parsed) => {
             parsed.document.sanitize_non_finite();
             if format == OutputFormat::ShapeFills {
@@ -180,12 +186,7 @@ fn response(bytes: &[u8], format: OutputFormat, file: &str) -> Response {
                 }
                 return Response::Json(output);
             }
-            json_response(Success {
-                schema: SCHEMA_VERSION,
-                ok: true,
-                document: &parsed.document,
-                warnings: &parsed.warnings,
-            })
+            Response::Model(Box::new(parsed))
         }
         Err(fatal) => failure(format, &fatal, file),
     }
@@ -230,7 +231,7 @@ fn main() -> ExitCode {
     let args = match parse_args(std::env::args_os().skip(1)) {
         Ok(Some(args)) => args,
         Ok(None) => {
-            if let Err(error) = stdout::write(format!("{}\n", usage()).as_bytes()) {
+            if let Err(error) = stdout::write_with(|out| writeln!(out, "{}", usage())) {
                 return stdout::failed(&error, ExitCode::SUCCESS);
             }
             return ExitCode::SUCCESS;
@@ -244,13 +245,25 @@ fn main() -> ExitCode {
     for path in &args.paths {
         let name = input_name(path);
         let response = match read_input(path) {
-            Ok(bytes) => response(&bytes, args.format, &name),
+            Ok(bytes) => response(bytes, args.format, &name),
             Err(fatal) => failure(args.format, &fatal, &name),
         };
         let written = match response {
             Response::Json(line) if line.is_empty() => Ok(()),
-            Response::Json(line) => stdout::write(format!("{line}\n").as_bytes()),
-            Response::Frame(frame) => stdout::write(&frame),
+            Response::Json(line) => stdout::write_with(|out| writeln!(out, "{line}")),
+            Response::Frame(frame) => stdout::write_with(|out| out.write_all(&frame)),
+            Response::Model(parsed) => stdout::write_with(|out| {
+                serde_json::to_writer(
+                    &mut *out,
+                    &Success {
+                        schema: SCHEMA_VERSION,
+                        ok: true,
+                        document: &parsed.document,
+                        warnings: &parsed.warnings,
+                    },
+                )?;
+                out.write_all(b"\n")
+            }),
         };
         if let Err(error) = written {
             return stdout::failed(&error, ExitCode::SUCCESS);

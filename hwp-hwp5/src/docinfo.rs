@@ -2,8 +2,8 @@ use hwp_model::normalize::{paragraph_length, SHAPE_LINE_TYPES};
 use std::collections::BTreeMap;
 
 use hwp_model::model::{
-    Border, BorderFill, Bullet, CharPr, Document, FontFace, MemoShape, Numbering, NumberingHead,
-    ParaHead, ParaPr, Style, TabPr, TabStop,
+    Border, BorderFill, Bullet, CharPr, Document, FontFace, HwpUnit, Margins, MemoShape, Numbering,
+    NumberingHead, ParaHead, ParaPr, Style, TabPr, TabStop,
 };
 use hwp_model::report::{Warning, WarningKind};
 
@@ -57,7 +57,7 @@ pub(crate) fn numbering_head(reader: &mut BinReader<'_>) -> Option<NumberingHead
     })
 }
 
-fn definition_prefix(record: &Record) -> Option<(&'static str, usize)> {
+fn definition_prefix<D: AsRef<[u8]>>(record: &Record<D>) -> Option<(&'static str, usize)> {
     Some(match record.tag {
         T_BIN_DATA if matches!(record.reader().u16() & 0xF, 1 | 2) => ("BIN_DATA", 4),
         T_BIN_DATA => ("BIN_DATA", 2),
@@ -95,13 +95,21 @@ pub fn parse_doc_info(
 ) -> BinDataStreams {
     let mut all = Vec::new();
     flatten(records, &mut all);
+    parse_flat_doc_info(all.iter().copied(), version, document, warnings)
+}
 
+pub(super) fn parse_flat_doc_info<'r, D: AsRef<[u8]> + 'r>(
+    all: impl Iterator<Item = &'r Record<D>> + Clone,
+    version: u32,
+    document: &mut Document,
+    warnings: &mut Vec<Warning>,
+) -> BinDataStreams {
     document.track_changes |= all
-        .iter()
+        .clone()
         .any(|record| record.tag == T_TRACK_CHANGE_CONTENT);
 
     let mut face_counts = [0usize; 7];
-    if let Some(id_mappings) = all.iter().find(|record| record.tag == T_ID_MAPPINGS) {
+    if let Some(id_mappings) = all.clone().find(|record| record.tag == T_ID_MAPPINGS) {
         let mut reader = id_mappings.reader();
         let _ = reader.u32();
         for count in &mut face_counts {
@@ -131,7 +139,7 @@ pub fn parse_doc_info(
         if tally.seen > MAX_DEFINITIONS {
             continue;
         }
-        let body = (record.data.len() >= prefix).then(|| record.reader());
+        let body = (record.data.as_ref().len() >= prefix).then(|| record.reader());
         tally.short += usize::from(body.is_none());
         match record.tag {
             T_BIN_DATA => {
@@ -195,146 +203,24 @@ pub fn parse_doc_info(
                 lang_seen += 1;
             }
             T_BORDER_FILL => {
-                let mut border_fill = BorderFill {
-                    id: border_fill_index,
-                    ..BorderFill::default()
+                let border_fill = match body {
+                    Some(reader) => read_border_fill(border_fill_index, reader),
+                    None => BorderFill {
+                        id: border_fill_index,
+                        ..BorderFill::default()
+                    },
                 };
-                if let Some(mut reader) = body {
-                    let attr = reader.u16();
-                    let mut sides: [Border; 4] = std::array::from_fn(|_| Border::default());
-                    for side in &mut sides {
-                        let kind = reader.u8();
-                        let width = reader.u8();
-                        let color = reader.u32();
-                        *side = Border {
-                            border_type: border_type(kind).to_string(),
-                            width: border_width(width),
-                            color: color_ref(color),
-                        };
-                    }
-                    border_fill.left = sides[0].clone();
-                    border_fill.right = sides[1].clone();
-                    border_fill.top = sides[2].clone();
-                    border_fill.bottom = sides[3].clone();
-                    let diagonal_kind = reader.u8();
-                    let diagonal_width = reader.u8();
-                    let diagonal_color = reader.u32();
-                    border_fill.diagonal = Border {
-                        border_type: border_type(diagonal_kind).to_string(),
-                        width: border_width(diagonal_width),
-                        color: color_ref(diagonal_color),
-                    };
-                    if attr & 0x8 != 0 {
-                        border_fill.slash = "SLASH".to_string();
-                    }
-                    if attr & 0x40 != 0 {
-                        border_fill.back_slash = "BACK".to_string();
-                    }
-                    let fill_type = reader.u32();
-                    if fill_type & 1 != 0 {
-                        let background = reader.u32();
-                        let _ = reader.u32();
-                        let _ = reader.i32();
-                        border_fill.fill_color = Some(color_ref(background));
-                    }
-                    if fill_type & 4 != 0 {
-                        let gradation = super::shape::fill::gradient(&mut reader);
-                        if let Some((gradation, first)) = gradation
-                            .and_then(|g| g.colors.first().copied().map(|first| (g, first)))
-                        {
-                            border_fill.fill_color = border_fill.fill_color.or(Some(first));
-                            border_fill.gradation = Some(gradation);
-                        }
-                    }
-                }
                 document.border_fills.push(border_fill);
                 border_fill_index = border_fill_index.saturating_add(1);
             }
             T_CHAR_SHAPE => {
-                let mut char_pr = CharPr {
-                    id: char_pr_index,
-                    ..CharPr::default()
+                let char_pr = match body {
+                    Some(reader) => read_char_pr(char_pr_index, version, reader),
+                    None => CharPr {
+                        id: char_pr_index,
+                        ..CharPr::default()
+                    },
                 };
-                if let Some(mut reader) = body {
-                    for language in LANGS {
-                        char_pr
-                            .font_ref
-                            .insert(language.to_string(), i32::from(reader.u16()));
-                    }
-                    for language in LANGS {
-                        char_pr
-                            .ratio
-                            .insert(language.to_string(), f64::from(reader.u8()));
-                    }
-                    for language in LANGS {
-                        char_pr
-                            .spacing
-                            .insert(language.to_string(), f64::from(reader.i8()));
-                    }
-                    for language in LANGS {
-                        char_pr
-                            .rel_sz
-                            .insert(language.to_string(), f64::from(reader.u8()));
-                    }
-                    for language in LANGS {
-                        char_pr
-                            .offset
-                            .insert(language.to_string(), f64::from(reader.i8()));
-                    }
-                    char_pr.height = f64::from(reader.i32());
-                    let attr = reader.u32();
-                    char_pr.italic = attr & 1 != 0;
-                    char_pr.bold = attr & 2 != 0;
-                    char_pr.underline = match (attr >> 2) & 3 {
-                        1 => "BOTTOM",
-                        3 => "TOP",
-                        _ => "NONE",
-                    }
-                    .to_string();
-                    char_pr.underline_shape = char_line_type((attr >> 4) & 15).to_string();
-                    char_pr.sym_mark = match (attr >> 21) & 15 {
-                        1 => "DOT_ABOVE",
-                        2 => "RING_ABOVE",
-                        3 => "CARON",
-                        4 => "TILDE",
-                        5 => "SIDE",
-                        6 => "COLON",
-                        _ => "NONE",
-                    }
-                    .to_string();
-                    char_pr.shadow_type = match (attr >> 11) & 3 {
-                        1 => "DROP",
-                        2 => "CONTINUOUS",
-                        _ => "NONE",
-                    }
-                    .to_string();
-                    char_pr.outline = (attr >> 8) & 7 != 0;
-                    char_pr.shadow = (attr >> 11) & 3 != 0;
-                    char_pr.emboss = attr & (1 << 13) != 0;
-                    char_pr.engrave = attr & (1 << 14) != 0;
-                    char_pr.supscript = attr & (1 << 15) != 0;
-                    char_pr.sub_script = attr & (1 << 16) != 0;
-                    char_pr.use_font_space = attr & (1 << 25) != 0;
-                    char_pr.kerning = attr & (1 << 30) != 0;
-                    char_pr.strikeout = (attr >> 18) & 7 != 0 && (attr >> 26) & 0xF <= 12;
-                    char_pr.shadow_offset_x = f64::from(reader.i8());
-                    char_pr.shadow_offset_y = f64::from(reader.i8());
-                    char_pr.text_color = color_ref(reader.u32());
-                    char_pr.underline_color = color_ref(reader.u32());
-                    let shade = reader.u32();
-                    if shade != 0xFFFF_FFFF {
-                        char_pr.shade_color = Some(color_ref(shade));
-                    }
-                    if reader.remaining() >= 4 {
-                        char_pr.shadow_color = color_ref(reader.u32());
-                        if version >= 0x0500_0201 && reader.remaining() >= 2 {
-                            char_pr.border_fill_id_ref = i32::from(reader.u16());
-                            if version >= 0x0500_0300 && reader.remaining() >= 4 {
-                                char_pr.strikeout_color = color_ref(reader.u32());
-                            }
-                        }
-                    }
-                }
                 document.char_prs.push(char_pr);
                 char_pr_index = char_pr_index.saturating_add(1);
             }
@@ -374,86 +260,13 @@ pub fn parse_doc_info(
                 tab_index = tab_index.saturating_add(1);
             }
             T_PARA_SHAPE => {
-                let mut para_pr = ParaPr {
-                    id: para_pr_index,
-                    ..ParaPr::default()
+                let para_pr = match body {
+                    Some(reader) => read_para_pr(para_pr_index, version, reader),
+                    None => ParaPr {
+                        id: para_pr_index,
+                        ..ParaPr::default()
+                    },
                 };
-                if let Some(mut reader) = body {
-                    let attr = reader.u32();
-                    para_pr.line_spacing_type = line_spacing_type(attr & 3).to_string();
-                    para_pr.break_latin_word = match (attr >> 5) & 3 {
-                        1 => "HYPHENATION",
-                        2 => "BREAK_WORD",
-                        _ => "KEEP_WORD",
-                    }
-                    .to_string();
-                    para_pr.snap_to_grid = attr & (1 << 8) != 0;
-                    para_pr.condense = ((attr >> 9) & 127) as u8;
-                    para_pr.widow_orphan = attr & (1 << 16) != 0;
-                    para_pr.keep_with_next = attr & (1 << 17) != 0;
-                    para_pr.keep_lines = attr & (1 << 18) != 0;
-                    para_pr.page_break_before = attr & (1 << 19) != 0;
-                    para_pr.vert_align = match (attr >> 20) & 3 {
-                        1 => "TOP",
-                        2 => "CENTER",
-                        3 => "BOTTOM",
-                        _ => "BASELINE",
-                    }
-                    .to_string();
-                    para_pr.font_line_height = attr & (1 << 22) != 0;
-                    para_pr.connect = attr & (1 << 28) != 0;
-                    para_pr.ignore_margin = attr & (1 << 29) != 0;
-                    para_pr.tail_shape = attr & (1 << 30) != 0;
-                    para_pr.break_non_latin_word = if attr & (1 << 7) == 0 {
-                        "BREAK_WORD"
-                    } else {
-                        "KEEP_WORD"
-                    }
-                    .to_string();
-                    para_pr.align = match (attr >> 2) & 7 {
-                        0 => "JUSTIFY",
-                        1 => "LEFT",
-                        2 => "RIGHT",
-                        3 => "CENTER",
-                        4 => "DISTRIBUTE",
-                        _ => "DISTRIBUTE_SPACE",
-                    }
-                    .to_string();
-                    para_pr.heading_type = match (attr >> 23) & 3 {
-                        0 => "NONE",
-                        1 => "OUTLINE",
-                        2 => "NUMBER",
-                        _ => "BULLET",
-                    }
-                    .to_string();
-                    para_pr.heading_level = ((attr >> 25) & 7) as i32;
-                    para_pr.margin_left = paragraph_length(reader.i32());
-                    para_pr.margin_right = paragraph_length(reader.i32());
-                    para_pr.indent = paragraph_length(reader.i32());
-                    para_pr.prev = paragraph_length(reader.i32());
-                    para_pr.next = paragraph_length(reader.i32());
-                    let mut spacing = reader.i32();
-                    para_pr.tab_pr_id_ref = i32::from(reader.u16());
-                    para_pr.heading_id_ref = i32::from(reader.u16());
-                    para_pr.border_fill_id_ref = i32::from(reader.u16());
-                    if version >= 0x0500_0205 && reader.remaining() >= 20 {
-                        reader.skip(8);
-                        para_pr.line_wrap = match reader.u32() & 3 {
-                            1 => "SQUEEZE",
-                            2 => "KEEP",
-                            _ => "BREAK",
-                        }
-                        .to_string();
-                        para_pr.line_spacing_type =
-                            line_spacing_type(reader.u32() & 31).to_string();
-                        spacing = reader.i32();
-                    }
-                    para_pr.line_spacing = if para_pr.line_spacing_type == "PERCENT" {
-                        f64::from(spacing)
-                    } else {
-                        paragraph_length(spacing)
-                    };
-                }
                 document.para_prs.push(para_pr);
                 para_pr_index = para_pr_index.saturating_add(1);
             }
@@ -571,6 +384,249 @@ pub fn parse_doc_info(
     }
 
     bins
+}
+
+fn read_border(reader: &mut BinReader<'_>) -> Border {
+    let kind = reader.u8();
+    let width = reader.u8();
+    let color = reader.u32();
+    Border {
+        border_type: border_type(kind).to_string(),
+        width: border_width(width),
+        color: color_ref(color),
+    }
+}
+
+fn read_border_fill(id: i32, mut reader: BinReader<'_>) -> BorderFill {
+    let attr = reader.u16();
+    let left = read_border(&mut reader);
+    let right = read_border(&mut reader);
+    let top = read_border(&mut reader);
+    let bottom = read_border(&mut reader);
+    let diagonal = read_border(&mut reader);
+    let slash = if attr & 0x8 != 0 { "SLASH" } else { "NONE" }.to_string();
+    let back_slash = if attr & 0x40 != 0 { "BACK" } else { "NONE" }.to_string();
+    let fill_type = reader.u32();
+    let mut fill_color = None;
+    if fill_type & 1 != 0 {
+        let background = reader.u32();
+        let _ = reader.u32();
+        let _ = reader.i32();
+        if background >> 24 == 0 {
+            fill_color = Some(color_ref(background));
+        }
+    }
+    let mut gradation = None;
+    if fill_type & 4 != 0 {
+        if let Some((gradient, first)) = super::shape::fill::gradient(&mut reader)
+            .and_then(|g| g.colors.first().copied().map(|first| (g, first)))
+        {
+            fill_color = fill_color.or(Some(first));
+            gradation = Some(gradient);
+        }
+    }
+    let image_fill = if fill_type & 2 != 0 {
+        super::shape::fill::image(&mut reader)
+    } else {
+        None
+    };
+    BorderFill {
+        id,
+        left,
+        right,
+        top,
+        bottom,
+        diagonal,
+        slash,
+        back_slash,
+        fill_color,
+        gradation,
+        image_fill,
+    }
+}
+
+fn per_language<T>(mut read: impl FnMut() -> T) -> BTreeMap<String, T> {
+    LANGS
+        .iter()
+        .map(|language| (language.to_string(), read()))
+        .collect()
+}
+
+fn read_char_pr(id: i32, version: u32, mut reader: BinReader<'_>) -> CharPr {
+    let font_ref = per_language(|| i32::from(reader.u16()));
+    let ratio = per_language(|| f64::from(reader.u8()));
+    let spacing = per_language(|| f64::from(reader.i8()));
+    let rel_sz = per_language(|| f64::from(reader.u8()));
+    let offset = per_language(|| f64::from(reader.i8()));
+    let height = f64::from(reader.i32());
+    let attr = reader.u32();
+    let shadow_offset_x = f64::from(reader.i8());
+    let shadow_offset_y = f64::from(reader.i8());
+    let text_color = color_ref(reader.u32());
+    let underline_color = color_ref(reader.u32());
+    let shade = reader.u32();
+    let mut shadow_color = 0;
+    let mut border_fill_id_ref = 0;
+    let mut strikeout_color = 0;
+    if reader.remaining() >= 4 {
+        shadow_color = color_ref(reader.u32());
+        if version >= 0x0500_0201 && reader.remaining() >= 2 {
+            border_fill_id_ref = i32::from(reader.u16());
+            if version >= 0x0500_0300 && reader.remaining() >= 4 {
+                strikeout_color = color_ref(reader.u32());
+            }
+        }
+    }
+    CharPr {
+        id,
+        height,
+        text_color,
+        shade_color: (shade != 0xFFFF_FFFF).then(|| color_ref(shade)),
+        font_ref,
+        ratio,
+        spacing,
+        rel_sz,
+        offset,
+        bold: attr & 2 != 0,
+        italic: attr & 1 != 0,
+        underline: match (attr >> 2) & 3 {
+            1 => "BOTTOM",
+            3 => "TOP",
+            _ => "NONE",
+        }
+        .to_string(),
+        underline_color,
+        underline_shape: char_line_type((attr >> 4) & 15).to_string(),
+        sym_mark: match (attr >> 21) & 15 {
+            1 => "DOT_ABOVE",
+            2 => "RING_ABOVE",
+            3 => "CARON",
+            4 => "TILDE",
+            5 => "SIDE",
+            6 => "COLON",
+            _ => "NONE",
+        }
+        .to_string(),
+        border_fill_id_ref,
+        strikeout_color,
+        shadow_type: match (attr >> 11) & 3 {
+            1 => "DROP",
+            2 => "CONTINUOUS",
+            _ => "NONE",
+        }
+        .to_string(),
+        shadow_offset_x,
+        shadow_offset_y,
+        shadow_color,
+        strikeout: (attr >> 18) & 7 != 0 && (attr >> 26) & 0xF <= 12,
+        supscript: attr & (1 << 15) != 0,
+        sub_script: attr & (1 << 16) != 0,
+        emboss: attr & (1 << 13) != 0,
+        engrave: attr & (1 << 14) != 0,
+        outline: (attr >> 8) & 7 != 0,
+        shadow: (attr >> 11) & 3 != 0,
+        use_font_space: attr & (1 << 25) != 0,
+        kerning: attr & (1 << 30) != 0,
+    }
+}
+
+fn read_para_pr(id: i32, version: u32, mut reader: BinReader<'_>) -> ParaPr {
+    let attr = reader.u32();
+    let margin_left = paragraph_length(reader.i32());
+    let margin_right = paragraph_length(reader.i32());
+    let indent = paragraph_length(reader.i32());
+    let prev = paragraph_length(reader.i32());
+    let next = paragraph_length(reader.i32());
+    let mut spacing = reader.i32();
+    let tab_pr_id_ref = i32::from(reader.u16());
+    let heading_id_ref = i32::from(reader.u16());
+    let border_fill_id_ref = i32::from(reader.u16());
+    let mut line_wrap = "BREAK";
+    let mut line_spacing_kind = line_spacing_type(attr & 3);
+    let mut border_offsets = Margins::default();
+    if reader.remaining() >= 8 {
+        border_offsets = Margins {
+            left: HwpUnit::from(reader.i16()),
+            right: HwpUnit::from(reader.i16()),
+            top: HwpUnit::from(reader.i16()),
+            bottom: HwpUnit::from(reader.i16()),
+        };
+    }
+    if version >= 0x0500_0205 && reader.remaining() >= 12 {
+        line_wrap = match reader.u32() & 3 {
+            1 => "SQUEEZE",
+            2 => "KEEP",
+            _ => "BREAK",
+        };
+        line_spacing_kind = line_spacing_type(reader.u32() & 31);
+        spacing = reader.i32();
+    }
+    let line_spacing = if line_spacing_kind == "PERCENT" {
+        f64::from(spacing)
+    } else {
+        paragraph_length(spacing)
+    };
+    ParaPr {
+        id,
+        align: match (attr >> 2) & 7 {
+            0 => "JUSTIFY",
+            1 => "LEFT",
+            2 => "RIGHT",
+            3 => "CENTER",
+            4 => "DISTRIBUTE",
+            _ => "DISTRIBUTE_SPACE",
+        }
+        .to_string(),
+        vert_align: match (attr >> 20) & 3 {
+            1 => "TOP",
+            2 => "CENTER",
+            3 => "BOTTOM",
+            _ => "BASELINE",
+        }
+        .to_string(),
+        margin_left,
+        margin_right,
+        indent,
+        prev,
+        next,
+        line_spacing_type: line_spacing_kind.to_string(),
+        line_spacing,
+        heading_type: match (attr >> 23) & 3 {
+            0 => "NONE",
+            1 => "OUTLINE",
+            2 => "NUMBER",
+            _ => "BULLET",
+        }
+        .to_string(),
+        heading_id_ref,
+        heading_level: ((attr >> 25) & 7) as i32,
+        tab_pr_id_ref,
+        border_fill_id_ref,
+        border_offsets,
+        break_latin_word: match (attr >> 5) & 3 {
+            1 => "HYPHENATION",
+            2 => "BREAK_WORD",
+            _ => "KEEP_WORD",
+        }
+        .to_string(),
+        break_non_latin_word: if attr & (1 << 7) == 0 {
+            "BREAK_WORD"
+        } else {
+            "KEEP_WORD"
+        }
+        .to_string(),
+        line_wrap: line_wrap.to_string(),
+        keep_with_next: attr & (1 << 17) != 0,
+        page_break_before: attr & (1 << 19) != 0,
+        widow_orphan: attr & (1 << 16) != 0,
+        keep_lines: attr & (1 << 18) != 0,
+        snap_to_grid: attr & (1 << 8) != 0,
+        condense: ((attr >> 9) & 127) as u8,
+        font_line_height: attr & (1 << 22) != 0,
+        connect: attr & (1 << 28) != 0,
+        ignore_margin: attr & (1 << 29) != 0,
+        tail_shape: attr & (1 << 30) != 0,
+    }
 }
 
 fn flatten<'a>(records: &'a [Record], all: &mut Vec<&'a Record>) {
@@ -783,5 +839,42 @@ mod tests {
             &mut Vec::new(),
         );
         assert!(document.track_changes);
+    }
+
+    #[test]
+    fn border_fill_background_with_high_byte_is_transparent() {
+        let fill = |background: u32| {
+            let mut data = vec![0; 32];
+            data.extend_from_slice(&1u32.to_le_bytes());
+            data.extend_from_slice(&background.to_le_bytes());
+            data.extend_from_slice(&[0; 8]);
+            read_border_fill(1, BinReader::new(&data)).fill_color
+        };
+        assert_eq!(fill(0xFFFF_FFFF), None);
+        assert_eq!(fill(0x0011_2233), Some(0x0033_2211));
+    }
+
+    #[test]
+    fn para_shape_reads_border_offsets_and_extended_line_spacing() {
+        let mut data = vec![0; 34];
+        for offset in [100i16, -200, 300, -400] {
+            data.extend_from_slice(&offset.to_le_bytes());
+        }
+        for value in [1u32, 0, 180] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        let para = read_para_pr(0, 0x0500_0205, BinReader::new(&data));
+        assert_eq!(
+            para.border_offsets,
+            Margins {
+                left: 100.0,
+                right: -200.0,
+                top: 300.0,
+                bottom: -400.0,
+            }
+        );
+        assert_eq!(para.line_wrap, "SQUEEZE");
+        assert_eq!(para.line_spacing_type, "PERCENT");
+        assert_eq!(para.line_spacing, 180.0);
     }
 }

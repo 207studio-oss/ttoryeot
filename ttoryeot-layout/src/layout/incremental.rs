@@ -10,12 +10,16 @@ use std::collections::{BTreeMap, HashMap};
 struct Flow {
     page: usize,
     column: usize,
+    column_count: usize,
+    slot: (f32, f32),
     last_vert: f64,
     para_bottom: f64,
     stack_shift: f64,
     stacked_bottom: Option<f64>,
     object_top: f64,
     object_bottom: f64,
+    zone_top: f64,
+    zone_bottom: f64,
     column_extent: Option<(f32, f32)>,
     tab_interval: f32,
 }
@@ -78,23 +82,48 @@ impl Inputs {
         }
     }
 
-    fn extended_by(&self, next: &Self) -> bool {
-        self.fonts == next.fonts
-            && self.wchar_positions == next.wchar_positions
-            && self.track_markup_hidden == next.track_markup_hidden
-            && self.font_faces.len() == next.font_faces.len()
-            && self.font_faces.iter().zip(&next.font_faces).all(
+    fn extended_by_doc(&self, doc: &Document, fonts: &FontBook) -> bool {
+        self.fonts == fonts.generation()
+            && self.wchar_positions == doc.wchar_positions
+            && self.track_markup_hidden == doc.track_markup_hidden
+            && self.font_faces.len() == doc.font_faces.len()
+            && self.font_faces.iter().zip(&doc.font_faces).all(
                 |((lang, faces), (next_lang, next_faces))| {
                     lang == next_lang && next_faces.starts_with(faces)
                 },
             )
-            && next.char_prs.starts_with(&self.char_prs)
-            && next.para_prs.starts_with(&self.para_prs)
-            && next.tab_prs.starts_with(&self.tab_prs)
-            && next.border_fills.starts_with(&self.border_fills)
-            && next.numberings.starts_with(&self.numberings)
-            && next.bullets.starts_with(&self.bullets)
-            && next.sections.starts_with(&self.sections)
+            && doc.char_prs.starts_with(&self.char_prs)
+            && doc.para_prs.starts_with(&self.para_prs)
+            && doc.tab_prs.starts_with(&self.tab_prs)
+            && doc.border_fills.starts_with(&self.border_fills)
+            && doc.numberings.starts_with(&self.numberings)
+            && doc.bullets.starts_with(&self.bullets)
+            && self.sections.len() <= doc.sections.len()
+            && self
+                .sections
+                .iter()
+                .zip(&doc.sections)
+                .all(|(held, section)| {
+                    held.page == section.page
+                        && held.columns == section.columns
+                        && held.column_gap == section.column_gap
+                        && held.tab_stop == section.tab_stop
+                        && held.outline_numbering_id == section.outline_numbering_id
+                })
+    }
+
+    fn same_size(&self, doc: &Document) -> bool {
+        self.font_faces
+            .values()
+            .map(Vec::len)
+            .eq(doc.font_faces.values().map(Vec::len))
+            && self.char_prs.len() == doc.char_prs.len()
+            && self.para_prs.len() == doc.para_prs.len()
+            && self.tab_prs.len() == doc.tab_prs.len()
+            && self.border_fills.len() == doc.border_fills.len()
+            && self.numberings.len() == doc.numberings.len()
+            && self.bullets.len() == doc.bullets.len()
+            && self.sections.len() == doc.sections.len()
     }
 }
 
@@ -114,20 +143,26 @@ impl ParagraphCache {
             return crate::render_with_components(doc, fonts);
         }
         fonts.attach_document(doc);
-        let inputs = Inputs::of(doc, fonts);
-        if !self
+        let extended = self
             .inputs
             .as_ref()
-            .is_some_and(|held| held.extended_by(&inputs))
-        {
+            .is_some_and(|held| held.extended_by_doc(doc, fonts));
+        if !extended {
             self.paragraphs.clear();
         }
-        self.inputs = Some(inputs);
+        if !extended
+            || self
+                .inputs
+                .as_ref()
+                .is_some_and(|held| !held.same_size(doc))
+        {
+            self.inputs = Some(Inputs::of(doc, fonts));
+        }
         let mut renderer = Renderer::new(doc, fonts).recording_components();
         renderer.layout_pass(Some(self));
-        if renderer.saw_early_total {
+        if renderer.needs_total_pass() {
             renderer.total_pages = Some(renderer.pages.len());
-            renderer.layout_pass(None);
+            renderer.layout_pass(Some(self));
         }
         let layout = renderer.finish_layout();
         (layout.pages, layout.components)
@@ -139,13 +174,21 @@ impl Renderer<'_> {
         Flow {
             page,
             column: self.column,
+            column_count: self.column_count,
+            slot: (self.col_offset(self.column), self.col_width(self.column)),
             last_vert,
             para_bottom: self.para_bottom,
             stack_shift: self.stack_shift,
             stacked_bottom: self.stacked_bottom,
             object_top: self.object_top,
             object_bottom: self.object_bottom,
-            column_extent: self.column_extents.get(&page).copied(),
+            zone_top: self.zone_top,
+            zone_bottom: self.zone_bottom,
+            column_extent: self
+                .active_zone
+                .and_then(|index| self.column_zones.get(index))
+                .filter(|zone| zone.page == page)
+                .map(|zone| (zone.top, zone.bottom)),
             tab_interval: self.tab_interval,
         }
     }
@@ -155,9 +198,11 @@ impl Renderer<'_> {
         self.para_bottom = flow.para_bottom;
         self.stack_shift = flow.stack_shift;
         self.stacked_bottom = flow.stacked_bottom;
+        self.zone_top = flow.zone_top;
+        self.zone_bottom = flow.zone_bottom;
         self.tab_interval = flow.tab_interval;
-        if let Some(extent) = flow.column_extent {
-            self.column_extents.insert(flow.page, extent);
+        if let Some((top, bottom)) = flow.column_extent {
+            self.extend_columns(top, bottom);
         }
     }
 }
@@ -179,11 +224,21 @@ impl<'a> Renderer<'a> {
                 .runs
                 .iter()
                 .flat_map(|run| &run.items)
-                .all(|item| matches!(item, RunItem::Text(_) | RunItem::LineBreak));
+                .all(|item| matches!(item, RunItem::Text(_) | RunItem::LineBreak))
+            && self
+                .visible_fill(self.para_pr(para.para_pr_id).border_fill_id_ref)
+                .is_none();
         if !eligible {
-            self.layout_paragraph(para, origin, self.column_width, section, last_vert);
+            self.layout_paragraph(
+                para,
+                origin,
+                self.col_width(self.column),
+                section,
+                last_vert,
+            );
             return;
         }
+        self.flush_para_border();
         let incoming = self.flow(page, *last_vert);
         if let Some(entry) = cache.paragraphs.get(&position)
             && entry.incoming == incoming
@@ -196,7 +251,13 @@ impl<'a> Renderer<'a> {
         }
         let items = self.pages[page].items.len();
         let nodes = self.rec.paragraph_checkpoint(page);
-        self.layout_paragraph(para, origin, self.column_width, section, last_vert);
+        self.layout_paragraph(
+            para,
+            origin,
+            self.col_width(self.column),
+            section,
+            last_vert,
+        );
         if self.page == Some(page) && self.column == incoming.column {
             cache.paragraphs.insert(
                 position,

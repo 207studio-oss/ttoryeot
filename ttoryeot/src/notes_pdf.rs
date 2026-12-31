@@ -1,6 +1,7 @@
 use crate::annotation_export::{self, Annotation, Pin};
 use crate::fonts::{FaceId, FontBook};
 use crate::scene::{self, GlyphRun, Item, Page, PathOp, Rect};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 const OPEN: u32 = 0xc2410c;
@@ -132,13 +133,18 @@ impl<'a> Typesetter<'a> {
     }
 
     fn wrap(&mut self, text: &str, width: f32, size: f32, bold: bool) -> Vec<String> {
-        let text = text
-            .replace('\t', "    ")
-            .replace("\r\n", "\n")
-            .replace('\r', "\n");
+        let text = if text.contains(['\t', '\r']) {
+            Cow::Owned(
+                text.replace('\t', "    ")
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n"),
+            )
+        } else {
+            Cow::Borrowed(text)
+        };
         let mut lines = Vec::new();
-        let paragraphs: Vec<&str> = text.split('\n').collect();
-        for (index, paragraph) in paragraphs.iter().enumerate() {
+        let mut paragraphs = text.split('\n').peekable();
+        while let Some(paragraph) = paragraphs.next() {
             let mut line = String::new();
             let mut line_width = 0.0;
             let mut last_space: Option<usize> = None;
@@ -169,7 +175,7 @@ impl<'a> Typesetter<'a> {
                     last_space = Some(line.len());
                 }
             }
-            if index + 1 < paragraphs.len() {
+            if paragraphs.peek().is_some() {
                 line.push('\n');
             }
             lines.push(line);
@@ -243,9 +249,16 @@ fn draw_overlays(
     pins: &[Pin],
     typeface: &mut Typesetter<'_>,
 ) -> Result<(), String> {
+    let mut grouped: HashMap<usize, Vec<&Pin>> = HashMap::new();
+    for pin in pins {
+        grouped.entry(pin.page).or_default().push(pin);
+    }
     for (index, page) in pages.iter_mut().enumerate() {
+        let Some(pins) = grouped.get(&(index + 1)) else {
+            continue;
+        };
         let mut items = Vec::new();
-        for p in pins.iter().filter(|p| p.page == index + 1) {
+        for p in pins {
             if let Some(r) = p.bounds {
                 fill(&mut items, r, OPEN, 0.06);
                 let t: f32 = 0.75;
@@ -275,7 +288,7 @@ fn draw_overlays(
                 );
             }
         }
-        for p in pins.iter().filter(|p| p.page == index + 1) {
+        for p in pins {
             pin(&mut items, p.x, p.y, p.width, p.id, typeface);
         }
         if !items.is_empty() {
@@ -285,25 +298,34 @@ fn draw_overlays(
     Ok(())
 }
 
-fn descriptor(note: &crate::notes::Note, page_count: usize) -> String {
+fn push_descriptor(out: &mut String, note: &crate::notes::Note, page_count: usize) {
     if note.page == 0 || note.page > page_count {
-        return "지금 문서에 없는 쪽".into();
+        out.push_str("지금 문서에 없는 쪽");
+        return;
     }
-    if note.area {
-        return "영역".into();
-    }
-    let Some(target) = note.targets.first() else {
-        return "영역".into();
+    let Some(target) = note.targets.first().filter(|_| !note.area) else {
+        out.push_str("영역");
+        return;
     };
-    let text = target.text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.is_empty() {
-        return target.name.clone();
+    let start = out.len();
+    out.push('"');
+    let mut count = 0;
+    'words: for (index, word) in target.text.split_whitespace().enumerate() {
+        for c in (index > 0).then_some(' ').into_iter().chain(word.chars()) {
+            if count == 40 {
+                out.push('…');
+                break 'words;
+            }
+            out.push(c);
+            count += 1;
+        }
     }
-    let mut quote: String = text.chars().take(40).collect();
-    if text.chars().count() > 40 {
-        quote.push('…');
+    if count == 0 {
+        out.truncate(start);
+        out.push_str(&target.name);
+    } else {
+        out.push('"');
     }
-    format!("\"{quote}\"")
 }
 
 struct List<'a, 'b> {
@@ -471,7 +493,8 @@ pub fn pages(
         let page_label = format!("{}쪽", note.page);
         let bold_width = list.typeface.width(&page_label, 10.5, true);
         let regular_width = list.typeface.width(&page_label, 10.5, false);
-        let head = format!("{page_label} · {}", descriptor(note, page_count));
+        let mut head = format!("{page_label} · ");
+        push_descriptor(&mut head, note, page_count);
         let head_width = width - MARGIN - head_x - (bold_width - regular_width).max(0.0);
         if head_width < 16.0 {
             return Err("의견 제목을 놓을 공간이 없어요".into());

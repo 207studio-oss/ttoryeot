@@ -209,6 +209,7 @@ fn column_widths_and_line() {
     let mut payload = ((2u16 << 2) | (1 << 10)).to_le_bytes().to_vec();
     payload.extend_from_slice(&500u16.to_le_bytes());
     payload.extend_from_slice(&12000u16.to_le_bytes());
+    payload.extend_from_slice(&500u16.to_le_bytes());
     payload.extend_from_slice(&18000u16.to_le_bytes());
     payload.extend_from_slice(&0u16.to_le_bytes());
     payload.extend_from_slice(&[3, 5]);
@@ -225,7 +226,7 @@ fn column_widths_and_line() {
             column_json(&document, 0),
             json!({
                 "count": 2, "gap": 500.0, "sameWidth": false,
-                "widths": [12000.0, 18000.0], "lineType": "DOT",
+                "widths": [12000.0, 18000.0], "gaps": [500.0], "lineType": "DOT",
                 "lineWidth": 0.3, "lineColor": 0x123456, "direction": "RIGHT"
             })
         );

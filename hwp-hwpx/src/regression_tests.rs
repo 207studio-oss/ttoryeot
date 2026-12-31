@@ -332,7 +332,7 @@ fn decrypted_parts_are_charged_to_the_archive_budget() {
 fn mismatched_track_markers_stay_linear() {
     let marker = |name: &str, id: &str| {
         let mut node = dom::Node::new(name);
-        node.attrs = BTreeMap::from([("Id".to_string(), id.to_string())]);
+        node.attrs = vec![("Id".to_string(), id.to_string())];
         node
     };
     let (begin, end) = (marker("insertBegin", "a"), marker("insertEnd", "b"));
@@ -827,5 +827,56 @@ fn insertable_text_and_the_encryption_probe_are_typed() {
         ]))
         .unwrap(),
         Protection::Password
+    );
+}
+
+#[test]
+fn note_line_length_words_match_the_hwpml_vocabulary() {
+    let shape = |length: &str| {
+        let xml = format!(
+            r#"<sec><p><run><secPr><pagePr width="1000" height="2000"><margin left="100" right="100"/></pagePr><footNotePr><noteLine length="{length}" type="DASH"/></footNotePr></secPr></run></p></sec>"#
+        );
+        let mut state = super::section::DocumentState::default();
+        let (section, _) =
+            super::section::read_section(xml.as_bytes(), Some(0), 8, &mut state, &mut Vec::new())
+                .expect("section");
+        section.footnote_shape
+    };
+    let dashed = shape("1234");
+    assert_eq!(dashed.line_length, 1234.0);
+    assert_eq!((shape("0").line_type, shape("0").line_length), (0, 0.0));
+    for (word, expected) in [
+        ("5cm", 50.0 * 7200.0 / 25.4),
+        ("2cm", 20.0 * 7200.0 / 25.4),
+        ("Column", 800.0),
+        ("Column/3", 800.0 / 3.0),
+    ] {
+        let found = shape(word);
+        assert!((found.line_length - expected).abs() < 1e-6, "{word}");
+        assert_eq!(found.line_type, dashed.line_type, "{word}");
+    }
+}
+
+#[test]
+fn uneven_column_gaps_and_paragraph_border_offsets_are_kept() {
+    let head = r#"<hh:head xmlns:hh="h"><hh:paraPr id="0"><hh:border borderFillIDRef="1" offsetLeft="11" offsetRight="22" offsetTop="33" offsetBottom="44"/></hh:paraPr></hh:head>"#;
+    let body = section(
+        r#"<hp:p><hp:run><hp:ctrl><hp:colPr colCount="3" sameSz="0" sameGap="0"><hp:colSz width="6552" gap="873"/><hp:colSz width="12234" gap="500"/><hp:colSz width="12236" gap="0"/></hp:colPr></hp:ctrl></hp:run></hp:p>"#,
+    );
+    let document = parsed(&[
+        ("Contents/header.xml", head),
+        ("Contents/section0.xml", &body),
+    ])
+    .document;
+    let columns = document.sections[0].paragraphs[0]
+        .columns
+        .as_ref()
+        .expect("columns");
+    assert_eq!(columns.widths, [6552.0, 12234.0, 12236.0]);
+    assert_eq!(columns.gaps, [873.0, 500.0]);
+    let offsets = &document.para_prs[0].border_offsets;
+    assert_eq!(
+        [offsets.left, offsets.right, offsets.top, offsets.bottom],
+        [11.0, 22.0, 33.0, 44.0]
     );
 }

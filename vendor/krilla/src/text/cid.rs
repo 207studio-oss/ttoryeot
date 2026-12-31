@@ -3,10 +3,12 @@ use pdf_writer::writers::WMode;
 use pdf_writer::{Finish, Name, Ref, Str};
 use rustc_hash::FxHashMap;
 use skrifa::instance::Size;
-use skrifa::outline::DrawSettings;
+use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::prelude::LocationRef;
 use skrifa::raw::tables::cff::Cff;
+use skrifa::raw::tables::glyf::Glyph;
 use skrifa::raw::{TableProvider, TopLevelTable};
+use skrifa::{FontRef, MetadataProvider};
 use std::hash::Hash;
 use std::ops::DerefMut;
 use std::sync::Arc;
@@ -20,10 +22,10 @@ use crate::geom::Rect;
 use crate::serialize::SerializeContext;
 use crate::stream::FilterStreamBuilder;
 use crate::surface::Location;
-use crate::text::outline::OutlineBuilder;
 use crate::text::Font;
 use crate::text::GlyphId;
 use crate::util::{stable_hash128, SliceExt};
+use crate::Data;
 
 const SUBSET_TAG_LEN: usize = 6;
 pub(crate) const IDENTITY_H: &str = "Identity-H";
@@ -234,9 +236,8 @@ impl CIDFont {
             sc.register_validation_error(ValidationError::RestrictedLicense(self.font.clone()));
         }
 
-        let (subsetted, global_bbox) = subset_font(self.font.clone(), glyph_remapper)?;
-        let num_glyphs = subsetted.num_glyphs();
-        let subsetted_data = subsetted.font_data().0;
+        let (subsetted, num_glyphs, global_bbox) = subset_font(self.font.clone(), glyph_remapper)?;
+        let subsetted_data = subsetted.0;
 
         let font_stream = {
             let mut data = subsetted_data.as_ref().as_ref();
@@ -434,55 +435,129 @@ pub(crate) fn base_font_name<T: Hash>(font: &Font, data: &T) -> String {
 }
 
 #[cfg_attr(feature = "comemo", comemo::memoize)]
-fn subset_font(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<(Font, Rect)> {
-    let mut bbox: Option<Rect> = None;
-
+fn subset_font(font: Font, glyph_remapper: &GlyphRemapper) -> KrillaResult<(Data, u32, Rect)> {
     let variation_coordinates = font
         .variation_coordinates()
         .iter()
         .map(|v| (subsetter::Tag::new(v.0.get()), v.1.get()))
         .collect::<Vec<_>>();
-    let font = subsetter::subset_with_variations(
+    let data = subsetter::subset_with_variations(
         font.font_data().as_ref(),
         font.index(),
         &variation_coordinates,
         glyph_remapper,
     )
-    .map_err(|e| KrillaError::Font(font.clone(), format!("failed to subset font: {e}")))
-    .and_then(|data| {
-        Font::new(Arc::new(data).into(), 0).ok_or(KrillaError::Font(
-            font.clone(),
-            "failed to subset font".to_string(),
-        ))
-    })?;
-    let global_bbox = font.bbox();
+    .map_err(|e| KrillaError::Font(font.clone(), format!("failed to subset font: {e}")))?;
+    let (num_glyphs, bbox) = measure_subset(&data)
+        .ok_or_else(|| KrillaError::Font(font.clone(), "failed to subset font".to_string()))?;
 
-    for g in 0..font.num_glyphs() {
-        if let Some(path_bbox) = compute_bbox(&font, skrifa::GlyphId::new(g)) {
-            bbox = bbox
-                .map(|mut r| {
-                    r.expand(&path_bbox);
-                    r
-                })
-                .or(Some(path_bbox));
+    Ok((Arc::new(data).into(), num_glyphs, bbox))
+}
+
+fn measure_subset(data: &[u8]) -> Option<(u32, Rect)> {
+    let font = FontRef::new(data).ok()?;
+    let num_glyphs = font.glyph_names().num_glyphs();
+    let outlines = font.outline_glyphs();
+    let glyf = if font.gvar().is_err() {
+        font.loca(None).ok().zip(font.glyf().ok())
+    } else {
+        None
+    };
+    let hmtx = font.hmtx().ok();
+    let mut pen = BoundsPen::new();
+
+    for g in 0..num_glyphs {
+        let id = skrifa::GlyphId::new(g);
+
+        if let Some((loca, glyf)) = &glyf {
+            match loca.get_glyf(id, glyf) {
+                Ok(None) => continue,
+                Ok(Some(Glyph::Simple(simple))) if simple.number_of_contours() > 0 => {
+                    let x_min = f32::from(simple.x_min());
+                    let shift = hmtx
+                        .as_ref()
+                        .and_then(|h| h.side_bearing(id))
+                        .map_or(0.0, |lsb| f32::from(lsb) - x_min);
+                    pen.include(x_min + shift, f32::from(simple.y_min()));
+                    pen.include(f32::from(simple.x_max()) + shift, f32::from(simple.y_max()));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(outline) = outlines.get(id) {
+            let _ = outline.draw(
+                DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
+                &mut pen,
+            );
         }
     }
 
-    Ok((font, bbox.unwrap_or(global_bbox)))
+    let bbox = match pen.bounds() {
+        Some(bbox) => bbox,
+        None => {
+            let metrics = font.metrics(Size::unscaled(), LocationRef::default());
+            let units_per_em = f32::from(metrics.units_per_em);
+
+            metrics
+                .bounds
+                .and_then(|b| Rect::from_ltrb(b.x_min, b.y_min, b.x_max, b.y_max))
+                .or_else(|| Rect::from_xywh(0.0, 0.0, units_per_em, units_per_em))?
+        }
+    };
+
+    Some((num_glyphs, bbox))
 }
 
-#[cfg_attr(feature = "comemo", comemo::memoize)]
-fn compute_bbox(font: &Font, glyph: skrifa::GlyphId) -> Option<Rect> {
-    let outline_glyphs = font.outline_glyphs();
+struct BoundsPen {
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+}
 
-    if let Some(outline_glyph) = outline_glyphs.get(glyph) {
-        let mut glyph_builder = OutlineBuilder::new();
-        let _ = outline_glyph.draw(
-            DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
-            &mut glyph_builder,
-        );
-        glyph_builder.finish().map(|p| Rect::from_tsp(p.bounds()))
-    } else {
-        None
+impl BoundsPen {
+    fn new() -> Self {
+        Self {
+            min_x: f32::INFINITY,
+            min_y: f32::INFINITY,
+            max_x: f32::NEG_INFINITY,
+            max_y: f32::NEG_INFINITY,
+        }
     }
+
+    fn include(&mut self, x: f32, y: f32) {
+        self.min_x = self.min_x.min(x);
+        self.min_y = self.min_y.min(y);
+        self.max_x = self.max_x.max(x);
+        self.max_y = self.max_y.max(y);
+    }
+
+    fn bounds(&self) -> Option<Rect> {
+        Rect::from_ltrb(self.min_x, self.min_y, self.max_x, self.max_y)
+    }
+}
+
+impl OutlinePen for BoundsPen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.include(x, y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.include(x, y);
+    }
+
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.include(cx0, cy0);
+        self.include(x, y);
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.include(cx0, cy0);
+        self.include(cx1, cy1);
+        self.include(x, y);
+    }
+
+    fn close(&mut self) {}
 }

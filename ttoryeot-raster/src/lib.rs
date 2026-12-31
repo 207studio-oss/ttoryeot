@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod ordered;
+mod scene;
+
 use std::collections::HashMap;
 
 use hayro::hayro_interpret::InterpreterSettings;
@@ -15,6 +18,10 @@ const MAX_PIXELS: u32 = 100_000_000;
 const RASTER_BUCKET: u16 = 128;
 const MAX_SIDE: u16 = u16::MAX / RASTER_BUCKET * RASTER_BUCKET;
 const POINTS_PER_INCH: f32 = 72.0;
+
+pub use scene::{
+    RgbaPage, render_scene_page_rgba, render_scene_pages, render_scene_pages_counting,
+};
 
 pub struct PageImage {
     pub width: u32,
@@ -69,6 +76,17 @@ struct PixelSize {
 
 impl PixelSize {
     fn checked((width, height): (f32, f32), scale: f32) -> Option<Self> {
+        Self::checked_with_limit((width, height), scale, MAX_PIXELS)
+    }
+
+    fn checked_with_limit(
+        (width, height): (f32, f32),
+        scale: f32,
+        max_pixels: u32,
+    ) -> Option<Self> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
         let side = |points: f32| {
             let pixels = points * scale;
             (1.0..f32::from(MAX_SIDE) + 1.0)
@@ -79,7 +97,11 @@ impl PixelSize {
             width: side(width)?,
             height: side(height)?,
         };
-        (u32::from(size.width) * u32::from(size.height) <= MAX_PIXELS).then_some(size)
+        (u32::from(size.width) * u32::from(size.height) <= max_pixels).then_some(size)
+    }
+
+    fn area(&self) -> u32 {
+        u32::from(self.width) * u32::from(self.height)
     }
 
     fn of(page: &Page<'_>, number: usize, dpi: u32) -> Result<Self, RasterError> {
@@ -88,11 +110,11 @@ impl PixelSize {
     }
 }
 
-fn draw(page: &Page<'_>, dpi: u32) -> Pixmap {
+fn draw<'a>(page: &'a Page<'a>, cache: &RenderCache<'a>, dpi: u32) -> Pixmap {
     let scale = dpi as f32 / POINTS_PER_INCH;
     hayro::render(
         page,
-        &RenderCache::new(),
+        cache,
         &InterpreterSettings::default(),
         &RenderSettings::default(),
         &PixmapSettings {
@@ -124,18 +146,42 @@ pub fn crops(
             request.page.saturating_add(1),
         )));
     }
-    for (page_index, indices) in by_page {
-        let Some(page) = pages.get(page_index) else {
-            continue;
-        };
-        let pixmap = PixelSize::of(page, page_index + 1, dpi).map(|_| draw(page, dpi));
-        for index in indices {
-            results[index] = match &pixmap {
-                Ok(image) => crop(image, &requests[index], scale),
-                Err(error) => Err(error.clone()),
-            };
-        }
-    }
+    let by_page: Vec<(usize, Vec<usize>)> = by_page
+        .into_iter()
+        .filter(|(page_index, _)| *page_index < pages.len())
+        .collect();
+    let largest = by_page
+        .iter()
+        .filter_map(|(index, _)| PixelSize::of(&pages[*index], index + 1, dpi).ok())
+        .map(|size| size.area())
+        .max()
+        .unwrap_or(0);
+    ordered::run::<_, _, RasterError>(
+        by_page.len(),
+        ordered::workers(by_page.len(), largest),
+        RenderCache::new,
+        |cache, job| {
+            let (page_index, indices) = &by_page[job];
+            let page = &pages[*page_index];
+            let pixmap = PixelSize::of(page, page_index + 1, dpi).map(|_| draw(page, cache, dpi));
+            indices
+                .iter()
+                .map(|&index| {
+                    let cropped = match &pixmap {
+                        Ok(image) => crop(image, &requests[index], scale),
+                        Err(error) => Err(error.clone()),
+                    };
+                    (index, cropped)
+                })
+                .collect::<Vec<_>>()
+        },
+        |_, cropped| {
+            for (index, result) in cropped {
+                results[index] = result;
+            }
+            Ok(())
+        },
+    )?;
     Ok(results)
 }
 
@@ -167,10 +213,10 @@ fn crop(image: &Pixmap, request: &Crop, scale: f32) -> Result<PageImage, RasterE
     let x1 = pixel(x + w).clamp(x0 + 1, width);
     let y1 = pixel(y + h).clamp(y0 + 1, height);
     let (cw, ch) = (x1 - x0, y1 - y0);
-    let mut cropped = Vec::with_capacity((cw * ch * 4) as usize);
+    let mut cropped = Vec::with_capacity((cw * ch * 3) as usize);
     for row in y0..y1 {
         let start = ((row * width + x0) * 4) as usize;
-        cropped.extend_from_slice(&rgba[start..start + (cw * 4) as usize]);
+        push_rgb(&mut cropped, &rgba[start..start + (cw * 4) as usize]);
     }
     Ok(PageImage {
         width: cw,
@@ -179,17 +225,22 @@ fn crop(image: &Pixmap, request: &Crop, scale: f32) -> Result<PageImage, RasterE
     })
 }
 
-fn render(page: &Page<'_>, number: usize, dpi: u32) -> Result<PageImage, RasterError> {
+fn render<'a>(
+    page: &'a Page<'a>,
+    cache: &RenderCache<'a>,
+    number: usize,
+    dpi: u32,
+) -> Result<PageImage, RasterError> {
     let size = PixelSize::of(page, number, dpi)?;
     let (width, height) = (u32::from(size.width), u32::from(size.height));
-    let png = encode(draw(page, dpi).data_as_u8_slice(), width, height)?;
+    let png = encode_rgba(draw(page, cache, dpi).data_as_u8_slice(), width, height)?;
     Ok(PageImage { width, height, png })
 }
 
 pub fn first_page(pdf: Vec<u8>, dpi: u32) -> Result<PageImage, RasterError> {
     let pdf = decode(pdf, dpi)?;
     let page = pdf.pages().first().ok_or(RasterError::PageMissing(1))?;
-    render(page, 1, dpi)
+    render(page, &RenderCache::new(), 1, dpi)
 }
 
 pub fn render_pages<E: From<RasterError>>(
@@ -199,26 +250,51 @@ pub fn render_pages<E: From<RasterError>>(
     mut each: impl FnMut(usize, PageImage) -> Result<(), E>,
 ) -> Result<(), E> {
     let pdf = decode(pdf, dpi)?;
-    for (index, &number) in numbers.iter().enumerate() {
-        let page = pdf
-            .pages()
-            .get(index)
-            .ok_or(RasterError::PageMissing(number))?;
-        each(number, render(page, number, dpi)?)?;
-    }
-    Ok(())
+    let pages = pdf.pages();
+    let largest = pages
+        .iter()
+        .take(numbers.len())
+        .filter_map(|page| PixelSize::of(page, 1, dpi).ok())
+        .map(|size| size.area())
+        .max()
+        .unwrap_or(0);
+    ordered::run(
+        numbers.len(),
+        ordered::workers(numbers.len(), largest),
+        RenderCache::new,
+        |cache, index| {
+            let number = numbers[index];
+            let page = pages.get(index).ok_or(RasterError::PageMissing(number))?;
+            render(page, cache, number, dpi)
+        },
+        |index, image| each(numbers[index], image?),
+    )
 }
 
-fn encode(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, RasterError> {
+fn push_rgb(rgb: &mut Vec<u8>, rgba: &[u8]) {
+    for pixel in rgba.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&pixel[..3]);
+    }
+}
+
+fn encode_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, RasterError> {
+    let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
+    push_rgb(&mut rgb, rgba);
+    encode(&rgb, width, height)
+}
+
+fn encode(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>, RasterError> {
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, width, height);
-    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.set_filter(png::Filter::Sub);
     let mut writer = encoder
         .write_header()
         .map_err(|error| RasterError::Encode(error.to_string()))?;
     writer
-        .write_image_data(rgba)
+        .write_image_data(rgb)
         .map_err(|error| RasterError::Encode(error.to_string()))?;
     writer
         .finish()

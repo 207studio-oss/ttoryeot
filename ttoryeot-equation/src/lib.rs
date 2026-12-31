@@ -4,31 +4,10 @@ mod layout;
 mod script;
 
 use hwp_model::Equation;
+pub use hwp_model::geometry::Ink;
 pub use layout::{Frame, Rule, Run, Seg};
 pub use script::{Face, FaceKind};
 use script::{Glyphs, Parser, tokenize};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Ink {
-    pub min_x: f32,
-    pub max_x: f32,
-    pub min_y: f32,
-    pub max_y: f32,
-}
-
-impl Ink {
-    pub fn width(&self) -> f32 {
-        self.max_x - self.min_x
-    }
-
-    pub fn height(&self) -> f32 {
-        self.max_y - self.min_y
-    }
-
-    pub fn mid_y(&self) -> f32 {
-        (self.min_y + self.max_y) / 2.0
-    }
-}
 
 pub trait Metrics {
     fn width(&mut self, text: &str, face: Face, size: f32) -> f32;

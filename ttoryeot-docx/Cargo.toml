@@ -1,0 +1,16 @@
+[package]
+name = "ttoryeot-docx"
+version.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license = "AGPL-3.0-only"
+repository.workspace = true
+homepage.workspace = true
+description = "OOXML WordprocessingML (DOCX/DOCM/DOTX) reader for Ttoryeot"
+readme = "../README.md"
+
+[dependencies]
+hwp-model.workspace = true
+hwp-hwpx.workspace = true
+cfb = "0.15"
+quick-xml = "0.42"

@@ -13,6 +13,7 @@ pub mod wmf;
 pub use info::{DocumentInfo, Metadata};
 pub use model::*;
 pub use report::{Fatal, Warning, WarningKind};
+pub use ttoryeot_metafile as metafile;
 
 pub const SCHEMA_VERSION: u32 = 1;
 

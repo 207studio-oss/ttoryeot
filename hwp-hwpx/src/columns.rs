@@ -17,6 +17,14 @@ pub(super) fn parse_columns(node: &Node) -> ColumnDef {
             .all("colSz")
             .map(|size| size.num("width").unwrap_or(0.0))
             .collect();
+        columns.gaps = node
+            .all("colSz")
+            .take(columns.widths.len().saturating_sub(1))
+            .map(|size| size.num("gap").unwrap_or(0.0))
+            .collect();
+        if columns.gaps.iter().all(|&gap| gap == 0.0) {
+            columns.gaps.clear();
+        }
     }
     if let Some(line) = node.first("colLine") {
         columns.line_type = line.attr("type").unwrap_or("NONE").to_string();

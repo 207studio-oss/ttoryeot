@@ -1,6 +1,7 @@
 use hwp_model::geometry::{compose_matrix, layout_extent, transformed_frame, Affine, MatrixStep};
 use hwp_model::model::{
-    Arc, Connector, ConnectorPoint, Paragraph, Point, Rect, RunItem, Shape, ShapeChild,
+    Arc, Connector, ConnectorPoint, Margins, Paragraph, Point, Pos, Rect, RunItem, Shape,
+    ShapeChild,
 };
 
 #[path = "shape_fill.rs"]
@@ -42,25 +43,69 @@ where
     shape
 }
 
+pub(super) fn blank_shape(kind: &str, pos: Pos, out_margins: Margins) -> Shape {
+    Shape {
+        kind: kind.to_string(),
+        width: 0.0,
+        height: 0.0,
+        pos,
+        out_margins,
+        line_color: 0,
+        line_width: 0.12,
+        line_type: String::new(),
+        arrow_start: None,
+        arrow_end: None,
+        fill_color: None,
+        fill_alpha: 1.0,
+        gradient: None,
+        image_fill: None,
+        round_ratio: 0.0,
+        z_order: 0,
+        paragraphs: Vec::new(),
+        text_margins: Margins::default(),
+        text_vert_align: String::new(),
+        points: Vec::new(),
+        connector: None,
+        segment_types: Vec::new(),
+        arc: None,
+        rotation: 0.0,
+        equation: None,
+        children: Vec::new(),
+        caption: None,
+    }
+}
+
 fn parse_shape_inner<C>(node: &Node, context: &mut C) -> Shape
 where
     C: ShapeContext,
 {
-    let mut shape = Shape {
-        kind: match node.name.as_str() {
-            "ole" | "chart" => "ole".to_string(),
-            "connectLine" => "line".to_string(),
-            _ => node.name.clone(),
-        },
-        ..Shape::default()
+    let [size, current, original, info, pos, out_margin, line, rotation, draw_text, caption] = node
+        .first_each([
+            "sz",
+            "curSz",
+            "orgSz",
+            "renderingInfo",
+            "pos",
+            "outMargin",
+            "lineShape",
+            "rotationInfo",
+            "drawText",
+            "caption",
+        ]);
+    let kind = match node.name.as_str() {
+        "ole" | "chart" => "ole",
+        "connectLine" => "line",
+        name => name,
     };
-    if let Some(size) = node.first("sz") {
+    let mut shape = blank_shape(kind, parse_pos(size, pos), parse_margins(out_margin));
+    shape.z_order = crate::narrow(node.int("zOrder").unwrap_or(0));
+    if let Some(size) = size {
         shape.width = size.num("width").unwrap_or(0.0);
         shape.height = size.num("height").unwrap_or(0.0);
     }
-    let matrix = rendering_matrix(node);
-    if let Some(current) = node.first("curSz") {
-        let frame = matrix.zip(node.first("orgSz")).map(|(matrix, original)| {
+    let matrix = info.and_then(matrix_of);
+    if let Some(current) = current {
+        let frame = matrix.zip(original).map(|(matrix, original)| {
             let w = original.num("width").unwrap_or(0.0);
             let h = original.num("height").unwrap_or(0.0);
             ([w, h], transformed_frame(w, h, matrix)[1])
@@ -76,42 +121,44 @@ where
             frame.map(|(original, final_size)| (original[1], final_size[1])),
         );
     }
-    shape.pos = parse_pos(node);
-    shape.out_margins = parse_margins(node.first("outMargin"));
-    shape.z_order = crate::narrow(node.int("zOrder").unwrap_or(0));
     if let Some(text_wrap) = node.attr("textWrap") {
         shape.pos.text_wrap = text_wrap.to_string();
     }
-    if let Some(line) = node.first("lineShape") {
+    if let Some(line) = line {
         shape.line_color = color(line.attr("color")).unwrap_or(0);
         shape.line_width = line
             .num("width")
             .map(|value| value / 7200.0 * 25.4)
             .unwrap_or(0.12);
-        shape.line_type = line.attr("style").unwrap_or("SOLID").to_string();
+        shape
+            .line_type
+            .push_str(line.attr("style").unwrap_or("SOLID"));
         shape.arrow_start = fill::arrow(line, "headStyle", "headSz", "headfill");
         shape.arrow_end = fill::arrow(line, "tailStyle", "tailSz", "tailfill");
+    } else {
+        shape.line_type.push_str("SOLID");
     }
     if node.name == "rect" {
         shape.round_ratio = node.num("ratio").unwrap_or(0.0).clamp(0.0, 50.0);
     }
     fill::read(node, &mut shape);
-    if let Some(rotation) = node.first("rotationInfo") {
+    if let Some(rotation) = rotation {
         shape.rotation = rotation.num("angle").unwrap_or(0.0);
     }
-    if let Some(draw_text) = node.first("drawText") {
-        if let Some(list) = draw_text.first("subList") {
-            shape.text_margins = parse_margins(draw_text.first("textMargin"));
-            shape.text_vert_align = list.attr("vertAlign").unwrap_or("TOP").to_string();
-            shape.paragraphs = list
-                .all("p")
-                .filter_map(|paragraph| context.paragraph(paragraph))
-                .collect();
-        }
+    if let Some((draw_text, list)) = draw_text.and_then(|text| Some((text, text.first("subList")?)))
+    {
+        shape.text_margins = parse_margins(draw_text.first("textMargin"));
+        shape
+            .text_vert_align
+            .push_str(list.attr("vertAlign").unwrap_or("TOP"));
+        shape.paragraphs = list
+            .all("p")
+            .filter_map(|paragraph| context.paragraph(paragraph))
+            .collect();
+    } else {
+        shape.text_vert_align.push_str("TOP");
     }
-    shape.caption = parse_caption(node.first("caption"), &mut |paragraph| {
-        context.paragraph(paragraph)
-    });
+    shape.caption = parse_caption(caption, &mut |paragraph| context.paragraph(paragraph));
 
     let matrix = matrix.unwrap_or(Affine::IDENTITY);
     let point =
@@ -186,8 +233,8 @@ where
             }
         }
         "arc" => {
-            if let (Some(center), Some(axis1), Some(axis2)) =
-                (node.first("center"), node.first("ax1"), node.first("ax2"))
+            if let [Some(center), Some(axis1), Some(axis2)] =
+                node.first_each(["center", "ax1", "ax2"])
             {
                 shape.arc = Some(Arc {
                     kind: node.attr("type").unwrap_or("NORMAL").to_string(),
@@ -200,7 +247,8 @@ where
         _ => {}
     }
     if node.name == "container" {
-        shape.line_type = "NONE".to_string();
+        shape.line_type.clear();
+        shape.line_type.push_str("NONE");
         shape.children = container_children(node, context, [0.0, 0.0]);
     }
     shape
@@ -351,7 +399,10 @@ fn child_frame(node: &Node, origin: Point) -> Option<Rect> {
 }
 
 fn rendering_matrix(node: &Node) -> Option<Affine> {
-    let info = node.first("renderingInfo")?;
+    matrix_of(node.first("renderingInfo")?)
+}
+
+fn matrix_of(info: &Node) -> Option<Affine> {
     compose_matrix(
         info.children
             .iter()

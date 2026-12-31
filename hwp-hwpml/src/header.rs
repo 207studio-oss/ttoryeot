@@ -2,13 +2,14 @@ use super::{color, enum_name, flag, id, num, unsupported, upper, MAX_ID};
 use crate::dom::Node;
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use hwp_model::model::{
-    Blob, BlobKind, Border, BorderFill, Bullet, CharPr, Document, FontFace, Gradient, Numbering,
-    NumberingHead, ParaHead, ParaPr, Style, TabPr, TabStop,
+    Blob, BlobKind, Border, BorderFill, Bullet, CharPr, Document, FontFace, Gradient, ImageFill,
+    Numbering, NumberingHead, ParaHead, ParaPr, Style, TabPr, TabStop,
 };
 use hwp_model::normalize::{
     font_kind, gradient_step, millimetres, tab_kind, tab_leader, CHAR_HWPUNIT,
 };
 use hwp_model::Warning;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::Arc;
@@ -111,6 +112,21 @@ fn parse_char_shapes(mapping: &Node, document: &mut Document, warnings: &mut Vec
         return;
     };
     document.char_prs = declared(list.all("CHARSHAPE"), warnings, |node, index, _| {
+        let [bold, italic, supscript, sub_script, emboss, engrave, outline, shadow, font, underline, strikeout] =
+            node.first_each([
+                "BOLD",
+                "ITALIC",
+                "SUPERSCRIPT",
+                "SUBSCRIPT",
+                "EMBOSS",
+                "ENGRAVE",
+                "OUTLINE",
+                "SHADOW",
+                "FONTID",
+                "UNDERLINE",
+                "STRIKEOUT",
+            ]);
+        let metrics = node.first_each(["RATIO", "CHARSPACING", "RELSIZE", "CHAROFFSET"]);
         let mut value = CharPr {
             id: index,
             height: num(node, "Height", 1000.0),
@@ -118,13 +134,13 @@ fn parse_char_shapes(mapping: &Node, document: &mut Document, warnings: &mut Vec
             shade_color: color(node.attr("ShadeColor")),
             border_fill_id_ref: id(node, "BorderFillId"),
             sym_mark: enum_name(node, "SymMark", "None"),
-            bold: node.first("BOLD").is_some(),
-            italic: node.first("ITALIC").is_some(),
-            supscript: node.first("SUPERSCRIPT").is_some(),
-            sub_script: node.first("SUBSCRIPT").is_some(),
-            emboss: node.first("EMBOSS").is_some(),
-            engrave: node.first("ENGRAVE").is_some(),
-            outline: node.first("OUTLINE").is_some_and(|outline| {
+            bold: bold.is_some(),
+            italic: italic.is_some(),
+            supscript: supscript.is_some(),
+            sub_script: sub_script.is_some(),
+            emboss: emboss.is_some(),
+            engrave: engrave.is_some(),
+            outline: outline.is_some_and(|outline| {
                 let kind = outline.attr("Type").unwrap_or("Solid");
                 !kind.eq_ignore_ascii_case("none") && !kind.is_empty()
             }),
@@ -132,7 +148,7 @@ fn parse_char_shapes(mapping: &Node, document: &mut Document, warnings: &mut Vec
             kerning: node.bool("UseKerning"),
             ..CharPr::default()
         };
-        if let Some(shadow) = node.first("SHADOW") {
+        if let Some(shadow) = shadow {
             value.shadow_type = enum_name(shadow, "Type", "None");
             value.shadow = !matches!(value.shadow_type.as_str(), "NONE" | "");
             value.shadow_offset_x = num(shadow, "OffsetX", 0.0);
@@ -140,37 +156,27 @@ fn parse_char_shapes(mapping: &Node, document: &mut Document, warnings: &mut Vec
             value.shadow_color = color(shadow.attr("Color")).unwrap_or(0);
         }
         for (xml, lang) in LANGS {
-            if let Some(font) = node.first("FONTID") {
+            if let Some(font) = font {
                 value.font_ref.insert(lang.into(), id(font, xml));
             }
-            for (element, target) in [
-                ("RATIO", &mut value.ratio),
-                ("CHARSPACING", &mut value.spacing),
-                ("RELSIZE", &mut value.rel_sz),
-                ("CHAROFFSET", &mut value.offset),
-            ] {
-                if let Some(child) = node.first(element) {
-                    target.insert(
-                        lang.into(),
-                        num(
-                            child,
-                            xml,
-                            if element == "RATIO" || element == "RELSIZE" {
-                                100.0
-                            } else {
-                                0.0
-                            },
-                        ),
-                    );
+            let targets = [
+                (&mut value.ratio, 100.0),
+                (&mut value.spacing, 0.0),
+                (&mut value.rel_sz, 100.0),
+                (&mut value.offset, 0.0),
+            ];
+            for (child, (target, default)) in metrics.into_iter().zip(targets) {
+                if let Some(child) = child {
+                    target.insert(lang.into(), num(child, xml, default));
                 }
             }
         }
-        if let Some(line) = node.first("UNDERLINE") {
+        if let Some(line) = underline {
             value.underline = enum_name(line, "Type", "Bottom");
             value.underline_color = color(line.attr("Color")).unwrap_or(value.text_color);
             value.underline_shape = enum_name(line, "Shape", "Solid");
         }
-        if let Some(line) = node.first("STRIKEOUT") {
+        if let Some(line) = strikeout {
             let kind = enum_name(line, "Type", "Continuous");
             let shape = enum_name(line, "Shape", "Solid");
             value.strikeout = kind != "NONE" && !matches!(shape.as_str(), "NONE" | "3D" | "");
@@ -336,6 +342,12 @@ fn parse_para_shapes(mapping: &Node, document: &mut Document, warnings: &mut Vec
             value.border_fill_id_ref = id(border, "BorderFill");
             value.connect = border.bool("Connect");
             value.ignore_margin = border.bool("IgnoreMargin");
+            value.border_offsets = hwp_model::model::Margins {
+                left: num(border, "OffsetLeft", 0.0),
+                right: num(border, "OffsetRight", 0.0),
+                top: num(border, "OffsetTop", 0.0),
+                bottom: num(border, "OffsetBottom", 0.0),
+            };
         }
         if let Some(margin) = node.first("PARAMARGIN") {
             value.margin_left = para_margin(margin, "Left");
@@ -419,6 +431,19 @@ fn parse_border_fills(mapping: &Node, document: &mut Document, warnings: &mut Ve
                 value.gradation = Some(gradient);
             }
         }
+        if let Some(image_brush) = node.find("IMAGEBRUSH") {
+            if let Some(img) = image_brush.first("IMAGE") {
+                if let Some(bin_id) = img.attr("BinItem").filter(|s| !s.is_empty()) {
+                    value.image_fill = Some(ImageFill {
+                        mode: enum_name(image_brush, "Mode", "Tile"),
+                        binary_id: bin_id.to_string(),
+                        bright: id(img, "Bright"),
+                        contrast: id(img, "Contrast"),
+                        effect: enum_name(img, "Effect", "RealPic"),
+                    });
+                }
+            }
+        }
         value
     });
 }
@@ -470,12 +495,19 @@ fn parse_bins(
             unsupported(warnings, None, "non-Base64 BINDATA encoding");
             continue;
         }
-        let encoded = node.all_text();
+        let encoded = match node.children.as_slice() {
+            [only] if only.name == "#text" => Cow::Borrowed(only.text.as_str()),
+            _ => Cow::Owned(node.all_text()),
+        };
         let Some(mut data) = decode_base64(&encoded, MAX_BIN_BLOB) else {
             unsupported(warnings, None, "invalid or oversized BINDATA");
             continue;
         };
-        if flag(node, "Compress", true) {
+        let compressed = match node.attr("Compress") {
+            Some(_) => node.bool("Compress"),
+            None => !is_uncompressed_media(&data),
+        };
+        if compressed {
             let Some(inflated) = decompress_bounded(&data, &mut budget) else {
                 unsupported(warnings, None, "corrupt or oversized compressed BINDATA");
                 continue;
@@ -563,6 +595,22 @@ fn decode_base64(text: &str, max_bytes: usize) -> Option<Vec<u8>> {
         return None;
     }
     Some(out)
+}
+
+fn is_uncompressed_media(data: &[u8]) -> bool {
+    data.starts_with(b"\x89PNG\r\n\x1a\n")
+        || data.starts_with(b"\xff\xd8\xff")
+        || data.starts_with(b"GIF87a")
+        || data.starts_with(b"GIF89a")
+        || data.starts_with(b"BM")
+        || data.starts_with(b"II*\x00")
+        || data.starts_with(b"MM\x00*")
+        || data.starts_with(b"\xd7\xcd\xc6\x9a")
+        || (data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP")
+        || (data.len() >= 44 && data.starts_with(&[1, 0, 0, 0]) && &data[40..44] == b" EMF")
+        || data.starts_with(&[0, 1, 0, 0])
+        || data.starts_with(b"OTTO")
+        || data.starts_with(b"ttcf")
 }
 
 fn decompress_bounded(input: &[u8], budget: &mut usize) -> Option<Vec<u8>> {

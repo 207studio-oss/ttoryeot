@@ -371,9 +371,50 @@ fn unsupported_version_is_rejected_without_a_password() {
             parse(&fixture(&password, true, 3), &options),
             Err(Fatal::UnsupportedEncryption(detail))
                 if detail.contains("EncryptVersion 3")
-                    && detail.contains("supported: 0 DES, 4 AES")
+                    && detail.contains("supported: 0/2 DES, 4 AES")
         ));
     }
+}
+
+#[test]
+fn opens_encrypt_version_2_enhanced_des_documents() {
+    let password = password();
+    for compressed in [false, true] {
+        let mut streams = v0_streams(&password, compressed, &["HWP3 Enhanced"], Trailer::Valid);
+        streams[0].1[44..48].copy_from_slice(&2u32.to_le_bytes());
+        let bytes = cfbw::build(&streams);
+        assert_eq!(
+            parse(&bytes, &Default::default()),
+            Err(Fatal::PasswordProtected)
+        );
+        assert_eq!(
+            parse(&bytes, &with_password(&format!("{password}-wrong"))),
+            Err(Fatal::WrongPassword)
+        );
+        let parsed = parse(&bytes, &with_password(&password)).expect("v2 opens");
+        assert!(has_text(&parsed.document, "HWP3 Enhanced"));
+    }
+}
+
+#[test]
+fn short_file_header_defaults_to_encrypt_version_0_des() {
+    let password = password();
+    let mut streams = v0_streams(&password, true, &["ShortHeader"], Trailer::Valid);
+    streams[0].1.truncate(40);
+    let parsed = parse(&cfbw::build(&streams), &with_password(&password)).expect("short hdr opens");
+    assert!(has_text(&parsed.document, "ShortHeader"));
+}
+
+#[test]
+fn encrypt_version_0_accepts_aes_envelope_when_des_fails() {
+    let password = password();
+    let bytes = fixture(&password, true, 0);
+    let parsed = parse(&bytes, &with_password(&password)).expect("v0 AES opens");
+    assert!(has_text(&parsed.document, "ABC"));
+    assert_eq!(
+        parse(&bytes, &with_password(&format!("{password}-wrong"))),
+        Err(Fatal::WrongPassword)
+    );
 }
 
 #[test]

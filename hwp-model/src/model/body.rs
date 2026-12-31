@@ -186,6 +186,8 @@ pub struct Picture {
     pub caption: Option<Caption>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outline: Option<Border>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub effect: String,
 }
 
 impl Default for Picture {
@@ -210,6 +212,7 @@ impl Default for Picture {
             clip: None,
             caption: None,
             outline: None,
+            effect: String::new(),
         }
     }
 }

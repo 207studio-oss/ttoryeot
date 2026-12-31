@@ -9,9 +9,9 @@ use super::tags::T_TABLE;
 const PAGE_BREAK_MODES: [&str; 4] = ["NONE", "TABLE", "CELL", "CELL"];
 const VERT_ALIGNS: [&str; 4] = ["TOP", "CENTER", "BOTTOM", "TOP"];
 
-pub(super) fn parse_table(
-    table_record: &Record,
-    following: &[Record],
+pub(super) fn parse_table<D: AsRef<[u8]>>(
+    table_record: &Record<D>,
+    following: &[Record<D>],
     common: &Common,
     caption: Option<Caption>,
     context: &mut ParseContext<'_>,
@@ -89,10 +89,11 @@ pub(super) fn parse_table(
             },
             has_margin,
             vert_align: VERT_ALIGNS[((attr >> 5) & 3) as usize].to_string(),
+            line_wrap: "BREAK".to_string(),
+            paragraphs: Vec::new(),
             header: attr & (1 << 18) != 0,
-            ..Cell::default()
         };
-        cell.paragraphs = parse_nested(&group.paragraphs, context);
+        cell.paragraphs = parse_nested(group.paragraphs(), context);
         table.cells.push(cell);
     }
     normalize_grid(
@@ -104,6 +105,6 @@ pub(super) fn parse_table(
     table
 }
 
-pub(super) fn table_record(children: &[Record]) -> Option<usize> {
+pub(super) fn table_record<D>(children: &[Record<D>]) -> Option<usize> {
     children.iter().position(|child| child.tag == T_TABLE)
 }
