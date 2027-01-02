@@ -1,7 +1,45 @@
 use encoding_rs::WINDOWS_1252;
 use hwp_model::model::Page;
+use std::collections::BTreeMap;
 
 const TWIP_TO_HWPUNIT: f64 = 5.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DocBorder {
+    pub kind: &'static str,
+    pub width_eighths: u8,
+    pub color: u32,
+}
+
+impl Default for DocBorder {
+    fn default() -> Self {
+        Self {
+            kind: "NONE",
+            width_eighths: 0,
+            color: 0,
+        }
+    }
+}
+
+impl DocBorder {
+    pub fn solid() -> Self {
+        Self {
+            kind: "SOLID",
+            width_eighths: 4,
+            color: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TableBorders {
+    pub top: DocBorder,
+    pub left: DocBorder,
+    pub bottom: DocBorder,
+    pub right: DocBorder,
+    pub inside_h: DocBorder,
+    pub inside_v: DocBorder,
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Piece {
@@ -71,6 +109,9 @@ pub(crate) struct ParaFmt {
     pub row_height_twips: i32,
     pub table_left_twips: i32,
     pub col_widths_twips: Vec<i32>,
+    pub table_borders: Option<TableBorders>,
+    pub cell_borders: Vec<[Option<DocBorder>; 4]>,
+    pub cell_shadings: Vec<Option<u32>>,
 }
 
 impl ParaFmt {
@@ -130,6 +171,7 @@ pub(crate) struct DocFormatting {
     pub store_blips: Vec<Vec<u8>>,
     pub header_range: Option<(usize, usize)>,
     pub footer_range: Option<(usize, usize)>,
+    pub footnotes: BTreeMap<usize, (usize, usize)>,
 }
 
 pub(crate) fn default_word_page() -> Page {
@@ -197,6 +239,11 @@ pub(crate) fn parse_formatting(
     } else {
         (None, None)
     };
+    let footnotes = if is_w97 {
+        parse_plcf_fnd(word_doc, tbl)
+    } else {
+        BTreeMap::new()
+    };
     DocFormatting {
         page,
         columns,
@@ -212,6 +259,7 @@ pub(crate) fn parse_formatting(
         store_blips,
         header_range,
         footer_range,
+        footnotes,
     }
 }
 
@@ -808,6 +856,55 @@ fn parse_plcf_hdd(word_doc: &[u8], tbl: &[u8]) -> (Option<StoryRange>, Option<St
     (header, footer)
 }
 
+fn parse_plcf_fnd(word_doc: &[u8], tbl: &[u8]) -> BTreeMap<usize, (usize, usize)> {
+    let mut out = BTreeMap::new();
+    let Some(ccp_text) = read_u32(word_doc, 0x4C).map(|v| v as usize) else {
+        return out;
+    };
+    let ccp_ftn = read_u32(word_doc, 0x50).unwrap_or(0) as usize;
+    if ccp_ftn == 0 {
+        return out;
+    }
+    let Some(fc_ref) = read_u32(word_doc, 0x00AA).map(|v| v as usize) else {
+        return out;
+    };
+    let Some(lcb_ref) = read_u32(word_doc, 0x00AE).map(|v| v as usize) else {
+        return out;
+    };
+    let Some(fc_txt) = read_u32(word_doc, 0x00B2).map(|v| v as usize) else {
+        return out;
+    };
+    let Some(lcb_txt) = read_u32(word_doc, 0x00B6).map(|v| v as usize) else {
+        return out;
+    };
+    if lcb_ref < 10 || (lcb_ref - 4) % 6 != 0 || lcb_txt < 8 {
+        return out;
+    }
+    let Some(ref_plc) = tbl.get(fc_ref..fc_ref.saturating_add(lcb_ref)) else {
+        return out;
+    };
+    let Some(txt_plc) = tbl.get(fc_txt..fc_txt.saturating_add(lcb_txt)) else {
+        return out;
+    };
+    let n = (lcb_ref - 4) / 6;
+    let txt_count = lcb_txt / 4;
+    for i in 0..n {
+        if i + 1 >= txt_count {
+            break;
+        }
+        let ref_cp = read_u32(ref_plc, i * 4).unwrap_or(0) as usize;
+        let t0 = read_u32(txt_plc, i * 4).unwrap_or(0) as usize;
+        let t1 = read_u32(txt_plc, (i + 1) * 4).unwrap_or(0) as usize;
+        if ref_cp < ccp_text && t1 > t0 && t1 <= ccp_ftn + 4 {
+            let end = t1.saturating_sub(1).max(t0);
+            if end > t0 {
+                out.insert(ref_cp, (ccp_text + t0, ccp_text + end));
+            }
+        }
+    }
+    out
+}
+
 fn parse_plc_spa(word_doc: &[u8], tbl: &[u8], fib_off: usize) -> Vec<AnchoredShape> {
     let Some(fc) = read_u32(word_doc, fib_off).map(|v| v as usize) else {
         return Vec::new();
@@ -1050,10 +1147,64 @@ fn apply_papx(fmt: &mut ParaFmt, grp: &[u8], is_w97: bool, data_stream: Option<&
                         fmt.ilfo = v;
                     }
                 }
+                0xD605 => {
+                    if arg.len() >= 24 {
+                        fmt.table_borders = Some(TableBorders {
+                            top: parse_brc80(&arg[0..4]).unwrap_or_default(),
+                            left: parse_brc80(&arg[4..8]).unwrap_or_default(),
+                            bottom: parse_brc80(&arg[8..12]).unwrap_or_default(),
+                            right: parse_brc80(&arg[12..16]).unwrap_or_default(),
+                            inside_h: parse_brc80(&arg[16..20]).unwrap_or_default(),
+                            inside_v: parse_brc80(&arg[20..24]).unwrap_or_default(),
+                        });
+                    }
+                }
+                0xD613 => {
+                    if arg.len() >= 48 {
+                        fmt.table_borders = Some(TableBorders {
+                            top: parse_brc9(&arg[0..8]).unwrap_or_default(),
+                            left: parse_brc9(&arg[8..16]).unwrap_or_default(),
+                            bottom: parse_brc9(&arg[16..24]).unwrap_or_default(),
+                            right: parse_brc9(&arg[24..32]).unwrap_or_default(),
+                            inside_h: parse_brc9(&arg[32..40]).unwrap_or_default(),
+                            inside_v: parse_brc9(&arg[40..48]).unwrap_or_default(),
+                        });
+                    }
+                }
+                0xD609 => {
+                    let count = arg.len() / 2;
+                    if fmt.cell_shadings.len() < count {
+                        fmt.cell_shadings.resize(count, None);
+                    }
+                    for (i, slot) in fmt.cell_shadings.iter_mut().enumerate().take(count) {
+                        if let Some(raw) = read_u16(arg, i * 2) {
+                            if let Some(color) = parse_shd80(raw) {
+                                *slot = Some(color);
+                            }
+                        }
+                    }
+                }
+                0xD612 | 0xD616 | 0xD61C => {
+                    let base = match sprm {
+                        0xD616 => 22,
+                        0xD61C => 44,
+                        _ => 0,
+                    };
+                    let count = arg.len() / 10;
+                    if fmt.cell_shadings.len() < base + count {
+                        fmt.cell_shadings.resize(base + count, None);
+                    }
+                    for i in 0..count {
+                        if let Some(color) = parse_shd10(&arg[i * 10..i * 10 + 10]) {
+                            fmt.cell_shadings[base + i] = Some(color);
+                        }
+                    }
+                }
                 0xD608 => {
                     if let Some(&itc_mac) = arg.first() {
                         let cols = usize::from(itc_mac);
-                        if cols > 0 && arg.len() > (cols + 1) * 2 {
+                        let centers_end = 1 + (cols + 1) * 2;
+                        if cols > 0 && arg.len() >= centers_end {
                             fmt.table_left_twips = i32::from(read_i16(arg, 1).unwrap_or(0));
                             let mut widths = Vec::with_capacity(cols);
                             for c in 0..cols {
@@ -1064,6 +1215,21 @@ fn apply_papx(fmt: &mut ParaFmt, grp: &[u8], is_w97: bool, data_stream: Option<&
                                 widths.push((x1 - x0).max(200));
                             }
                             fmt.col_widths_twips = widths;
+                            let mut cell_b = Vec::with_capacity(cols);
+                            for c in 0..cols {
+                                let tc_off = centers_end + c * 20;
+                                if tc_off + 20 <= arg.len() {
+                                    cell_b.push([
+                                        parse_brc80(&arg[tc_off + 4..tc_off + 8]),
+                                        parse_brc80(&arg[tc_off + 8..tc_off + 12]),
+                                        parse_brc80(&arg[tc_off + 12..tc_off + 16]),
+                                        parse_brc80(&arg[tc_off + 16..tc_off + 20]),
+                                    ]);
+                                }
+                            }
+                            if !cell_b.is_empty() {
+                                fmt.cell_borders = cell_b;
+                            }
                         }
                     }
                 }
@@ -1298,6 +1464,145 @@ fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).rposition(|w| w == needle)
 }
 
+fn brc_kind(brc_type: u8) -> &'static str {
+    match brc_type {
+        0 | 255 => "NONE",
+        3 => "DOUBLE_SLIM",
+        6 => "DOT",
+        7..=9 | 22 | 23 => "DASH",
+        _ => "SOLID",
+    }
+}
+
+fn parse_brc80(raw: &[u8]) -> Option<DocBorder> {
+    if raw.len() < 4 {
+        return None;
+    }
+    let width = raw[0];
+    let btype = raw[1];
+    let ico = raw[2];
+    if width == 0xFF && btype == 0xFF {
+        return None;
+    }
+    let kind = brc_kind(btype);
+    if kind == "NONE" || width == 0 {
+        return Some(DocBorder::default());
+    }
+    Some(DocBorder {
+        kind,
+        width_eighths: width,
+        color: ico_color(ico),
+    })
+}
+
+fn parse_brc9(raw: &[u8]) -> Option<DocBorder> {
+    if raw.len() < 8 {
+        return None;
+    }
+    let bits2 = read_u32(raw, 4)?;
+    if bits2 == 0xFFFF_FFFF {
+        return None;
+    }
+    let width = raw[4];
+    let btype = raw[5];
+    let kind = brc_kind(btype);
+    if kind == "NONE" || width == 0 {
+        return Some(DocBorder::default());
+    }
+    let cv = read_u32(raw, 0)?;
+    let color = if cv == 0xFF00_0000 {
+        0
+    } else {
+        ((cv & 0xFF) << 16) | (cv & 0xFF00) | ((cv >> 16) & 0xFF)
+    };
+    Some(DocBorder {
+        kind,
+        width_eighths: width,
+        color,
+    })
+}
+
+fn parse_shd80(raw: u16) -> Option<u32> {
+    if raw == 0 || raw == 0xFFFF {
+        return None;
+    }
+    let ico_fore = (raw & 0x1F) as u8;
+    let ico_back = ((raw >> 5) & 0x1F) as u8;
+    let ipat = (raw >> 10) & 0x3F;
+    if ico_back != 0 && ipat == 0 {
+        return Some(ico_color(ico_back));
+    }
+    if ipat == 1 && ico_fore != 0 {
+        return Some(ico_color(ico_fore));
+    }
+    if ico_back != 0 {
+        return Some(ico_color(ico_back));
+    }
+    let pct = shd_pattern_pct(ipat)?;
+    let fg = if ico_fore != 0 {
+        ico_color(ico_fore)
+    } else {
+        0x000000
+    };
+    Some(blend_white(fg, pct))
+}
+
+fn parse_shd10(raw: &[u8]) -> Option<u32> {
+    if raw.len() < 10 {
+        return None;
+    }
+    let cv_fore = read_u32(raw, 0)?;
+    let cv_back = read_u32(raw, 4)?;
+    let ipat = read_u16(raw, 8)?;
+    if ipat == 0xFFFF {
+        return None;
+    }
+    let to_rgb = |cv: u32| ((cv & 0xFF) << 16) | (cv & 0xFF00) | ((cv >> 16) & 0xFF);
+    if cv_back != 0xFF00_0000 && ipat == 0 {
+        return Some(to_rgb(cv_back));
+    }
+    if ipat == 1 && cv_fore != 0xFF00_0000 {
+        return Some(to_rgb(cv_fore));
+    }
+    if cv_back != 0xFF00_0000 {
+        return Some(to_rgb(cv_back));
+    }
+    let pct = shd_pattern_pct(ipat)?;
+    let fg = if cv_fore != 0xFF00_0000 {
+        to_rgb(cv_fore)
+    } else {
+        0x000000
+    };
+    Some(blend_white(fg, pct))
+}
+
+fn shd_pattern_pct(ipat: u16) -> Option<f64> {
+    let pct = match ipat {
+        2 => 0.05,
+        3 => 0.10,
+        4 => 0.20,
+        5 => 0.25,
+        6 => 0.30,
+        7 => 0.40,
+        8 => 0.50,
+        9 => 0.60,
+        10 => 0.70,
+        11 => 0.75,
+        12 => 0.80,
+        13 => 0.90,
+        _ => return None,
+    };
+    Some(pct)
+}
+
+fn blend_white(rgb: u32, frac: f64) -> u32 {
+    let ch = |shift: u32| -> u32 {
+        let c = f64::from((rgb >> shift) & 0xFF);
+        (255.0 * (1.0 - frac) + c * frac).round().clamp(0.0, 255.0) as u32
+    };
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
 fn ico_color(ico: u8) -> u32 {
     match ico {
         1 => 0x000000,
@@ -1399,5 +1704,52 @@ mod tests {
         assert_eq!(pf.row_height_twips, 400);
         assert_eq!(pf.table_left_twips, -400);
         assert_eq!(pf.col_widths_twips, vec![1000]);
+    }
+
+    #[test]
+    fn parses_footnotes_table_borders_and_cell_shading() {
+        let mut wd = vec![0u8; 0xC0];
+        wd[0x4C..0x50].copy_from_slice(&10u32.to_le_bytes());
+        wd[0x50..0x54].copy_from_slice(&6u32.to_le_bytes());
+        wd[0xAA..0xAE].copy_from_slice(&0u32.to_le_bytes());
+        wd[0xAE..0xB2].copy_from_slice(&10u32.to_le_bytes());
+        wd[0xB2..0xB6].copy_from_slice(&10u32.to_le_bytes());
+        wd[0xB6..0xBA].copy_from_slice(&12u32.to_le_bytes());
+        let mut tbl = Vec::new();
+        tbl.extend(3u32.to_le_bytes());
+        tbl.extend(10u32.to_le_bytes());
+        tbl.extend(1u16.to_le_bytes());
+        tbl.extend(0u32.to_le_bytes());
+        tbl.extend(5u32.to_le_bytes());
+        tbl.extend(6u32.to_le_bytes());
+        let fnds = parse_plcf_fnd(&wd, &tbl);
+        assert_eq!(fnds.get(&3), Some(&(10, 14)));
+
+        let mut grp = Vec::new();
+        grp.extend([0x05, 0xD6, 24]);
+        grp.extend([8, 1, 6, 0]);
+        grp.extend([4, 6, 2, 0]);
+        grp.extend([12, 3, 1, 0]);
+        grp.extend([4, 7, 1, 0]);
+        grp.extend([0, 0, 0, 0]);
+        grp.extend([4, 1, 1, 0]);
+        grp.extend([0x12, 0xD6, 20]);
+        grp.extend(0xFF00_0000u32.to_le_bytes());
+        grp.extend(0x00F0_E6DCu32.to_le_bytes());
+        grp.extend(0u16.to_le_bytes());
+        grp.extend(0xFF00_0000u32.to_le_bytes());
+        grp.extend(0xFF00_0000u32.to_le_bytes());
+        grp.extend(0u16.to_le_bytes());
+        let mut pf = ParaFmt::base();
+        apply_papx(&mut pf, &grp, true, None);
+        let tb = pf.table_borders.expect("table borders");
+        assert_eq!(tb.top.kind, "SOLID");
+        assert_eq!(tb.top.color, 0xFF0000);
+        assert_eq!(tb.left.kind, "DOT");
+        assert_eq!(tb.bottom.kind, "DOUBLE_SLIM");
+        assert_eq!(tb.right.kind, "DASH");
+        assert_eq!(tb.inside_h.kind, "NONE");
+        assert_eq!(pf.cell_shadings[0], Some(0xDCE6F0));
+        assert_eq!(pf.cell_shadings[1], None);
     }
 }

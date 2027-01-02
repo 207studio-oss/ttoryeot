@@ -1,6 +1,6 @@
 use super::{dom, font_faces, parse, parse_section, NoteCounters};
 use hwp_model::{
-    Cell, Document, Note, ParseOptions, Parsed, RunItem, Section, Table, Warning, WarningKind,
+    Cell, Document, Note, ParseOptions, Parsed, RunItem, Section, Warning, WarningKind,
 };
 
 fn read(xml: &str) -> Parsed {
@@ -50,7 +50,7 @@ fn notes(document: &Document) -> Vec<&Note> {
         .iter()
         .flat_map(items)
         .filter_map(|item| match item {
-            RunItem::Note(note) => Some(note),
+            RunItem::Note(note) => Some(note.as_ref()),
             _ => None,
         })
         .collect()
@@ -336,9 +336,10 @@ fn omitted_body_attributes_take_spec_defaults() {
         panic!("rectangle");
     };
     assert_eq!(rect.image_fill.as_ref().expect("image").mode, "TILE");
-    let RunItem::Table(Table { cells, .. }) = items[3] else {
+    let RunItem::Table(table) = items[3] else {
         panic!("table");
     };
+    let cells = &table.cells;
     assert!(matches!(
         cells.as_slice(),
         [Cell { has_margin: false, margins, .. }] if margins.left == 200.0

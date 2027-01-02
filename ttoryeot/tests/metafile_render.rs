@@ -85,12 +85,12 @@ fn doc_with_picture(data: Vec<u8>) -> Document {
         sections: vec![Section {
             paragraphs: vec![Paragraph {
                 runs: vec![Run {
-                    items: vec![RunItem::Picture(Picture {
+                    items: vec![RunItem::Picture(Box::new(Picture {
                         binary_id: "bin1".to_string(),
                         width: 20_000.0,
                         height: 10_000.0,
                         ..Picture::default()
-                    })],
+                    }))],
                     ..Run::default()
                 }],
                 ..Paragraph::default()

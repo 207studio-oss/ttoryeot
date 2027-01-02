@@ -1,5 +1,18 @@
 # 변경 기록
 
+## 0.3.6 / 데스크톱 0.2.13
+
+- **DOCX · RTF · DOC · HWP 3.0 정밀 파서 확장**:
+  - `ttoryeot-docx`: OMML 수식(`<m:oMath>`/`<m:oMathPara>` -> `ttoryeot-equation` 및 자동 수식 크기·기준선 측정), 그림 자르기(`<a:srcRect>`), 쪽 테두리(`<w:pgBorders>`), 동적 쪽 필드(`PAGE`·`NUMPAGES`·`SECTIONPAGES`)를 지원합니다.
+  - `ttoryeot-rtf`: 표 셀·문단 테두리 및 음영, 각주(`\footnote`), 번호·글머리표 목록(`\listtable`/`\listoverridetable`/`\ls`/`\ilvl` 및 구형 `\listtext`/`\pntext`), 필드(`\field` `PAGE`/`NUMPAGES`/`HYPERLINK`)를 지원합니다.
+  - `ttoryeot-doc`: 각주(`PlcffndRef`/`PlcffndTxt`), 표 테두리(`TAPX` `0xD605`/`0xD613`/`0xD608`), 셀 음영(`0xD609`/`0xD612`/`0xD616`/`0xD61C`), `PAGE`/`NUMPAGES` 필드를 지원합니다.
+  - `hwp-hwp3`: 문단 모양 187바이트 오프셋 정합화, 다단(`ColumnDef`), 제어 코드 10 수식 개체(`box_type == 2`)를 지원합니다.
+- **메모리 구조 경량화 및 정밀 시각 보정**:
+  - `hwp-model`: `RunItem` 대형 배리언트(`Table`/`Picture`/`Shape`/`Note`/`Compose`)를 박싱해 열거형 크기를 1,100B+에서 80B 이하로 줄였습니다(JSON 출력 동일).
+  - `ttoryeot-layout`: `scene::Item` 박싱 및 `Item::FillRect` 무할당 사각형 도입으로 장면 항목 크기를 128B에서 40B 이하로 줄이고, 그림 자르기 1px 부동소수점 경계 번짐을 수정했습니다.
+  - `ttoryeot-fonts`: `ink_of` 수직 경계 초기값 역전 버그를 수정해 근호·적분·괄호 등 대형 수식 기호의 잉크 경계가 정확히 계산되도록 고쳤습니다.
+- **CLI · 앱인토스 오류 문구 정합화**: `Hwp3Unsupported`·`HwpmlUnsupported` 안내 문구를 현재 지원 상태에 맞게 정리했습니다.
+
 ## 0.3.5 / 데스크톱 0.2.12
 
 - **문서 형식 확장 (6개 파서 크레이트 추가)**: HWP 3.0(`hwp-hwp3`), HWT·HWTX 서식, MS Word `DOCX`/`DOCM`/`DOTX`(`ttoryeot-docx`), 바이너리 `DOC`(`ttoryeot-doc`), `RTF`(`ttoryeot-rtf`)를 통합 엔진에서 바로 파싱·조판·PDF/PNG 렌더·추출합니다.

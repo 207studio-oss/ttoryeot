@@ -1273,7 +1273,7 @@ impl<'a> Renderer<'a> {
                     .is_some_and(|run| run.pdf_character_spacing.is_some())
                     && let Some(done) = run.take()
                 {
-                    self.add(Item::Glyphs(done));
+                    self.add(Item::Glyphs(Box::new(done)));
                 }
                 continue;
             }
@@ -1285,7 +1285,7 @@ impl<'a> Renderer<'a> {
                 .as_ref()
                 .is_some_and(|run| continues(run, glyph, face, baseline));
             if !same && let Some(done) = run.take() {
-                self.add(Item::Glyphs(done));
+                self.add(Item::Glyphs(Box::new(done)));
             }
             let run = run.get_or_insert_with(|| {
                 let mut run = GlyphRun {
@@ -1318,7 +1318,7 @@ impl<'a> Renderer<'a> {
             run.glyphs.push((glyph.glyph, glyph.x));
         }
         if let Some(done) = run {
-            self.add(Item::Glyphs(done));
+            self.add(Item::Glyphs(Box::new(done)));
         }
         if line.flags & HAS_COMPOSE != 0 {
             for glyph in &line.glyphs {
@@ -1517,7 +1517,7 @@ impl<'a> Renderer<'a> {
             pen += advance;
             let mut text = String::new();
             text.push(ch);
-            self.add(Item::Glyphs(GlyphRun {
+            self.add(Item::Glyphs(Box::new(GlyphRun {
                 face,
                 size,
                 origin: (left, baseline + frame.dy - (frame_middle - middle)),
@@ -1529,7 +1529,7 @@ impl<'a> Renderer<'a> {
                 glyphs: vec![(info.glyph, 0.0)],
                 ranges: std::iter::once(0..text.len()).collect(),
                 text,
-            }));
+            })));
         }
     }
 
@@ -1573,7 +1573,7 @@ impl<'a> Renderer<'a> {
                 run.glyphs.push((glyph.glyph, step * index as f32));
             }
             if count > 0 {
-                self.add(Item::Glyphs(run));
+                self.add(Item::Glyphs(Box::new(run)));
             }
             return;
         }
@@ -2336,7 +2336,7 @@ mod tests {
 
     fn mixed_paragraph(mut seed: u64) -> Paragraph {
         let picture = |treat_as_char| {
-            RunItem::Picture(Picture {
+            RunItem::Picture(Box::new(Picture {
                 width: 3000.0,
                 height: 1000.0,
                 pos: Pos {
@@ -2344,7 +2344,7 @@ mod tests {
                     ..Pos::default()
                 },
                 ..Picture::default()
-            })
+            }))
         };
         let text = |value: &str| RunItem::Text(value.into());
         let pieces = [
@@ -2499,7 +2499,7 @@ mod tests {
         let para = Paragraph {
             runs: vec![Run {
                 items: vec![
-                    RunItem::Shape(shape),
+                    RunItem::Shape(Box::new(shape)),
                     RunItem::Text("\u{FFF9}hello\u{200B} world".into()),
                 ],
                 ..Run::default()

@@ -449,6 +449,14 @@ impl Worker {
                         glyphs(ctx, resources, &face.data, run, substituted)?;
                     }
                 }
+                Item::FillRect {
+                    rect,
+                    color: rgb,
+                    alpha,
+                } => {
+                    ctx.set_paint(color(*rgb).multiply_alpha(alpha.clamp(0.0, 1.0)));
+                    ctx.fill_rect(&bounds(*rect));
+                }
                 Item::Fill {
                     path: ops,
                     color: rgb,
@@ -474,22 +482,19 @@ impl Worker {
                     ctx.set_stroke(pdf_stroke(width).with_dashes(0.0, dash));
                     ctx.stroke_path(path_of(path, ops));
                 }
-                Item::LinearFill {
-                    rect,
-                    from,
-                    to,
-                    stops: colors,
-                } => {
+                Item::LinearFill(fill_spec) => {
                     stops.clear();
                     stops.extend(
-                        colors
+                        fill_spec
+                            .stops
                             .iter()
                             .map(|&(at, rgb)| ColorStop::from((at.clamp(0.0, 1.0), color(rgb)))),
                     );
                     ctx.set_paint(
-                        Gradient::new_linear(point(*from), point(*to)).with_stops(stops.as_slice()),
+                        Gradient::new_linear(point(fill_spec.from), point(fill_spec.to))
+                            .with_stops(stops.as_slice()),
                     );
-                    ctx.fill_rect(&bounds(*rect));
+                    ctx.fill_rect(&bounds(fill_spec.rect));
                 }
                 Item::Image { data, rect } => {
                     if let Some(pixmap) = pixmaps.get(&image_key(data)) {
@@ -733,11 +738,11 @@ mod tests {
                 image(&broken, 20.0),
                 Item::Stroke {
                     path: vec![PathOp::Move(4.0, 20.0), PathOp::Line(30.0, 20.0)],
-                    stroke: SceneStroke {
+                    stroke: Box::new(SceneStroke {
                         width: 4.0,
                         color: 0x0000ff,
                         dash: Vec::new(),
-                    },
+                    }),
                 },
                 Item::Clip(Rect::new(0.0, 30.0, 8.0, 8.0)),
                 Item::Fill {
@@ -777,11 +782,11 @@ mod tests {
     fn hairlines_stay_one_pixel_wide() {
         let hairline = page(vec![Item::Stroke {
             path: vec![PathOp::Move(4.0, 10.5), PathOp::Line(30.0, 10.5)],
-            stroke: SceneStroke {
+            stroke: Box::new(SceneStroke {
                 width: 0.1,
                 color: 0,
                 dash: Vec::new(),
-            },
+            }),
         }]);
         let images = render(&[hairline], &[1], &mut FontBook::default());
         assert_eq!(at(&rgb(&images[0]), 48, 16, 10), [0, 0, 0]);
@@ -795,7 +800,7 @@ mod tests {
         let face = fonts.find("Liberation Sans", false).unwrap().0;
         let glyph = fonts.glyph(face, 'A').unwrap().glyph;
         let letter = || {
-            page(vec![Item::Glyphs(GlyphRun {
+            page(vec![Item::Glyphs(Box::new(GlyphRun {
                 face,
                 size: 30.0,
                 origin: (8.0, 32.0),
@@ -807,7 +812,7 @@ mod tests {
                 glyphs: vec![(glyph, 0.0)],
                 text: "A".into(),
                 ranges: std::iter::once(0..1).collect(),
-            })])
+            }))])
         };
         let pages: Vec<Page> = (0..9).map(|_| letter()).collect();
         let images = render(&pages, &[1, 2, 3, 4, 5, 6, 7, 8, 9], &mut fonts);

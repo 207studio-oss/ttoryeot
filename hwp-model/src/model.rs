@@ -174,7 +174,7 @@ mod tests {
                     applies: "BOTH".into(),
                     paragraphs: vec![Paragraph {
                         runs: vec![Run {
-                            items: vec![RunItem::Picture(picture)],
+                            items: vec![RunItem::Picture(Box::new(picture))],
                             ..Run::default()
                         }],
                         ..Paragraph::default()

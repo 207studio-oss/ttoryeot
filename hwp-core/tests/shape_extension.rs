@@ -38,7 +38,7 @@ fn component(tail: &[u8], geometry: Record, grouped: bool) -> Shape {
     let mut context =
         ParseContext::new(&document, &mut section, &mut state, Some(0), &mut warnings);
     match parse_control(&control, &mut context) {
-        Some(RunItem::Shape(shape)) => shape,
+        Some(RunItem::Shape(shape)) => *shape,
         other => panic!("expected shape: {other:?}"),
     }
 }

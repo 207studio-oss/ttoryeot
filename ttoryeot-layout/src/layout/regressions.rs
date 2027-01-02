@@ -86,13 +86,13 @@ fn nested_inline_text_boxes_are_measured_once() {
     for _ in 0..30 {
         inner = paragraph(vec![
             RunItem::Text("a".into()),
-            RunItem::Shape(Shape {
+            RunItem::Shape(Box::new(Shape {
                 kind: "rect".into(),
                 width: 40_000.0,
                 height: 100.0,
                 paragraphs: vec![inner],
                 ..Shape::default()
-            }),
+            })),
         ]);
     }
     let (_, lines) = lines(&document(vec![inner]));
@@ -119,6 +119,7 @@ fn wide_tab_leaders_stay_bounded_by_the_line() {
         .flat_map(|page| &page.items)
         .map(|item| match item {
             Item::Glyphs(run) => run.glyphs.len(),
+            Item::FillRect { .. } => 4,
             Item::Fill { path, .. } | Item::Stroke { path, .. } => path.len(),
             _ => 0,
         })
@@ -167,7 +168,10 @@ fn split_table_captions_follow_the_first_or_last_fragment_once() {
             table.pos.treat_as_char = inline;
             table.height = 10_000.0;
             table.caption = Some(table_caption(side));
-            let mut doc = document(vec![paragraph(vec![RunItem::Table(table)]), text("after")]);
+            let mut doc = document(vec![
+                paragraph(vec![RunItem::Table(Box::new(table))]),
+                text("after"),
+            ]);
             doc.sections[0].page.height = 7_250.0;
             let layout = crate::render_with_text(&doc, &mut fonts());
             assert_eq!(
@@ -201,7 +205,7 @@ fn a_bottom_caption_reserves_space_only_on_the_final_fragment() {
     let mut table = repeating_table(6, 0);
     table.height = 12_000.0;
     table.caption = Some(table_caption("BOTTOM"));
-    let mut doc = document(vec![paragraph(vec![RunItem::Table(table)])]);
+    let mut doc = document(vec![paragraph(vec![RunItem::Table(Box::new(table))])]);
     doc.sections[0].page.height = 6_000.0;
     let pages = crate::render(&doc, &mut fonts());
     assert_eq!(pages.len(), 3);
@@ -215,7 +219,7 @@ fn the_last_line_of_a_split_cell_stays_with_the_bottom_caption() {
     let paragraphs = (0..8).map(|i| text(&format!("line{i}"))).collect();
     let mut table = table(1, 1, vec![cell(0, 0, paragraphs)]);
     table.caption = Some(table_caption("BOTTOM"));
-    let mut doc = document(vec![paragraph(vec![RunItem::Table(table)])]);
+    let mut doc = document(vec![paragraph(vec![RunItem::Table(Box::new(table))])]);
     doc.sections[0].page.height = 6_000.0;
     let pages = crate::render(&doc, &mut fonts());
     let last = pages.last().unwrap();
@@ -227,7 +231,7 @@ fn the_last_line_of_a_split_cell_stays_with_the_bottom_caption() {
 #[test]
 fn a_short_paragraph_uses_the_space_after_the_last_table_fragment() {
     let mut doc = document(vec![
-        paragraph(vec![RunItem::Table(repeating_table(4, 0))]),
+        paragraph(vec![RunItem::Table(Box::new(repeating_table(4, 0)))]),
         text("after"),
     ]);
     doc.sections[0].page.height = 6_000.0;
@@ -239,17 +243,17 @@ fn a_short_paragraph_uses_the_space_after_the_last_table_fragment() {
 #[test]
 fn restarted_footnotes_keep_distinct_origins_and_repeated_headers_do_not_duplicate_them() {
     let note = |label| {
-        RunItem::Note(Note {
+        RunItem::Note(Box::new(Note {
             paragraphs: vec![text(label)],
             ..Note::default()
-        })
+        }))
     };
     let mut table = repeating_table(5, 1);
     table.cells[0].paragraphs[0].runs[0]
         .items
         .push(note("first note"));
     let mut doc = document(vec![
-        paragraph(vec![RunItem::Table(table)]),
+        paragraph(vec![RunItem::Table(Box::new(table))]),
         paragraph(vec![note("second note")]),
     ]);
     doc.sections[0].page.height = 6_000.0;
@@ -262,10 +266,10 @@ fn restarted_footnotes_keep_distinct_origins_and_repeated_headers_do_not_duplica
 fn forced_breaks_leave_footnote_reserve_in_the_previous_column() {
     for column in [false, true] {
         let mut doc = document(vec![
-            paragraph(vec![RunItem::Note(Note {
+            paragraph(vec![RunItem::Note(Box::new(Note {
                 paragraphs: vec![text("note")],
                 ..Note::default()
-            })]),
+            }))]),
             Paragraph {
                 page_break: !column,
                 column_break: column,
@@ -329,7 +333,7 @@ fn floating_alignment_uses_the_outer_box_and_paper_height() {
     let doc = document(Vec::new());
     let mut fonts = fonts();
     for (align, y) in [("BOTTOM", 620.0), ("CENTER", 319.5)] {
-        let item = RunItem::Picture(Picture {
+        let item = RunItem::Picture(Box::new(Picture {
             width: 10_000.0,
             height: 7_000.0,
             out_margins: Margins {
@@ -348,7 +352,7 @@ fn floating_alignment_uses_the_outer_box_and_paper_height() {
                 ..hwp_model::Pos::default()
             },
             ..Picture::default()
-        });
+        }));
         let rect = Renderer::new(&doc, &mut fonts).floating_rect(
             &item,
             &doc.sections[0],
@@ -364,9 +368,9 @@ fn floating_alignment_uses_the_outer_box_and_paper_height() {
 
 #[test]
 fn a_header_block_taller_than_the_page_is_paginated_once() {
-    let (pages, lines) = lines(&document(vec![paragraph(vec![RunItem::Table(
+    let (pages, lines) = lines(&document(vec![paragraph(vec![RunItem::Table(Box::new(
         repeating_table(100, 100),
-    )])]));
+    ))])]));
     assert_eq!(pages, 3);
     for row in 0..100 {
         assert_eq!(count(&lines, &format!("r{row}.")), 1, "{row}");
@@ -375,9 +379,9 @@ fn a_header_block_taller_than_the_page_is_paginated_once() {
 
 #[test]
 fn a_header_row_that_fits_repeats_on_every_page() {
-    let (pages, lines) = lines(&document(vec![paragraph(vec![RunItem::Table(
+    let (pages, lines) = lines(&document(vec![paragraph(vec![RunItem::Table(Box::new(
         repeating_table(100, 1),
-    )])]));
+    ))])]));
     assert_eq!(pages, 3);
     assert_eq!(count(&lines, "r0."), pages);
     assert_eq!(count(&lines, "r99."), 1);
@@ -409,10 +413,10 @@ fn a_fifty_thousand_row_bordered_table_finishes() {
         width: 0.12,
         color: 0,
     };
-    let mut doc = document(vec![paragraph(vec![RunItem::Table(Table {
+    let mut doc = document(vec![paragraph(vec![RunItem::Table(Box::new(Table {
         repeat_header: true,
         ..table(50_000, 2, cells)
-    })])]);
+    }))])]);
     doc.border_fills = vec![BorderFill {
         id: 1,
         left: line.clone(),
@@ -430,13 +434,13 @@ fn pushing_below_a_float_ends_when_rounding_leaves_an_overlap() {
     let mut fonts = fonts();
     let mut renderer = Renderer::new(&doc, &mut fonts);
     renderer.floats.push(Rect::new(0.0, 0.0, 100.0, 1000.1));
-    let item = RunItem::Picture(Picture {
+    let item = RunItem::Picture(Box::new(Picture {
         out_margins: Margins {
             top: 3e8,
             ..Margins::default()
         },
         ..Picture::default()
-    });
+    }));
     let rect = renderer.below_floats(&item, Rect::new(0.0, 0.0, 10.0, 10.0), f32::MAX);
     assert!(rect.is_some());
 }
@@ -444,11 +448,11 @@ fn pushing_below_a_float_ends_when_rounding_leaves_an_overlap() {
 #[test]
 fn a_reflowed_cell_taller_than_the_page_keeps_all_its_text() {
     let paragraphs = (0..200).map(|line| text(&format!("p{line}."))).collect();
-    let doc = document(vec![paragraph(vec![RunItem::Table(table(
+    let doc = document(vec![paragraph(vec![RunItem::Table(Box::new(table(
         1,
         1,
         vec![cell(0, 0, paragraphs)],
-    ))])]);
+    )))])]);
     let layout = crate::render_with_text(&doc, &mut fonts());
     assert!(layout.pages.len() > 1);
     let lines: Vec<String> = layout.text.into_iter().flatten().collect();
@@ -465,11 +469,11 @@ fn a_reflowed_cell_taller_than_the_page_keeps_all_its_text() {
 }
 
 fn endnote(value: &str) -> RunItem {
-    RunItem::Note(Note {
+    RunItem::Note(Box::new(Note {
         endnote: true,
         paragraphs: vec![text(value)],
         ..Note::default()
-    })
+    }))
 }
 
 #[test]
@@ -480,7 +484,7 @@ fn endnote_text_is_drawn_once_after_the_body() {
         .push(endnote("from header"));
     let (_, lines) = lines(&document(vec![
         paragraph(vec![endnote("endtext")]),
-        paragraph(vec![RunItem::Table(header)]),
+        paragraph(vec![RunItem::Table(Box::new(header))]),
         text("last body"),
     ]));
     assert_eq!(count(&lines, "endtext"), 1);
@@ -491,7 +495,7 @@ fn endnote_text_is_drawn_once_after_the_body() {
 
 #[test]
 fn a_two_paragraph_caption_is_measured_as_drawn() {
-    let item = RunItem::Picture(Picture {
+    let item = RunItem::Picture(Box::new(Picture {
         width: 20_000.0,
         height: 1_000.0,
         caption: Some(Caption {
@@ -501,7 +505,7 @@ fn a_two_paragraph_caption_is_measured_as_drawn() {
             ..Caption::default()
         }),
         ..Picture::default()
-    });
+    }));
     let mut doc = document(Vec::new());
     doc.para_prs = vec![ParaPr {
         prev: 1_000.0,
@@ -616,6 +620,9 @@ mod page_border {
     }
 
     fn fill_bounds(item: &Item) -> (f32, f32, f32, f32) {
+        if let Item::FillRect { rect, .. } = item {
+            return (rect.x, rect.y, rect.right(), rect.bottom());
+        }
         let Item::Fill { path, .. } = item else {
             panic!("expected a solid fill")
         };
@@ -721,9 +728,10 @@ mod page_border {
             let pages = crate::render(&doc, &mut fonts());
             assert_eq!(pages.len(), 2);
             for (page, color) in pages.iter().zip(expected) {
-                assert!(
-                    matches!(page.items.first(), Some(Item::Fill {color: c, ..}) if *c == color)
-                );
+                assert!(matches!(
+                    page.items.first(),
+                    Some(Item::Fill { color: c, .. } | Item::FillRect { color: c, .. }) if *c == color
+                ));
             }
             doc.sections[0].page_border_fills.pop();
         }
@@ -794,7 +802,7 @@ mod page_border {
             paragraphs: vec![text("M")],
         });
         doc.sections[0].paragraphs = vec![paragraph(vec![
-            RunItem::Shape(Shape {
+            RunItem::Shape(Box::new(Shape {
                 width: 1_000.0,
                 height: 1_000.0,
                 fill_color: Some(42),
@@ -805,17 +813,20 @@ mod page_border {
                     ..Pos::default()
                 },
                 ..Shape::default()
-            }),
+            })),
             RunItem::Text("B".into()),
         ])];
         let pages = crate::render(&doc, &mut fonts());
         let items = &pages[0].items;
         assert!(
-            matches!(items[0], Item::LinearFill { rect, .. } if rect == Rect::new(5.0, 7.0, 589.0, 685.0))
+            matches!(&items[0], Item::LinearFill(f) if f.rect == Rect::new(5.0, 7.0, 589.0, 685.0))
         );
         assert!(matches!(items[1], Item::Stroke { .. }));
         assert!(matches!(&items[2], Item::Glyphs(run) if run.text == "M"));
-        assert!(matches!(items[3], Item::Fill { color: 42, .. }));
+        assert!(matches!(
+            items[3],
+            Item::FillRect { color: 42, .. } | Item::Fill { color: 42, .. }
+        ));
         assert!(matches!(&items[4], Item::Glyphs(run) if run.text == "B"));
     }
 }
@@ -842,7 +853,7 @@ fn non_split_table_taller_than_page_splits_at_row_boundary() {
             .collect(),
     );
     t.height = 6_000.0;
-    let mut doc = document(vec![paragraph(vec![RunItem::Table(t)])]);
+    let mut doc = document(vec![paragraph(vec![RunItem::Table(Box::new(t))])]);
     doc.sections[0].page.height = 10_000.0;
     let (pages, all) = lines(&doc);
     assert!(pages >= 2);
@@ -864,7 +875,10 @@ fn splittable_table_after_heading_starts_on_first_page() {
             .collect(),
     );
     t.height = 12_000.0;
-    let mut doc = document(vec![text("Heading"), paragraph(vec![RunItem::Table(t)])]);
+    let mut doc = document(vec![
+        text("Heading"),
+        paragraph(vec![RunItem::Table(Box::new(t))]),
+    ]);
     doc.sections[0].page.height = 11_000.0;
     let layout = crate::render_with_text(&doc, &mut fonts());
     assert!(layout.pages.len() >= 2);
@@ -901,7 +915,7 @@ fn multiline_para_float_anchors_to_continuation_line_y() {
     let mut p = paragraph(vec![
         RunItem::Text("first line ".into()),
         RunItem::Text("second line".into()),
-        RunItem::Shape(Shape {
+        RunItem::Shape(Box::new(Shape {
             width: 1_000.0,
             height: 1_000.0,
             fill_color: Some(0x112233),
@@ -914,7 +928,7 @@ fn multiline_para_float_anchors_to_continuation_line_y() {
                 ..hwp_model::Pos::default()
             },
             ..Shape::default()
-        }),
+        })),
     ]);
     p.line_segs = vec![
         LineSeg {
@@ -951,6 +965,11 @@ fn multiline_para_float_anchors_to_continuation_line_y() {
                 path,
                 ..
             } => Some(path_bbox(path)),
+            Item::FillRect {
+                color: 0x112233,
+                rect,
+                ..
+            } => Some((rect.x, rect.y, rect.right(), rect.bottom())),
             _ => None,
         })
         .expect("floating shape");
@@ -960,7 +979,7 @@ fn multiline_para_float_anchors_to_continuation_line_y() {
 #[test]
 fn square_float_wraps_multiple_following_lines() {
     let mut doc = document(vec![paragraph(vec![
-        RunItem::Shape(Shape {
+        RunItem::Shape(Box::new(Shape {
             width: 10_000.0,
             height: 4_000.0,
             fill_color: Some(0x445566),
@@ -973,7 +992,7 @@ fn square_float_wraps_multiple_following_lines() {
                 ..hwp_model::Pos::default()
             },
             ..Shape::default()
-        }),
+        })),
         RunItem::Text("word ".repeat(35)),
     ])]);
     doc.sections[0].page.width = 24_000.0;
@@ -1033,6 +1052,7 @@ fn underlined_centered_tabs_stay_inside_page_margins_and_consecutive_tabs_wrap()
         .filter_map(|item| match item {
             Item::Glyphs(run) => Some(run.origin.0),
             Item::Fill { path, .. } => Some(path_bbox(path).2),
+            Item::FillRect { rect, .. } => Some(rect.right()),
             _ => None,
         })
         .fold(0.0f32, f32::max);
@@ -1042,6 +1062,7 @@ fn underlined_centered_tabs_stay_inside_page_margins_and_consecutive_tabs_wrap()
         .iter()
         .filter_map(|item| match item {
             Item::Fill { path, .. } => Some(path_bbox(path).1.round() as i32),
+            Item::FillRect { rect, .. } => Some(rect.y.round() as i32),
             _ => None,
         })
         .collect();
@@ -1052,7 +1073,7 @@ fn underlined_centered_tabs_stay_inside_page_margins_and_consecutive_tabs_wrap()
 fn reflowed_at_least_cell_reserves_full_line_spacing() {
     let mut t = table(1, 1, vec![cell(0, 0, vec![text("one"), text("two")])]);
     t.cells[0].border_fill_id = 1;
-    let mut doc = document(vec![paragraph(vec![RunItem::Table(t)])]);
+    let mut doc = document(vec![paragraph(vec![RunItem::Table(Box::new(t))])]);
     doc.para_prs.push(ParaPr {
         id: 0,
         line_spacing_type: "AT_LEAST".into(),
@@ -1074,6 +1095,11 @@ fn reflowed_at_least_cell_reserves_full_line_spacing() {
                 path,
                 ..
             } => Some(path_bbox(path)),
+            Item::FillRect {
+                color: 0xEEEEEE,
+                rect,
+                ..
+            } => Some((rect.x, rect.y, rect.right(), rect.bottom())),
             _ => None,
         })
         .expect("cell fill");
@@ -1083,7 +1109,7 @@ fn reflowed_at_least_cell_reserves_full_line_spacing() {
 #[test]
 fn non_displacing_para_float_anchors_to_displaced_line_top() {
     let mut p = paragraph(vec![
-        RunItem::Shape(Shape {
+        RunItem::Shape(Box::new(Shape {
             width: 10_000.0,
             height: 5_115.0,
             fill_color: Some(0x111111),
@@ -1096,8 +1122,8 @@ fn non_displacing_para_float_anchors_to_displaced_line_top() {
                 ..hwp_model::Pos::default()
             },
             ..Shape::default()
-        }),
-        RunItem::Shape(Shape {
+        })),
+        RunItem::Shape(Box::new(Shape {
             width: 4_000.0,
             height: 1_600.0,
             fill_color: Some(0x223344),
@@ -1112,7 +1138,7 @@ fn non_displacing_para_float_anchors_to_displaced_line_top() {
                 ..hwp_model::Pos::default()
             },
             ..Shape::default()
-        }),
+        })),
     ]);
     p.line_segs = vec![LineSeg {
         textpos: 0,
@@ -1136,6 +1162,11 @@ fn non_displacing_para_float_anchors_to_displaced_line_top() {
                 path,
                 ..
             } => Some(path_bbox(path)),
+            Item::FillRect {
+                color: 0x223344,
+                rect,
+                ..
+            } => Some((rect.x, rect.y, rect.right(), rect.bottom())),
             _ => None,
         })
         .expect("overlay shape");
@@ -1146,7 +1177,7 @@ fn non_displacing_para_float_anchors_to_displaced_line_top() {
 fn reflowed_at_least_cell_includes_para_after() {
     let mut t = table(1, 1, vec![cell(0, 0, vec![text("line1")])]);
     t.cells[0].border_fill_id = 1;
-    let mut doc = document(vec![paragraph(vec![RunItem::Table(t)])]);
+    let mut doc = document(vec![paragraph(vec![RunItem::Table(Box::new(t))])]);
     doc.para_prs.push(ParaPr {
         id: 0,
         line_spacing_type: "AT_LEAST".into(),
@@ -1169,6 +1200,11 @@ fn reflowed_at_least_cell_includes_para_after() {
                 path,
                 ..
             } => Some(path_bbox(path)),
+            Item::FillRect {
+                color: 0xDDDDDD,
+                rect,
+                ..
+            } => Some((rect.x, rect.y, rect.right(), rect.bottom())),
             _ => None,
         })
         .expect("cell fill");

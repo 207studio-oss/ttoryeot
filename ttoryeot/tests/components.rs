@@ -84,7 +84,7 @@ fn named<'a>(page: &'a PageComponents, kind: Kind, text: &str) -> &'a Component 
 }
 
 fn floating_rect(text_wrap: &str) -> RunItem {
-    RunItem::Shape(Shape {
+    RunItem::Shape(Box::new(Shape {
         kind: "rect".to_string(),
         width: 6000.0,
         height: 3000.0,
@@ -100,7 +100,7 @@ fn floating_rect(text_wrap: &str) -> RunItem {
             ..Pos::default()
         },
         ..Shape::default()
-    })
+    }))
 }
 
 #[test]
@@ -277,14 +277,14 @@ fn empty_table_cell_is_unseen_and_the_filled_cell_is_not() {
         paragraphs: vec![paragraph],
         ..Cell::default()
     };
-    let table = RunItem::Table(Table {
+    let table = RunItem::Table(Box::new(Table {
         rows: 1,
         cols: 2,
         width: 20000.0,
         height: 2000.0,
         cells: vec![cell(0, text("FULL")), cell(1, paragraph(Vec::new()))],
         ..Table::default()
-    });
+    }));
     let parts = components(&document(vec![paragraph(vec![table])]));
     let page = &parts[0];
     let cells = find(page, Kind::Cell);
@@ -307,7 +307,7 @@ fn empty_table_cell_is_unseen_and_the_filled_cell_is_not() {
 
 #[test]
 fn equation_is_named_with_its_script() {
-    let equation = RunItem::Shape(Shape {
+    let equation = RunItem::Shape(Box::new(Shape {
         width: 6000.0,
         height: 2000.0,
         equation: Some(Equation {
@@ -316,7 +316,7 @@ fn equation_is_named_with_its_script() {
             ..Equation::default()
         }),
         ..Shape::default()
-    });
+    }));
     let parts = components(&document(vec![paragraph(vec![equation])]));
     let page = &parts[0];
     let found = find(page, Kind::Equation);
@@ -331,11 +331,11 @@ fn equation_is_named_with_its_script() {
 
 #[test]
 fn picture_without_image_data_has_no_ink() {
-    let picture = RunItem::Picture(Picture {
+    let picture = RunItem::Picture(Box::new(Picture {
         width: 8000.0,
         height: 4000.0,
         ..Picture::default()
-    });
+    }));
     let parts = components(&document(vec![paragraph(vec![picture])]));
     let page = &parts[0];
     let found = find(page, Kind::Picture);
@@ -356,7 +356,7 @@ fn picture_without_image_data_has_no_ink() {
 #[test]
 fn three_tall_pictures_in_one_paragraph_get_their_own_pages() {
     let picture = |height| {
-        RunItem::Picture(Picture {
+        RunItem::Picture(Box::new(Picture {
             width: 42520.0,
             height,
             pos: Pos {
@@ -367,7 +367,7 @@ fn three_tall_pictures_in_one_paragraph_get_their_own_pages() {
                 ..Pos::default()
             },
             ..Picture::default()
-        })
+        }))
     };
     let doc = document(vec![paragraph(vec![
         picture(34122.0),
@@ -427,7 +427,7 @@ fn hit_testing_prefers_the_object_in_front_of_one_behind_the_text() {
 
 #[test]
 fn shape_far_off_the_page_is_hidden() {
-    let off = RunItem::Shape(Shape {
+    let off = RunItem::Shape(Box::new(Shape {
         width: 6000.0,
         height: 3000.0,
         fill_color: Some(0x0000_00FF),
@@ -441,7 +441,7 @@ fn shape_far_off_the_page_is_hidden() {
             ..Pos::default()
         },
         ..Shape::default()
-    });
+    }));
     let parts = components(&document(vec![paragraph(vec![off])]));
     let shape = find(&parts[0], Kind::Shape)[0];
     assert!(shape.hidden && shape.unseen());
@@ -456,7 +456,7 @@ fn footnote_is_a_component_with_its_paragraph() {
     };
     let parts = components(&document(vec![paragraph(vec![
         RunItem::Text("BODY".into()),
-        RunItem::Note(note),
+        RunItem::Note(Box::new(note)),
     ])]));
     let page = &parts[0];
     let child = named(page, Kind::Paragraph, "NOTE");

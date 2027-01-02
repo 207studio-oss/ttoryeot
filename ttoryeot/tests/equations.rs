@@ -4,7 +4,7 @@ use ttoryeot::fonts::FontBook;
 use ttoryeot::scene::{Item, PathOp};
 
 fn equation(script: &str) -> RunItem {
-    RunItem::Shape(Shape {
+    RunItem::Shape(Box::new(Shape {
         kind: "equation".to_string(),
         width: 6000.0,
         height: 1600.0,
@@ -16,7 +16,7 @@ fn equation(script: &str) -> RunItem {
             font: String::new(),
         }),
         ..Shape::default()
-    })
+    }))
 }
 
 fn first_page(item: RunItem) -> Vec<Item> {
@@ -61,7 +61,7 @@ fn drawn_text(items: &[Item]) -> String {
 fn filled(items: &[Item]) -> usize {
     items
         .iter()
-        .filter(|item| matches!(item, Item::Fill { .. }))
+        .filter(|item| matches!(item, Item::Fill { .. } | Item::FillRect { .. }))
         .count()
 }
 
@@ -116,6 +116,7 @@ fn fraction_gets_a_bar() {
         .iter()
         .find_map(|item| match item {
             Item::Fill { path, .. } => Some(bounds(path)),
+            Item::FillRect { rect, .. } => Some((rect.x, rect.y, rect.right(), rect.bottom())),
             _ => None,
         })
         .expect("a bar");

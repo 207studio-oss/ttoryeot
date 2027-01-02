@@ -285,7 +285,7 @@ where
                     picture.width = size[0];
                     picture.height = size[1];
                     children.push(ShapeChild {
-                        item: Box::new(RunItem::Picture(picture)),
+                        item: Box::new(RunItem::Picture(Box::new(picture))),
                         frame,
                         transform: Some(matrix.to_model()),
                     });
@@ -294,7 +294,7 @@ where
                 picture.width = frame[1][0];
                 picture.height = frame[1][1];
                 children.push(ShapeChild {
-                    item: Box::new(RunItem::Picture(picture)),
+                    item: Box::new(RunItem::Picture(Box::new(picture))),
                     frame,
                     transform: None,
                 });
@@ -310,7 +310,7 @@ where
                     shape.width = size[0];
                     shape.height = size[1];
                     children.push(ShapeChild {
-                        item: Box::new(RunItem::Shape(shape)),
+                        item: Box::new(RunItem::Shape(Box::new(shape))),
                         frame,
                         transform: Some(matrix.to_model()),
                     });
@@ -319,7 +319,7 @@ where
                 shape.width = frame[1][0];
                 shape.height = frame[1][1];
                 children.push(ShapeChild {
-                    item: Box::new(RunItem::Shape(shape)),
+                    item: Box::new(RunItem::Shape(Box::new(shape))),
                     frame,
                     transform: None,
                 });
@@ -337,7 +337,7 @@ where
                     shape.localize_path(frame[0]);
                 }
                 children.push(ShapeChild {
-                    item: Box::new(RunItem::Shape(shape)),
+                    item: Box::new(RunItem::Shape(Box::new(shape))),
                     frame,
                     transform: None,
                 });

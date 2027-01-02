@@ -5,13 +5,13 @@ mod format;
 use cfb::CompoundFile;
 use encoding_rs::WINDOWS_1252;
 use format::{
-    extract_picf_image, fc_for_cp, lookup_chpx, lookup_papx, parse_formatting, CharFmt,
-    DocFormatting, ParaFmt, Piece,
+    extract_picf_image, fc_for_cp, lookup_chpx, lookup_papx, parse_formatting, CharFmt, DocBorder,
+    DocFormatting, ParaFmt, Piece, TableBorders,
 };
 use hwp_model::info::{non_empty, DocumentInfo, Metadata};
 use hwp_model::model::{
-    Blob, BlobKind, Border, BorderFill, Cell, CharPr, Document, FontFace, Margins, ParaPr,
-    Paragraph, Picture, Pos, Run, RunItem, Section, Table,
+    Blob, BlobKind, Border, BorderFill, Cell, CharPr, Document, FontFace, Margins, Note, Page,
+    ParaPr, Paragraph, Picture, Pos, Run, RunItem, Section, Table,
 };
 use hwp_model::report::Fatal;
 use hwp_model::{ParseOptions, Parsed};
@@ -442,79 +442,67 @@ fn build_document(raw_text: &str) -> Document {
         store_blips: Vec::new(),
         header_range: None,
         footer_range: None,
+        footnotes: BTreeMap::new(),
     };
     build_document_formatted(raw_text, raw_text.chars().count(), &[], &empty, None)
 }
 
-fn build_document_formatted(
-    full_text: &str,
-    body_end: usize,
-    pieces: &[Piece],
-    fmt: &DocFormatting,
-    data_stream: Option<&[u8]>,
-) -> Document {
-    const LANGS: [&str; 7] = [
+type DocBorderKey = (DocBorder, DocBorder, DocBorder, DocBorder, Option<u32>);
+
+struct DocTableRow {
+    cells: Vec<Vec<Paragraph>>,
+    col_widths_twips: Vec<i32>,
+    table_left_twips: i32,
+    row_height_twips: i32,
+    table_borders: Option<TableBorders>,
+    cell_borders: Vec<[Option<DocBorder>; 4]>,
+    cell_shadings: Vec<Option<u32>>,
+}
+
+struct DocBuilder<'a> {
+    doc: Document,
+    font_count: i32,
+    char_map: BTreeMap<CharFmt, i32>,
+    para_map: BTreeMap<ParaFmt, i32>,
+    border_map: BTreeMap<DocBorderKey, i32>,
+    chars: Vec<char>,
+    pieces: &'a [Piece],
+    fmt: &'a DocFormatting,
+    data_stream: Option<&'a [u8]>,
+    page: Page,
+    body_w: f64,
+    shape_idx: usize,
+    note_seq: i32,
+}
+
+impl<'a> DocBuilder<'a> {
+    const LANGS: [&'static str; 7] = [
         "hangul", "latin", "hanja", "japanese", "other", "symbol", "user",
     ];
-    let mut document = Document::default();
-    let mut faces: Vec<FontFace> = if fmt.fonts.is_empty() {
-        vec![FontFace::new("Times New Roman")]
-    } else {
-        fmt.fonts
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                let mut f = FontFace::new(name.clone());
-                f.id = i as i32;
-                f
-            })
-            .collect()
-    };
-    if faces.is_empty() {
-        faces.push(FontFace::new("Times New Roman"));
-    }
-    let font_count = faces.len() as i32;
-    for lang in LANGS {
-        document.font_faces.insert(lang.to_string(), faces.clone());
-    }
-    let solid = Border {
-        border_type: "SOLID".to_string(),
-        width: 0.12,
-        color: 0,
-    };
-    document.border_fills.push(BorderFill {
-        id: 1,
-        left: solid.clone(),
-        right: solid.clone(),
-        top: solid.clone(),
-        bottom: solid,
-        ..BorderFill::default()
-    });
 
-    let mut char_map: BTreeMap<CharFmt, i32> = BTreeMap::new();
-    let mut intern_char = |doc: &mut Document, cf: &CharFmt| -> i32 {
+    fn intern_char(&mut self, cf: &CharFmt) -> i32 {
         let mut key = cf.clone();
         key.f_spec = false;
         key.pic_location = None;
         if key.hps <= 0 {
             key.hps = 24;
         }
-        if key.ftc < 0 || key.ftc >= font_count {
+        if key.ftc < 0 || key.ftc >= self.font_count {
             key.ftc = 0;
         }
-        if let Some(&id) = char_map.get(&key) {
+        if let Some(&id) = self.char_map.get(&key) {
             return id;
         }
-        let id = doc.char_prs.len() as i32;
+        let id = self.doc.char_prs.len() as i32;
         let mut font_ref = BTreeMap::new();
-        for lang in LANGS {
+        for lang in Self::LANGS {
             font_ref.insert(lang.to_string(), key.ftc);
         }
         let mut spacing = BTreeMap::new();
         if key.spacing_twips != 0 {
             let pct =
                 (f64::from(key.spacing_twips) * 100.0 / f64::from(key.hps * 10)).clamp(-50.0, 50.0);
-            for lang in LANGS {
+            for lang in Self::LANGS {
                 spacing.insert(lang.to_string(), pct);
             }
         }
@@ -524,7 +512,7 @@ fn build_document_formatted(
             key.color
         };
         let underline = key.underline || key.revised_ins;
-        doc.char_prs.push(CharPr {
+        self.doc.char_prs.push(CharPr {
             id,
             height: f64::from(key.hps.clamp(6, 400)) * 50.0,
             text_color: color,
@@ -545,14 +533,16 @@ fn build_document_formatted(
             sub_script: key.sub,
             ..CharPr::default()
         });
-        char_map.insert(key, id);
+        self.char_map.insert(key, id);
         id
-    };
+    }
 
-    let mut para_map: BTreeMap<ParaFmt, i32> = BTreeMap::new();
-    let mut intern_para = |doc: &mut Document, pf: &ParaFmt| -> i32 {
+    fn intern_para(&mut self, pf: &ParaFmt) -> i32 {
         let mut key = pf.clone();
         key.col_widths_twips.clear();
+        key.table_borders = None;
+        key.cell_borders.clear();
+        key.cell_shadings.clear();
         key.ilvl = 0;
         key.ilfo = 0;
         key.istd = 0;
@@ -560,10 +550,10 @@ fn build_document_formatted(
         key.is_row_end = false;
         key.row_height_twips = 0;
         key.table_left_twips = 0;
-        if let Some(&id) = para_map.get(&key) {
+        if let Some(&id) = self.para_map.get(&key) {
             return id;
         }
-        let id = doc.para_prs.len() as i32;
+        let id = self.doc.para_prs.len() as i32;
         let (spacing_type, spacing_val) = if key.line_twips < 0 {
             (
                 "FIXED".to_string(),
@@ -582,7 +572,7 @@ fn build_document_formatted(
         } else {
             ("PERCENT".to_string(), 110.0)
         };
-        doc.para_prs.push(ParaPr {
+        self.doc.para_prs.push(ParaPr {
             id,
             align: key.align.to_string(),
             margin_left: (f64::from(key.left_twips.max(0)) * TWIP_TO_HWPUNIT).min(30000.0),
@@ -595,23 +585,197 @@ fn build_document_formatted(
             page_break_before: key.page_break_before,
             ..ParaPr::default()
         });
-        para_map.insert(key, id);
+        self.para_map.insert(key, id);
         id
-    };
+    }
 
-    let base_cf = CharFmt::base();
-    let base_pf = ParaFmt::base();
-    intern_char(&mut document, &base_cf);
-    intern_para(&mut document, &base_pf);
+    fn intern_border_fill(
+        &mut self,
+        left: DocBorder,
+        right: DocBorder,
+        top: DocBorder,
+        bottom: DocBorder,
+        fill_color: Option<u32>,
+    ) -> i32 {
+        let key = (left, right, top, bottom, fill_color);
+        if let Some(&id) = self.border_map.get(&key) {
+            return id;
+        }
+        let id = (self.doc.border_fills.len() + 1) as i32;
+        self.doc.border_fills.push(BorderFill {
+            id,
+            left: to_model_border(left),
+            right: to_model_border(right),
+            top: to_model_border(top),
+            bottom: to_model_border(bottom),
+            fill_color,
+            ..BorderFill::default()
+        });
+        self.border_map.insert(key, id);
+        id
+    }
 
-    let mut page = fmt.page.clone();
-    let body_w = (page.width - page.margin_left - page.margin_right - page.gutter).max(10000.0);
-    let chars: Vec<char> = full_text.chars().collect();
-    let mut shape_idx = 0usize;
+    fn flush_table(&mut self, paragraphs: &mut Vec<Paragraph>, rows: &mut Vec<DocTableRow>) {
+        if rows.is_empty() {
+            return;
+        }
+        let taken = std::mem::take(rows);
+        let cell_max = taken.iter().map(|r| r.cells.len()).max().unwrap_or(0);
+        let max_cols = if cell_max > 0 {
+            cell_max
+        } else {
+            taken
+                .iter()
+                .map(|r| r.col_widths_twips.len())
+                .max()
+                .unwrap_or(1)
+                .max(1)
+        };
+        let table_left = taken
+            .iter()
+            .find(|r| !r.col_widths_twips.is_empty())
+            .map(|r| r.table_left_twips)
+            .unwrap_or(0);
+        let max_tbl_w = if table_left < 0 {
+            (self.body_w - f64::from(table_left) * TWIP_TO_HWPUNIT * 2.0)
+                .min(self.page.width - 1000.0)
+                .max(self.body_w)
+        } else {
+            self.body_w
+        };
+        let mut col_widths = vec![(self.body_w / max_cols as f64).max(800.0); max_cols];
+        if let Some(row) = taken.iter().find(|r| r.col_widths_twips.len() >= max_cols) {
+            let scaled: Vec<f64> = row.col_widths_twips[..max_cols]
+                .iter()
+                .map(|&w| f64::from(w) * TWIP_TO_HWPUNIT)
+                .collect();
+            let sum: f64 = scaled.iter().sum();
+            if sum > 0.0 {
+                let factor = if sum > max_tbl_w {
+                    max_tbl_w / sum
+                } else {
+                    1.0
+                };
+                for (slot, w) in col_widths.iter_mut().zip(scaled) {
+                    *slot = (w * factor).max(500.0);
+                }
+            }
+        }
+        let total_w: f64 = col_widths.iter().sum();
+        let row_cnt = taken.len();
+        let mut cells = Vec::new();
+        let mut total_h = 0.0f64;
+        for (r_idx, row) in taken.into_iter().enumerate() {
+            let rh = if row.row_height_twips > 0 {
+                (f64::from(row.row_height_twips) * TWIP_TO_HWPUNIT).clamp(600.0, 40000.0)
+            } else {
+                1500.0
+            };
+            total_h += rh;
+            for (c_idx, &width) in col_widths.iter().enumerate().take(max_cols) {
+                let paras = row.cells.get(c_idx).cloned().unwrap_or_default();
+                let cell_ovr = row.cell_borders.get(c_idx).copied().unwrap_or([None; 4]);
+                let has_ovr = cell_ovr.iter().any(Option::is_some);
+                let fill_color = row.cell_shadings.get(c_idx).copied().flatten();
+                let border_fill_id =
+                    if row.table_borders.is_none() && !has_ovr && fill_color.is_none() {
+                        1
+                    } else {
+                        let tb = row.table_borders;
+                        let fallback = if tb.is_some() || has_ovr {
+                            DocBorder::default()
+                        } else {
+                            DocBorder::solid()
+                        };
+                        let top = cell_ovr[0].unwrap_or_else(|| {
+                            tb.map_or(fallback, |b| if r_idx == 0 { b.top } else { b.inside_h })
+                        });
+                        let left = cell_ovr[1].unwrap_or_else(|| {
+                            tb.map_or(fallback, |b| if c_idx == 0 { b.left } else { b.inside_v })
+                        });
+                        let bottom = cell_ovr[2].unwrap_or_else(|| {
+                            tb.map_or(fallback, |b| {
+                                if r_idx + 1 == row_cnt {
+                                    b.bottom
+                                } else {
+                                    b.inside_h
+                                }
+                            })
+                        });
+                        let right = cell_ovr[3].unwrap_or_else(|| {
+                            tb.map_or(fallback, |b| {
+                                if c_idx + 1 == max_cols {
+                                    b.right
+                                } else {
+                                    b.inside_v
+                                }
+                            })
+                        });
+                        self.intern_border_fill(left, right, top, bottom, fill_color)
+                    };
+                cells.push(Cell {
+                    col: c_idx as i32,
+                    row: r_idx as i32,
+                    col_span: 1,
+                    row_span: 1,
+                    width,
+                    height: rh,
+                    border_fill_id,
+                    margins: Margins {
+                        left: 141.0,
+                        right: 141.0,
+                        top: 100.0,
+                        bottom: 100.0,
+                    },
+                    has_margin: true,
+                    paragraphs: paras,
+                    ..Cell::default()
+                });
+            }
+        }
+        let left_shift = if table_left < -150 {
+            f64::from(table_left) * TWIP_TO_HWPUNIT
+        } else {
+            0.0
+        };
+        let out_margins = if left_shift != 0.0 {
+            Margins {
+                left: left_shift,
+                right: -left_shift,
+                ..Margins::default()
+            }
+        } else {
+            Margins::default()
+        };
+        let table = Table {
+            rows: row_cnt as i32,
+            cols: max_cols as i32,
+            width: total_w,
+            height: total_h,
+            pos: Pos {
+                treat_as_char: true,
+                ..Pos::default()
+            },
+            out_margins,
+            border_fill_id: 1,
+            cells,
+            ..Table::default()
+        };
+        paragraphs.push(Paragraph {
+            para_pr_id: 0,
+            runs: vec![Run {
+                char_pr_id: 0,
+                items: vec![RunItem::Table(Box::new(table))],
+                supscript: false,
+            }],
+            ..Paragraph::default()
+        });
+    }
 
-    let mut build_range = |doc: &mut Document, start: usize, end: usize| -> Vec<Paragraph> {
+    fn build_range(&mut self, start: usize, end: usize, is_body: bool) -> Vec<Paragraph> {
+        let base_cf = CharFmt::base();
+        let base_pf = ParaFmt::base();
         let mut paragraphs: Vec<Paragraph> = Vec::new();
-        type DocTableRow = (Vec<Vec<Paragraph>>, Vec<i32>, i32, i32);
         let mut table_rows: Vec<DocTableRow> = Vec::new();
         let mut cur_row: Vec<Vec<Paragraph>> = Vec::new();
         let mut cur_cell_paras: Vec<Paragraph> = Vec::new();
@@ -620,15 +784,15 @@ fn build_document_formatted(
         let mut cur_char_pr = 0i32;
         let mut pending_page_break = false;
         let mut field_depth = 0usize;
-        let mut field_stack: Vec<(bool, String)> = Vec::new();
+        let mut field_stack: Vec<(bool, String, bool)> = Vec::new();
         let mut list_counters: BTreeMap<(u16, u8), i32> = BTreeMap::new();
 
         let mut next_list_label = |ilfo: u16, ilvl: u8| -> Option<String> {
             if ilfo == 0 {
                 return None;
             }
-            let lsid = *fmt.lfos.get(usize::from(ilfo - 1))?;
-            let list = fmt.lists.iter().find(|l| l.lsid == lsid)?;
+            let lsid = *self.fmt.lfos.get(usize::from(ilfo - 1))?;
+            let list = self.fmt.lists.iter().find(|l| l.lsid == lsid)?;
             let lvl = list
                 .levels
                 .get(usize::from(ilvl))
@@ -718,143 +882,21 @@ fn build_document_formatted(
             }
         };
 
-        let flush_table =
-            |paragraphs: &mut Vec<Paragraph>, rows: &mut Vec<DocTableRow>, body_w: f64| {
-                if rows.is_empty() {
-                    return;
-                }
-                let taken = std::mem::take(rows);
-                let cell_max = taken.iter().map(|(r, _, _, _)| r.len()).max().unwrap_or(0);
-                let max_cols = if cell_max > 0 {
-                    cell_max
-                } else {
-                    taken
-                        .iter()
-                        .map(|(_, w, _, _)| w.len())
-                        .max()
-                        .unwrap_or(1)
-                        .max(1)
-                };
-                let table_left = taken
-                    .iter()
-                    .find(|(_, w, _, _)| !w.is_empty())
-                    .map(|(_, _, l, _)| *l)
-                    .unwrap_or(0);
-                let max_tbl_w = if table_left < 0 {
-                    (body_w - f64::from(table_left) * TWIP_TO_HWPUNIT * 2.0)
-                        .min(page.width - 1000.0)
-                        .max(body_w)
-                } else {
-                    body_w
-                };
-                let mut col_widths = vec![(body_w / max_cols as f64).max(800.0); max_cols];
-                if let Some((_, ws, _, _)) = taken.iter().find(|(_, w, _, _)| w.len() >= max_cols) {
-                    let scaled: Vec<f64> = ws[..max_cols]
-                        .iter()
-                        .map(|&w| f64::from(w) * TWIP_TO_HWPUNIT)
-                        .collect();
-                    let sum: f64 = scaled.iter().sum();
-                    if sum > 0.0 {
-                        let factor = if sum > max_tbl_w {
-                            max_tbl_w / sum
-                        } else {
-                            1.0
-                        };
-                        for (slot, w) in col_widths.iter_mut().zip(scaled) {
-                            *slot = (w * factor).max(500.0);
-                        }
-                    }
-                }
-                let total_w: f64 = col_widths.iter().sum();
-                let row_cnt = taken.len();
-                let mut cells = Vec::new();
-                let mut total_h = 0.0f64;
-                for (r_idx, (row, _, _, rh_twips)) in taken.into_iter().enumerate() {
-                    let rh = if rh_twips > 0 {
-                        (f64::from(rh_twips) * TWIP_TO_HWPUNIT).clamp(600.0, 40000.0)
-                    } else {
-                        1500.0
-                    };
-                    total_h += rh;
-                    for (c_idx, &width) in col_widths.iter().enumerate().take(max_cols) {
-                        let paras = row.get(c_idx).cloned().unwrap_or_default();
-                        cells.push(Cell {
-                            col: c_idx as i32,
-                            row: r_idx as i32,
-                            col_span: 1,
-                            row_span: 1,
-                            width,
-                            height: rh,
-                            border_fill_id: 1,
-                            margins: Margins {
-                                left: 141.0,
-                                right: 141.0,
-                                top: 100.0,
-                                bottom: 100.0,
-                            },
-                            has_margin: true,
-                            paragraphs: paras,
-                            ..Cell::default()
-                        });
-                    }
-                }
-                let left_shift = if table_left < -150 {
-                    f64::from(table_left) * TWIP_TO_HWPUNIT
-                } else {
-                    0.0
-                };
-                let out_margins = if left_shift != 0.0 {
-                    Margins {
-                        left: left_shift,
-                        right: -left_shift,
-                        ..Margins::default()
-                    }
-                } else {
-                    Margins::default()
-                };
-                let table = Table {
-                    rows: row_cnt as i32,
-                    cols: max_cols as i32,
-                    width: total_w,
-                    height: total_h,
-                    pos: Pos {
-                        treat_as_char: true,
-                        ..Pos::default()
-                    },
-                    out_margins,
-                    border_fill_id: 1,
-                    cells,
-                    ..Table::default()
-                };
-                paragraphs.push(Paragraph {
-                    para_pr_id: 0,
-                    runs: vec![Run {
-                        char_pr_id: 0,
-                        items: vec![RunItem::Table(table)],
-                        supscript: false,
-                    }],
-                    ..Paragraph::default()
-                });
-            };
-
-        let clamped_end = end.min(chars.len());
-        for (cp, &ch) in chars
-            .iter()
-            .enumerate()
-            .take(clamped_end)
-            .skip(start.min(clamped_end))
-        {
-            let fc = fc_for_cp(pieces, cp);
+        let clamped_end = end.min(self.chars.len());
+        let clamped_start = start.min(clamped_end);
+        for cp in clamped_start..clamped_end {
+            let ch = self.chars[cp];
+            let fc = fc_for_cp(self.pieces, cp);
             let raw_cf = fc
-                .and_then(|f| lookup_chpx(&fmt.chpx, f))
+                .and_then(|f| lookup_chpx(&self.fmt.chpx, f))
                 .unwrap_or(&base_cf);
             let para_istd = fc
-                .and_then(|f| lookup_papx(&fmt.papx, f))
+                .and_then(|f| lookup_papx(&self.fmt.papx, f))
                 .map(|p| p.istd)
                 .unwrap_or(0);
             let mut merged_cf = raw_cf.clone();
             if para_istd > 0 {
-                if let Some(Some(sb)) = fmt.styles.get(usize::from(para_istd)) {
+                if let Some(Some(sb)) = self.fmt.styles.get(usize::from(para_istd)) {
                     if !merged_cf.bold_set && sb.ch.bold_set {
                         merged_cf.bold = sb.ch.bold;
                     }
@@ -872,23 +914,22 @@ fn build_document_formatted(
                     }
                 }
             }
-            if merged_cf.revised_del && !fmt.show_revisions && ch >= ' ' {
+            if merged_cf.revised_del && !self.fmt.show_revisions && ch >= ' ' {
                 continue;
             }
-            if !fmt.show_revisions {
+            if !self.fmt.show_revisions {
                 merged_cf.revised_ins = false;
             }
             let in_hyperlink = field_stack
                 .iter()
-                .any(|(res, instr)| *res && instr.to_ascii_uppercase().contains("HYPERLINK"));
+                .any(|(res, instr, _)| *res && instr.to_ascii_uppercase().contains("HYPERLINK"));
             if in_hyperlink {
                 if merged_cf.color == 0 {
                     merged_cf.color = 0x0000FF;
                 }
                 merged_cf.underline = true;
             }
-            let cf = &merged_cf;
-            let cid = intern_char(doc, cf);
+            let cid = self.intern_char(&merged_cf);
             if cid != cur_char_pr {
                 flush_str(&mut cur_runs, cur_char_pr, &mut cur_str);
                 cur_char_pr = cid;
@@ -896,30 +937,76 @@ fn build_document_formatted(
             match ch {
                 '\u{0013}' => {
                     field_depth += 1;
-                    field_stack.push((false, String::new()));
+                    field_stack.push((false, String::new(), false));
                 }
                 '\u{0014}' => {
-                    if let Some((in_res, _)) = field_stack.last_mut() {
+                    if let Some((in_res, instr, emitted)) = field_stack.last_mut() {
                         *in_res = true;
+                        if !*emitted {
+                            if let Some(kind) = doc_field_auto_num(instr) {
+                                flush_str(&mut cur_runs, cur_char_pr, &mut cur_str);
+                                push_item(
+                                    &mut cur_runs,
+                                    cur_char_pr,
+                                    RunItem::AutoNum(kind.to_string()),
+                                );
+                                *emitted = true;
+                            }
+                        }
                     }
                 }
                 '\u{0015}' => {
                     field_depth = field_depth.saturating_sub(1);
-                    field_stack.pop();
+                    if let Some((_, instr, emitted)) = field_stack.pop() {
+                        if !emitted {
+                            if let Some(kind) = doc_field_auto_num(&instr) {
+                                flush_str(&mut cur_runs, cur_char_pr, &mut cur_str);
+                                push_item(
+                                    &mut cur_runs,
+                                    cur_char_pr,
+                                    RunItem::AutoNum(kind.to_string()),
+                                );
+                            }
+                        }
+                    }
                 }
-                c if field_depth > 0 && !field_stack.last().map(|(r, _)| *r).unwrap_or(false) => {
-                    if let Some((_, instr)) = field_stack.last_mut() {
-                        if instr.len() < 256 && c >= ' ' {
+                c if field_depth > 0
+                    && field_stack
+                        .last()
+                        .is_some_and(|(in_res, _, emitted)| !*in_res || *emitted) =>
+                {
+                    if let Some((in_res, instr, _)) = field_stack.last_mut() {
+                        if !*in_res && instr.len() < 256 && c >= ' ' {
                             instr.push(c);
                         }
                     }
                 }
+                '\u{0002}' if is_body => {
+                    if let Some(&(f_start, f_end)) = self.fmt.footnotes.get(&cp) {
+                        flush_str(&mut cur_runs, cur_char_pr, &mut cur_str);
+                        let note_paras = self.build_range(f_start, f_end, false);
+                        if !note_paras.is_empty() {
+                            self.note_seq += 1;
+                            push_item(
+                                &mut cur_runs,
+                                cur_char_pr,
+                                RunItem::Note(Box::new(Note {
+                                    endnote: false,
+                                    number: self.note_seq,
+                                    seq: self.note_seq,
+                                    paragraphs: note_paras,
+                                    ..Note::default()
+                                })),
+                            );
+                        }
+                    }
+                }
                 '\u{0001}' => {
-                    if let (Some(ds), Some(loc)) = (data_stream, cf.pic_location) {
+                    if let (Some(ds), Some(loc)) = (self.data_stream, merged_cf.pic_location) {
                         if let Some((img_bytes, w, h)) = extract_picf_image(ds, loc) {
                             flush_str(&mut cur_runs, cur_char_pr, &mut cur_str);
-                            let id = format!("doc_img_{}", doc.bins.len() + 1);
-                            doc.bins.push(Blob {
+                            let id = format!("doc_img_{}", self.doc.bins.len() + 1);
+                            self.doc.bins.push(Blob {
                                 id: id.clone(),
                                 kind: BlobKind::Picture,
                                 data: Arc::new(img_bytes),
@@ -927,7 +1014,7 @@ fn build_document_formatted(
                             push_item(
                                 &mut cur_runs,
                                 cur_char_pr,
-                                RunItem::Picture(Picture {
+                                RunItem::Picture(Box::new(Picture {
                                     width: w,
                                     height: h,
                                     pos: Pos {
@@ -936,20 +1023,21 @@ fn build_document_formatted(
                                     },
                                     binary_id: id,
                                     ..Picture::default()
-                                }),
+                                })),
                             );
                         }
                     }
                 }
                 '\u{0008}' => {
-                    if !fmt.store_blips.is_empty() {
-                        let blip_idx = shape_idx % fmt.store_blips.len();
-                        let spa = fmt
+                    if !self.fmt.store_blips.is_empty() {
+                        let blip_idx = self.shape_idx % self.fmt.store_blips.len();
+                        let spa = self
+                            .fmt
                             .shapes
                             .iter()
                             .find(|s| s.cp == cp)
-                            .or_else(|| fmt.shapes.get(shape_idx));
-                        shape_idx += 1;
+                            .or_else(|| self.fmt.shapes.get(self.shape_idx));
+                        self.shape_idx += 1;
                         let w = spa
                             .map(|s| {
                                 (f64::from(s.width_twips) * TWIP_TO_HWPUNIT).clamp(500.0, 50000.0)
@@ -961,16 +1049,16 @@ fn build_document_formatted(
                             })
                             .unwrap_or(14000.0);
                         flush_str(&mut cur_runs, cur_char_pr, &mut cur_str);
-                        let id = format!("doc_shp_{}", doc.bins.len() + 1);
-                        doc.bins.push(Blob {
+                        let id = format!("doc_shp_{}", self.doc.bins.len() + 1);
+                        self.doc.bins.push(Blob {
                             id: id.clone(),
                             kind: BlobKind::Picture,
-                            data: Arc::new(fmt.store_blips[blip_idx].clone()),
+                            data: Arc::new(self.fmt.store_blips[blip_idx].clone()),
                         });
                         push_item(
                             &mut cur_runs,
                             cur_char_pr,
-                            RunItem::Picture(Picture {
+                            RunItem::Picture(Box::new(Picture {
                                 width: w,
                                 height: h,
                                 pos: Pos {
@@ -979,16 +1067,16 @@ fn build_document_formatted(
                                 },
                                 binary_id: id,
                                 ..Picture::default()
-                            }),
+                            })),
                         );
                     }
                 }
                 '\u{0007}' => {
                     flush_str(&mut cur_runs, cur_char_pr, &mut cur_str);
                     let pf = fc
-                        .and_then(|f| lookup_papx(&fmt.papx, f))
+                        .and_then(|f| lookup_papx(&self.fmt.papx, f))
                         .unwrap_or(&base_pf);
-                    let pid = intern_para(doc, pf);
+                    let pid = self.intern_para(pf);
                     let is_row_mark = pf.is_row_end
                         || !pf.col_widths_twips.is_empty()
                         || (!pf.in_table && cur_runs.is_empty() && cur_cell_paras.is_empty());
@@ -1002,29 +1090,43 @@ fn build_document_formatted(
                             cur_row.push(std::mem::take(&mut cur_cell_paras));
                         }
                         if !cur_row.is_empty() {
-                            table_rows.push((
-                                std::mem::take(&mut cur_row),
-                                pf.col_widths_twips.clone(),
-                                pf.table_left_twips,
-                                pf.row_height_twips,
-                            ));
+                            table_rows.push(DocTableRow {
+                                cells: std::mem::take(&mut cur_row),
+                                col_widths_twips: pf.col_widths_twips.clone(),
+                                table_left_twips: pf.table_left_twips,
+                                row_height_twips: pf.row_height_twips,
+                                table_borders: pf.table_borders,
+                                cell_borders: pf.cell_borders.clone(),
+                                cell_shadings: pf.cell_shadings.clone(),
+                            });
                         } else if !pf.col_widths_twips.is_empty() {
-                            if let Some((_, last_w, last_l, last_h)) = table_rows.last_mut() {
-                                if last_w.is_empty() {
-                                    *last_w = pf.col_widths_twips.clone();
-                                    *last_l = pf.table_left_twips;
-                                    if *last_h == 0 {
-                                        *last_h = pf.row_height_twips;
+                            if let Some(last) = table_rows.last_mut() {
+                                if last.col_widths_twips.is_empty() {
+                                    last.col_widths_twips = pf.col_widths_twips.clone();
+                                    last.table_left_twips = pf.table_left_twips;
+                                    if last.row_height_twips == 0 {
+                                        last.row_height_twips = pf.row_height_twips;
+                                    }
+                                    if last.table_borders.is_none() {
+                                        last.table_borders = pf.table_borders;
+                                    }
+                                    if last.cell_borders.is_empty() {
+                                        last.cell_borders = pf.cell_borders.clone();
+                                    }
+                                    if last.cell_shadings.is_empty() {
+                                        last.cell_shadings = pf.cell_shadings.clone();
                                     }
                                 }
                             } else {
-                                let empty_cells = vec![Vec::new(); pf.col_widths_twips.len()];
-                                table_rows.push((
-                                    empty_cells,
-                                    pf.col_widths_twips.clone(),
-                                    pf.table_left_twips,
-                                    pf.row_height_twips,
-                                ));
+                                table_rows.push(DocTableRow {
+                                    cells: vec![Vec::new(); pf.col_widths_twips.len()],
+                                    col_widths_twips: pf.col_widths_twips.clone(),
+                                    table_left_twips: pf.table_left_twips,
+                                    row_height_twips: pf.row_height_twips,
+                                    table_borders: pf.table_borders,
+                                    cell_borders: pf.cell_borders.clone(),
+                                    cell_shadings: pf.cell_shadings.clone(),
+                                });
                             }
                         }
                     } else if cur_runs.is_empty() && cur_cell_paras.is_empty() {
@@ -1046,9 +1148,9 @@ fn build_document_formatted(
                 '\r' => {
                     flush_str(&mut cur_runs, cur_char_pr, &mut cur_str);
                     let pf = fc
-                        .and_then(|f| lookup_papx(&fmt.papx, f))
+                        .and_then(|f| lookup_papx(&self.fmt.papx, f))
                         .unwrap_or(&base_pf);
-                    let pid = intern_para(doc, pf);
+                    let pid = self.intern_para(pf);
                     let mut runs = std::mem::take(&mut cur_runs);
                     if pf.ilfo > 0 {
                         if let Some(label) = next_list_label(pf.ilfo, pf.ilvl) {
@@ -1066,14 +1168,17 @@ fn build_document_formatted(
                     }
                     if !cur_row.is_empty() || !table_rows.is_empty() {
                         if !cur_row.is_empty() {
-                            table_rows.push((
-                                std::mem::take(&mut cur_row),
-                                pf.col_widths_twips.clone(),
-                                pf.table_left_twips,
-                                pf.row_height_twips,
-                            ));
+                            table_rows.push(DocTableRow {
+                                cells: std::mem::take(&mut cur_row),
+                                col_widths_twips: pf.col_widths_twips.clone(),
+                                table_left_twips: pf.table_left_twips,
+                                row_height_twips: pf.row_height_twips,
+                                table_borders: pf.table_borders,
+                                cell_borders: pf.cell_borders.clone(),
+                                cell_shadings: pf.cell_shadings.clone(),
+                            });
                         }
-                        flush_table(&mut paragraphs, &mut table_rows, body_w);
+                        self.flush_table(&mut paragraphs, &mut table_rows);
                     }
                     paragraphs.push(Paragraph {
                         para_pr_id: pid,
@@ -1085,9 +1190,9 @@ fn build_document_formatted(
                 '\u{000C}' => {
                     flush_str(&mut cur_runs, cur_char_pr, &mut cur_str);
                     let pf = fc
-                        .and_then(|f| lookup_papx(&fmt.papx, f))
+                        .and_then(|f| lookup_papx(&self.fmt.papx, f))
                         .unwrap_or(&base_pf);
-                    let pid = intern_para(doc, pf);
+                    let pid = self.intern_para(pf);
                     if !cur_runs.is_empty() {
                         paragraphs.push(Paragraph {
                             para_pr_id: pid,
@@ -1107,7 +1212,7 @@ fn build_document_formatted(
                     push_item(&mut cur_runs, cur_char_pr, RunItem::Tab);
                 }
                 c if c >= ' ' => {
-                    if cf.small_caps {
+                    if merged_cf.small_caps {
                         for uc in c.to_uppercase() {
                             cur_str.push(uc);
                         }
@@ -1120,9 +1225,17 @@ fn build_document_formatted(
         }
         flush_str(&mut cur_runs, cur_char_pr, &mut cur_str);
         if !cur_row.is_empty() {
-            table_rows.push((cur_row, Vec::new(), 0, 0));
+            table_rows.push(DocTableRow {
+                cells: cur_row,
+                col_widths_twips: Vec::new(),
+                table_left_twips: 0,
+                row_height_twips: 0,
+                table_borders: None,
+                cell_borders: Vec::new(),
+                cell_shadings: Vec::new(),
+            });
         }
-        flush_table(&mut paragraphs, &mut table_rows, body_w);
+        self.flush_table(&mut paragraphs, &mut table_rows);
         if !cur_runs.is_empty() {
             paragraphs.push(Paragraph {
                 para_pr_id: 0,
@@ -1132,20 +1245,110 @@ fn build_document_formatted(
             });
         }
         paragraphs
-    };
+    }
+}
 
-    let mut paragraphs = build_range(&mut document, 0, body_end);
+fn to_model_border(b: DocBorder) -> Border {
+    if b.kind == "NONE" || b.width_eighths == 0 {
+        return Border {
+            border_type: "NONE".to_string(),
+            width: 0.0,
+            color: 0,
+        };
+    }
+    let width_mm = (f64::from(b.width_eighths) / 8.0 * 0.3528).clamp(0.12, 4.0);
+    Border {
+        border_type: b.kind.to_string(),
+        width: width_mm,
+        color: b.color,
+    }
+}
+
+fn doc_field_auto_num(instr: &str) -> Option<&'static str> {
+    let head = instr.split_whitespace().next()?;
+    if head.eq_ignore_ascii_case("PAGE") {
+        Some("PAGE")
+    } else if head.eq_ignore_ascii_case("NUMPAGES") || head.eq_ignore_ascii_case("SECTIONPAGES") {
+        Some("TOTAL_PAGE")
+    } else {
+        None
+    }
+}
+
+fn build_document_formatted(
+    full_text: &str,
+    body_end: usize,
+    pieces: &[Piece],
+    fmt: &DocFormatting,
+    data_stream: Option<&[u8]>,
+) -> Document {
+    let mut doc = Document::default();
+    let mut faces: Vec<FontFace> = if fmt.fonts.is_empty() {
+        vec![FontFace::new("Times New Roman")]
+    } else {
+        fmt.fonts
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut f = FontFace::new(name.clone());
+                f.id = i as i32;
+                f
+            })
+            .collect()
+    };
+    if faces.is_empty() {
+        faces.push(FontFace::new("Times New Roman"));
+    }
+    let font_count = faces.len() as i32;
+    for lang in DocBuilder::LANGS {
+        doc.font_faces.insert(lang.to_string(), faces.clone());
+    }
+    let solid = Border {
+        border_type: "SOLID".to_string(),
+        width: 0.12,
+        color: 0,
+    };
+    doc.border_fills.push(BorderFill {
+        id: 1,
+        left: solid.clone(),
+        right: solid.clone(),
+        top: solid.clone(),
+        bottom: solid,
+        ..BorderFill::default()
+    });
+    let page = fmt.page.clone();
+    let body_w = (page.width - page.margin_left - page.margin_right - page.gutter).max(10000.0);
+    let mut builder = DocBuilder {
+        doc,
+        font_count,
+        char_map: BTreeMap::new(),
+        para_map: BTreeMap::new(),
+        border_map: BTreeMap::new(),
+        chars: full_text.chars().collect(),
+        pieces,
+        fmt,
+        data_stream,
+        page,
+        body_w,
+        shape_idx: 0,
+        note_seq: 0,
+    };
+    builder.intern_char(&CharFmt::base());
+    builder.intern_para(&ParaFmt::base());
+
+    let mut paragraphs = builder.build_range(0, body_end, true);
     if paragraphs.is_empty() {
         paragraphs.push(Paragraph::default());
     }
     let header = fmt
         .header_range
-        .map(|(a, b)| build_range(&mut document, a, b))
+        .map(|(a, b)| builder.build_range(a, b, false))
         .unwrap_or_default();
     let footer = fmt
         .footer_range
-        .map(|(a, b)| build_range(&mut document, a, b))
+        .map(|(a, b)| builder.build_range(a, b, false))
         .unwrap_or_default();
+    let mut page = builder.page;
     if !header.is_empty() {
         let dist = (720.0 * TWIP_TO_HWPUNIT).min(page.margin_top);
         page.header = (page.margin_top - dist).max(0.0);
@@ -1157,7 +1360,7 @@ fn build_document_formatted(
         page.margin_bottom = dist;
     }
 
-    document.sections.push(Section {
+    builder.doc.sections.push(Section {
         page,
         columns: fmt.columns.max(1),
         column_gap: fmt.column_gap,
@@ -1167,8 +1370,8 @@ fn build_document_formatted(
         footer,
         ..Section::default()
     });
-    document.sanitize_non_finite();
-    document
+    builder.doc.sanitize_non_finite();
+    builder.doc
 }
 
 fn format_doc_list_num(n: i32, nfc: u8) -> String {
@@ -1359,5 +1562,99 @@ mod tests {
             .expect("hyperlink char_pr");
         assert_eq!(link_pr.text_color, 0x0000FF);
         assert_eq!(link_pr.underline, "BOTTOM");
+    }
+
+    #[test]
+    fn builds_footnotes_and_table_borders_from_doc_formatting() {
+        let mut footnotes = BTreeMap::new();
+        footnotes.insert(4, (6, 16));
+        let mut row_pf = ParaFmt::base();
+        row_pf.is_row_end = true;
+        row_pf.col_widths_twips = vec![2000];
+        row_pf.table_borders = Some(TableBorders {
+            top: DocBorder {
+                kind: "DOUBLE_SLIM",
+                width_eighths: 8,
+                color: 0x0000FF,
+            },
+            bottom: DocBorder {
+                kind: "DASH",
+                width_eighths: 6,
+                color: 0xFF0000,
+            },
+            left: DocBorder::default(),
+            right: DocBorder::solid(),
+            inside_h: DocBorder::solid(),
+            inside_v: DocBorder::solid(),
+        });
+        row_pf.cell_shadings = vec![Some(0xFFEECC)];
+        let fmt = DocFormatting {
+            page: format::default_word_page(),
+            columns: 1,
+            column_gap: 3600.0,
+            fonts: Vec::new(),
+            styles: Vec::new(),
+            show_revisions: false,
+            chpx: Vec::new(),
+            papx: vec![format::PapxRun {
+                fc0: 3,
+                fc1: 5,
+                fmt: row_pf,
+            }],
+            lists: Vec::new(),
+            lfos: Vec::new(),
+            shapes: Vec::new(),
+            store_blips: Vec::new(),
+            header_range: None,
+            footer_range: None,
+            footnotes,
+        };
+        let pieces = vec![Piece {
+            cp0: 0,
+            cp1: 16,
+            fc_start: 0,
+            compressed: true,
+        }];
+        let doc = build_document_formatted("Hi\x07\x07\x02\r\x02Note text", 6, &pieces, &fmt, None);
+        let paras = &doc.sections[0].paragraphs;
+        let tbl = paras[0]
+            .runs
+            .iter()
+            .flat_map(|r| &r.items)
+            .find_map(|i| match i {
+                RunItem::Table(t) => Some(t),
+                _ => None,
+            })
+            .expect("table");
+        let bf = doc
+            .border_fills
+            .iter()
+            .find(|b| b.id == tbl.cells[0].border_fill_id)
+            .expect("cell border fill");
+        assert_eq!(bf.top.border_type, "DOUBLE_SLIM");
+        assert_eq!(bf.top.color, 0x0000FF);
+        assert_eq!(bf.bottom.border_type, "DASH");
+        assert_eq!(bf.left.border_type, "NONE");
+        assert_eq!(bf.fill_color, Some(0xFFEECC));
+
+        let note = paras
+            .iter()
+            .flat_map(|p| &p.runs)
+            .flat_map(|r| &r.items)
+            .find_map(|i| match i {
+                RunItem::Note(n) => Some(n),
+                _ => None,
+            })
+            .expect("footnote");
+        let note_text: String = note.paragraphs[0]
+            .runs
+            .iter()
+            .flat_map(|r| &r.items)
+            .filter_map(|i| match i {
+                RunItem::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(note_text, "Note text");
     }
 }

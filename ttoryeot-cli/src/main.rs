@@ -608,10 +608,10 @@ fn explain(error: ttoryeot::Error) -> String {
             format!("문서가 손상된 것 같습니다: {detail}")
         }
         ttoryeot::Error::Parse(Fatal::Hwp3Unsupported) => {
-            "HWP 3.0 문서는 아직 지원하지 않습니다".to_string()
+            "지원하지 않거나 손상된 HWP 3.0 문서입니다".to_string()
         }
         ttoryeot::Error::Parse(Fatal::HwpmlUnsupported) => {
-            "HWPML(.hml) 문서는 아직 지원하지 않습니다".to_string()
+            "지원하지 않거나 손상된 HWPML(.hml) 문서입니다".to_string()
         }
         ttoryeot::Error::Parse(Fatal::NotHwp) => {
             "HWP/HWPX 문서가 아닙니다 (파일 머리를 확인하세요)".to_string()

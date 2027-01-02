@@ -111,7 +111,7 @@ fn centered_text_box_without_line_segments_uses_flowed_height() {
     let pages = render(
         vec![MasterPage {
             applies: "BOTH".to_string(),
-            paragraphs: vec![paragraph(vec![RunItem::Shape(shape)], line())],
+            paragraphs: vec![paragraph(vec![RunItem::Shape(Box::new(shape))], line())],
         }],
         1,
     );

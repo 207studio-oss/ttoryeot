@@ -524,7 +524,7 @@ pub(super) fn group_children<D: AsRef<[u8]>>(
             picture.height = size[1];
             read_picture(&mut picture, picture_record, context.state.max_bin);
             out.push(ShapeChild {
-                item: Box::new(RunItem::Picture(picture)),
+                item: Box::new(RunItem::Picture(Box::new(picture))),
                 frame,
                 transform,
             });
@@ -545,7 +545,7 @@ pub(super) fn group_children<D: AsRef<[u8]>>(
             read_text_box(&mut shape, &group, context);
         }
         out.push(ShapeChild {
-            item: Box::new(RunItem::Shape(shape)),
+            item: Box::new(RunItem::Shape(Box::new(shape))),
             frame,
             transform,
         });

@@ -492,31 +492,31 @@ fn nested_paragraph_heads_follow_document_order() {
     let mut parent = paragraph(1);
     parent.runs.push(Run {
         items: vec![
-            RunItem::Table(Table {
+            RunItem::Table(Box::new(Table {
                 caption: caption(),
                 cells: vec![Cell {
                     paragraphs: vec![paragraph(1)],
                     ..Cell::default()
                 }],
                 ..Table::default()
-            }),
-            RunItem::Picture(Picture {
+            })),
+            RunItem::Picture(Box::new(Picture {
                 caption: caption(),
                 ..Picture::default()
-            }),
-            RunItem::Shape(Shape {
+            })),
+            RunItem::Shape(Box::new(Shape {
                 caption: caption(),
                 paragraphs: vec![paragraph(1)],
                 children: vec![ShapeChild {
-                    item: Box::new(RunItem::Note(Note {
+                    item: Box::new(RunItem::Note(Box::new(Note {
                         paragraphs: vec![paragraph(1)],
                         ..Note::default()
-                    })),
+                    }))),
                     frame: [[0.0; 2]; 2],
                     transform: None,
                 }],
                 ..Shape::default()
-            }),
+            })),
         ],
         ..Run::default()
     });

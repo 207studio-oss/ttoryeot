@@ -32,7 +32,7 @@ fn footer_with_table() -> Paragraph {
     Paragraph {
         runs: vec![Run {
             char_pr_id: 0,
-            items: vec![RunItem::Table(table)],
+            items: vec![RunItem::Table(Box::new(table))],
             supscript: false,
         }],
         line_segs: vec![LineSeg {

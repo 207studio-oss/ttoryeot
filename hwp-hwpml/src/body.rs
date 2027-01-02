@@ -330,20 +330,24 @@ impl Parser<'_> {
                 }
             }
             "TABLE" => match self.table(node, depth + 1) {
-                Some(table) => items.push(RunItem::Table(table)),
+                Some(table) => items.push(RunItem::Table(Box::new(table))),
                 None => items.push(RunItem::Text("[표 표시 생략]".into())),
             },
             "PICTURE" => {
                 let picture = parse_picture(node, depth + 1, self);
-                items.push(RunItem::Picture(picture));
+                items.push(RunItem::Picture(Box::new(picture)));
             }
             "EQUATION" => {
-                items.push(RunItem::Shape(parse_equation(node, depth + 1, self)));
+                items.push(RunItem::Shape(Box::new(parse_equation(
+                    node,
+                    depth + 1,
+                    self,
+                ))));
             }
             "RECTANGLE" | "ELLIPSE" | "LINE" | "CONNECTLINE" | "POLYGON" | "CURVE" | "ARC"
             | "CONTAINER" => {
                 let shape = parse_shape(node, depth + 1, self);
-                items.push(RunItem::Shape(shape));
+                items.push(RunItem::Shape(Box::new(shape)));
             }
             "HEADER" | "FOOTER" => {
                 let paragraphs = node
@@ -365,7 +369,7 @@ impl Parser<'_> {
             }
             "FOOTNOTE" | "ENDNOTE" => {
                 let note = self.note(node, depth);
-                items.push(RunItem::Note(note));
+                items.push(RunItem::Note(Box::new(note)));
             }
             "PAGEHIDING" => items.push(RunItem::PageHiding {
                 header: node.bool("HideHeader"),

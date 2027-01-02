@@ -184,14 +184,14 @@ fn run(
 
 fn shape_of(item: Option<RunItem>) -> hwp_core::model::Shape {
     match item {
-        Some(RunItem::Shape(shape)) => shape,
+        Some(RunItem::Shape(shape)) => *shape,
         other => panic!("expected shape, got {other:?}"),
     }
 }
 
 fn picture_of(item: Option<RunItem>) -> hwp_core::model::Picture {
     match item {
-        Some(RunItem::Picture(picture)) => picture,
+        Some(RunItem::Picture(picture)) => *picture,
         other => panic!("expected picture, got {other:?}"),
     }
 }

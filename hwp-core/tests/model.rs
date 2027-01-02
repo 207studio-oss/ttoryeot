@@ -101,9 +101,9 @@ fn item_samples() -> Vec<RunItem> {
     };
     vec![
         RunItem::Text("text".to_string()),
-        RunItem::Table(table),
-        RunItem::Picture(picture),
-        RunItem::Shape(shape),
+        RunItem::Table(Box::new(table)),
+        RunItem::Picture(Box::new(picture)),
+        RunItem::Shape(Box::new(shape)),
         RunItem::Tab,
         RunItem::SizedTab(100.0),
         RunItem::FormattedTab(Tab {
@@ -113,7 +113,7 @@ fn item_samples() -> Vec<RunItem> {
         RunItem::LineBreak,
         RunItem::AutoNum("PAGE".to_string()),
         RunItem::Control("secd".to_string()),
-        RunItem::Note(note),
+        RunItem::Note(Box::new(note)),
         RunItem::Skip(1),
         RunItem::Header {
             paragraphs: vec![minimal_paragraph()],
@@ -552,12 +552,12 @@ fn non_finite_floats_are_replaced() {
 fn run_item_tagging_shapes() {
     let simple = [
         (RunItem::Text("x".to_string()), "text"),
-        (RunItem::Table(Table::default()), "table"),
-        (RunItem::Picture(Picture::default()), "picture"),
-        (RunItem::Shape(Shape::default()), "shape"),
+        (RunItem::Table(Box::default()), "table"),
+        (RunItem::Picture(Box::default()), "picture"),
+        (RunItem::Shape(Box::default()), "shape"),
         (RunItem::FormattedTab(Tab::default()), "formattedTab"),
-        (RunItem::Note(Note::default()), "note"),
-        (RunItem::Compose(Compose::default()), "compose"),
+        (RunItem::Note(Box::default()), "note"),
+        (RunItem::Compose(Box::default()), "compose"),
     ];
     for (item, tag) in simple {
         let value = to_value(item).expect("serialize item");

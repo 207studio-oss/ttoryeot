@@ -125,8 +125,21 @@ pub enum ImageData {
 }
 
 #[derive(Clone)]
+pub struct LinearFill {
+    pub rect: Rect,
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+    pub stops: Vec<(f32, u32)>,
+}
+
+#[derive(Clone)]
 pub enum Item {
-    Glyphs(GlyphRun),
+    Glyphs(Box<GlyphRun>),
+    FillRect {
+        rect: Rect,
+        color: u32,
+        alpha: f32,
+    },
     Fill {
         path: Vec<PathOp>,
         color: u32,
@@ -139,14 +152,9 @@ pub enum Item {
     },
     Stroke {
         path: Vec<PathOp>,
-        stroke: Stroke,
+        stroke: Box<Stroke>,
     },
-    LinearFill {
-        rect: Rect,
-        from: (f32, f32),
-        to: (f32, f32),
-        stops: Vec<(f32, u32)>,
-    },
+    LinearFill(Box<LinearFill>),
     Image {
         data: Arc<ImageData>,
         rect: Rect,
@@ -168,7 +176,16 @@ pub fn rect_path(rect: Rect) -> Vec<PathOp> {
 
 #[cfg(test)]
 mod tests {
-    use super::Page;
+    use super::{Item, Page};
+
+    #[test]
+    fn scene_item_is_compact() {
+        assert!(
+            std::mem::size_of::<Item>() <= 40,
+            "scene::Item size regressed to {} bytes",
+            std::mem::size_of::<Item>()
+        );
+    }
 
     #[test]
     fn content_scale_is_finite_and_positive() {

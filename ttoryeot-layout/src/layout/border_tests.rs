@@ -121,7 +121,10 @@ fn table(rows: i32, cols: i32, cells: Vec<Cell>) -> Table {
 }
 
 fn drawn(table: Table, fills: Vec<BorderFill>) -> Vec<Line> {
-    let doc = document(vec![paragraph(vec![RunItem::Table(table)])], fills);
+    let doc = document(
+        vec![paragraph(vec![RunItem::Table(Box::new(table))])],
+        fills,
+    );
     lines(&render(&doc)[0])
 }
 
@@ -236,7 +239,9 @@ fn split_table_pages_keep_their_boundary_edges() {
         })
         .collect();
     let doc = document(
-        vec![paragraph(vec![RunItem::Table(table(20, 1, cells))])],
+        vec![paragraph(vec![RunItem::Table(Box::new(table(
+            20, 1, cells,
+        )))])],
         vec![fill(1, border("SOLID", 0.12, 0))],
     );
     let pages = render(&doc);
@@ -258,7 +263,10 @@ fn noted(line_type: i32, line_length: f64) -> Vec<Line> {
         paragraphs: vec![paragraph(vec![RunItem::Text("note".into())])],
         ..Note::default()
     };
-    let mut doc = document(vec![paragraph(vec![RunItem::Note(note)])], Vec::new());
+    let mut doc = document(
+        vec![paragraph(vec![RunItem::Note(Box::new(note))])],
+        Vec::new(),
+    );
     doc.sections[0].footnote_shape = NoteShape {
         line_type,
         line_length,
@@ -309,7 +317,10 @@ fn multi_rail_line_shapes_draw_every_rail() {
             points: vec![[0.0, 0.0], [20_000.0, 0.0]],
             ..Shape::default()
         };
-        let doc = document(vec![paragraph(vec![RunItem::Shape(shape)])], Vec::new());
+        let doc = document(
+            vec![paragraph(vec![RunItem::Shape(Box::new(shape))])],
+            Vec::new(),
+        );
         assert_eq!(lines(&render(&doc)[0]).len(), rails, "{line_type}");
     }
 }
@@ -328,7 +339,7 @@ fn underlined(shape: &str) -> (Vec<Line>, usize) {
     let fills = pages[0]
         .items
         .iter()
-        .filter(|item| matches!(item, Item::Fill { .. }))
+        .filter(|item| matches!(item, Item::Fill { .. } | Item::FillRect { .. }))
         .count();
     (lines(&pages[0]), fills)
 }
@@ -372,7 +383,10 @@ fn components_only_matches_the_full_render() {
     let total = paragraph(vec![RunItem::AutoNum("TOTAL_PAGE".into())]);
     let cells = vec![cell(0, 0, 1), cell(0, 1, 1)];
     let mut doc = document(
-        vec![total, paragraph(vec![RunItem::Table(table(1, 2, cells))])],
+        vec![
+            total,
+            paragraph(vec![RunItem::Table(Box::new(table(1, 2, cells)))]),
+        ],
         vec![fill(1, border("SOLID", 0.12, 0))],
     );
     doc.sections[0].header = vec![paragraph(vec![RunItem::Text("head".into())])];
@@ -406,7 +420,7 @@ fn cell_zone_fill_layers_under_cell_borders_and_diagonal() {
         ..BorderFill::default()
     };
     let doc = document(
-        vec![paragraph(vec![RunItem::Table(zoned)])],
+        vec![paragraph(vec![RunItem::Table(Box::new(zoned))])],
         vec![cell_bf, zone_bf],
     );
     let page = &render(&doc)[0];
@@ -414,6 +428,9 @@ fn cell_zone_fill_layers_under_cell_borders_and_diagonal() {
         matches!(
             item,
             Item::Fill {
+                color: 0xB3C5F3,
+                ..
+            } | Item::FillRect {
                 color: 0xB3C5F3,
                 ..
             }
@@ -461,6 +478,9 @@ fn page_border_empty_parity_falls_back_to_visible_both() {
         matches!(
             item,
             Item::Fill {
+                color: 0xDDEEFF,
+                ..
+            } | Item::FillRect {
                 color: 0xDDEEFF,
                 ..
             }

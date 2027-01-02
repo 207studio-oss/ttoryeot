@@ -466,7 +466,7 @@ mod tests {
                 })
                 .collect(),
             sections: vec![Section {
-                paragraphs: vec![paragraph(9, vec![RunItem::Table(table), header])],
+                paragraphs: vec![paragraph(9, vec![RunItem::Table(Box::new(table)), header])],
                 master_pages: vec![MasterPage {
                     applies: "BOTH".to_string(),
                     paragraphs: vec![text(3)],

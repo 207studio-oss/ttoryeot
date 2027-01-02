@@ -479,7 +479,10 @@ fn item_kind(item: &ttoryeot::scene::Item) -> &'static str {
     use ttoryeot::scene::Item;
     match item {
         Item::Glyphs(_) => "glyphs",
-        Item::Fill { .. } | Item::FillEvenOdd { .. } | Item::LinearFill { .. } => "fill",
+        Item::FillRect { .. }
+        | Item::Fill { .. }
+        | Item::FillEvenOdd { .. }
+        | Item::LinearFill(_) => "fill",
         Item::Stroke { .. } => "stroke",
         Item::Image { .. } => "image",
         Item::Clip(_) | Item::Transform(_) | Item::Pop => "state",
@@ -662,6 +665,12 @@ fn scene_detail(pages: &[ttoryeot::scene::Page]) {
                     let (x, y) = run.origin;
                     if x < 0.0 || y < 0.0 || x > page.width || y > page.height {
                         outside += 1;
+                    }
+                }
+                Item::FillRect { rect, color, .. } => {
+                    let area = rect.width.max(0.0) * rect.height.max(0.0);
+                    if area > largest_fill.0 {
+                        largest_fill = (area, *color);
                     }
                 }
                 Item::Fill { path, color, .. } | Item::FillEvenOdd { path, color, .. } => {

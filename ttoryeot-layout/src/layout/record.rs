@@ -117,11 +117,11 @@ fn visible(item: &Item) -> bool {
     match item {
         Item::Glyphs(run) if run.text.is_empty() => !run.glyphs.is_empty(),
         Item::Glyphs(run) => !run.text.trim().is_empty(),
-        Item::Fill { color, alpha, .. } | Item::FillEvenOdd { color, alpha, .. } => {
-            *alpha > 0.0 && *color != WHITE
-        }
+        Item::FillRect { color, alpha, .. }
+        | Item::Fill { color, alpha, .. }
+        | Item::FillEvenOdd { color, alpha, .. } => *alpha > 0.0 && *color != WHITE,
         Item::Stroke { stroke, .. } => stroke.width > 0.0 && stroke.color != WHITE,
-        Item::LinearFill { .. } | Item::Image { .. } => true,
+        Item::LinearFill(_) | Item::Image { .. } => true,
         Item::Clip(_) | Item::Transform(_) | Item::Pop => false,
     }
 }

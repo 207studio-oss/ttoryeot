@@ -129,7 +129,7 @@ fn text_dump_traverses_children_notes_headers() {
     let child = Shape {
         paragraphs: vec![paragraph("child")],
         children: vec![ShapeChild {
-            item: Box::new(RunItem::Picture(Picture::default())),
+            item: Box::new(RunItem::Picture(Box::default())),
             frame: [[0.0, 0.0], [0.0, 0.0]],
             transform: None,
         }],
@@ -139,7 +139,7 @@ fn text_dump_traverses_children_notes_headers() {
         paragraphs: vec![paragraph("box")],
         caption: Some(caption("shape cap")),
         children: vec![ShapeChild {
-            item: Box::new(RunItem::Shape(child)),
+            item: Box::new(RunItem::Shape(Box::new(child))),
             frame: [[0.0, 0.0], [0.0, 0.0]],
             transform: None,
         }],
@@ -150,13 +150,13 @@ fn text_dump_traverses_children_notes_headers() {
             items: vec![
                 RunItem::Text("body".to_string()),
                 RunItem::Tab,
-                RunItem::Table(table),
-                RunItem::Picture(picture),
-                RunItem::Shape(shape),
-                RunItem::Note(Note {
+                RunItem::Table(Box::new(table)),
+                RunItem::Picture(Box::new(picture)),
+                RunItem::Shape(Box::new(shape)),
+                RunItem::Note(Box::new(Note {
                     paragraphs: vec![paragraph("note")],
                     ..Note::default()
-                }),
+                })),
                 RunItem::Header {
                     paragraphs: vec![paragraph("head")],
                     applies: "BOTH".to_string(),

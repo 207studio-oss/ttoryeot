@@ -45,7 +45,7 @@ fn vertical_lines(doc: &Document) -> Vec<(f32, f32, f32, Stroke)> {
         .filter_map(|item| match item {
             Item::Stroke { path, stroke } => match path.as_slice() {
                 [PathOp::Move(x0, y0), PathOp::Line(x1, y1)] if x0 == x1 && y1 - y0 > 20.0 => {
-                    Some((*x0, *y0, *y1, stroke.clone()))
+                    Some((*x0, *y0, *y1, (**stroke).clone()))
                 }
                 _ => None,
             },
@@ -90,7 +90,7 @@ fn separator_starts_below_a_float_spanning_both_columns() {
         if text {
             items.push(RunItem::Text("A".to_string()));
         }
-        items.push(RunItem::Shape(Shape {
+        items.push(RunItem::Shape(Box::new(Shape {
             width,
             height: 6000.0,
             line_type: "NONE".to_string(),
@@ -99,7 +99,7 @@ fn separator_starts_below_a_float_spanning_both_columns() {
                 ..Pos::default()
             },
             ..Shape::default()
-        }));
+        })));
         first.runs = vec![Run {
             items,
             ..Run::default()

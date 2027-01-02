@@ -147,7 +147,7 @@ fn items() -> Vec<RunItem> {
         effect: String::new(),
     };
     let child = ShapeChild {
-        item: Box::new(RunItem::Picture(picture.clone())),
+        item: Box::new(RunItem::Picture(Box::new(picture.clone()))),
         frame: [[51.5, 52.5], [53.5, 54.5]],
         transform: Some([1.0, 0.5, 0.25, 1.0, 10.5, -20.5]),
     };
@@ -230,9 +230,9 @@ fn items() -> Vec<RunItem> {
     };
     vec![
         RunItem::Text("text \u{2022}\n\t\"\\".to_string()),
-        RunItem::Table(table),
-        RunItem::Picture(picture),
-        RunItem::Shape(shape),
+        RunItem::Table(Box::new(table)),
+        RunItem::Picture(Box::new(picture)),
+        RunItem::Shape(Box::new(shape)),
         RunItem::Tab,
         RunItem::SizedTab(77.25),
         RunItem::FormattedTab(Tab {
@@ -243,7 +243,7 @@ fn items() -> Vec<RunItem> {
         RunItem::LineBreak,
         RunItem::AutoNum("PAGE".to_string()),
         RunItem::Control("secd".to_string()),
-        RunItem::Note(note),
+        RunItem::Note(Box::new(note)),
         RunItem::Skip(5),
         RunItem::Header {
             paragraphs: vec![paragraph("header")],

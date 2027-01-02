@@ -253,6 +253,17 @@ fn draw(
 ) -> Result<(), String> {
     match item {
         Item::Glyphs(run) => glyphs(surface, run, fonts, scratch)?,
+        Item::FillRect {
+            rect: area,
+            color,
+            alpha,
+        } => {
+            if let Some(path) = rect(*area) {
+                surface.set_stroke(None);
+                surface.set_fill(Some(fill(*color, *alpha)));
+                surface.draw_path(&path);
+            }
+        }
         Item::Fill {
             path: ops,
             color,
@@ -314,21 +325,17 @@ fn draw(
             surface.draw_image(image, size);
             surface.pop();
         }
-        Item::LinearFill {
-            rect: area,
-            from,
-            to,
-            stops,
-        } => {
-            if let Some(path) = rect(*area) {
+        Item::LinearFill(fill_spec) => {
+            if let Some(path) = rect(fill_spec.rect) {
                 let gradient = LinearGradient {
-                    x1: from.0,
-                    y1: from.1,
-                    x2: to.0,
-                    y2: to.1,
+                    x1: fill_spec.from.0,
+                    y1: fill_spec.from.1,
+                    x2: fill_spec.to.0,
+                    y2: fill_spec.to.1,
                     transform: Transform::identity(),
                     spread_method: SpreadMethod::Pad,
-                    stops: stops
+                    stops: fill_spec
+                        .stops
                         .iter()
                         .map(|(offset, value)| Stop {
                             offset: NormalizedF32::new(offset.clamp(0.0, 1.0))

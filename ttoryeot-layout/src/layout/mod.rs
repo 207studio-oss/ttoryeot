@@ -745,11 +745,7 @@ impl<'a> Renderer<'a> {
 
     fn fill(&mut self, rect: scene::Rect, color: u32, alpha: f32) {
         if rect.width > 0.0 && rect.height > 0.0 {
-            self.add(Item::Fill {
-                path: scene::rect_path(rect),
-                color,
-                alpha,
-            });
+            self.add(Item::FillRect { rect, color, alpha });
         }
     }
 
@@ -800,12 +796,12 @@ impl<'a> Renderer<'a> {
         }
         let stops = linear_stops(&gradient.colors, gradient.step_center as f32 / 100.0);
         let x = rect.x + rect.width / 2.0;
-        self.add(Item::LinearFill {
+        self.add(Item::LinearFill(Box::new(scene::LinearFill {
             rect,
             from: (x, rect.y),
             to: (x, rect.bottom()),
             stops,
-        });
+        })));
     }
 
     fn line(&mut self, from: (f32, f32), to: (f32, f32), width: f32, color: u32, dash: Vec<f32>) {
@@ -814,7 +810,7 @@ impl<'a> Renderer<'a> {
         }
         self.add(Item::Stroke {
             path: vec![PathOp::Move(from.0, from.1), PathOp::Line(to.0, to.1)],
-            stroke: scene::Stroke { width, color, dash },
+            stroke: Box::new(scene::Stroke { width, color, dash }),
         });
     }
 
@@ -2276,7 +2272,7 @@ mod tests {
             let mut section = Section {
                 paragraphs: vec![Paragraph {
                     runs: vec![Run {
-                        items: vec![RunItem::Note(note.clone())],
+                        items: vec![RunItem::Note(Box::new(note.clone()))],
                         ..Run::default()
                     }],
                     ..Paragraph::default()

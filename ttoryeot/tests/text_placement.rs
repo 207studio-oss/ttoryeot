@@ -198,7 +198,7 @@ fn strikeout_uses_its_own_color_and_splits_when_that_color_changes() {
         .items
         .iter()
         .filter_map(|item| match item {
-            Item::Fill { color, .. } => Some(*color),
+            Item::Fill { color, .. } | Item::FillRect { color, .. } => Some(*color),
             _ => None,
         })
         .collect();
@@ -244,7 +244,7 @@ fn inline_object_sits_inside_its_outer_margins() {
             0.0,
             vec![
                 RunItem::Text("A".to_string()),
-                RunItem::Shape(shape),
+                RunItem::Shape(Box::new(shape)),
                 RunItem::Text("B".to_string()),
             ],
         );
@@ -257,6 +257,7 @@ fn inline_object_sits_inside_its_outer_margins() {
                     PathOp::Move(x, y) => Some((x, y)),
                     _ => None,
                 },
+                Item::FillRect { rect, .. } => Some((rect.x, rect.y)),
                 _ => None,
             })
             .unwrap();
@@ -320,12 +321,12 @@ fn stored_lines_get_the_paragraph_indent_when_drawn() {
 #[test]
 fn container_child_frame_is_origin_and_size() {
     let rect = |frame: [[f64; 2]; 2]| ShapeChild {
-        item: Box::new(RunItem::Shape(Shape {
+        item: Box::new(RunItem::Shape(Box::new(Shape {
             width: frame[1][0],
             height: frame[1][1],
             fill_color: Some(0xFF0000),
             ..Shape::default()
-        })),
+        }))),
         frame,
         transform: None,
     };
@@ -339,23 +340,23 @@ fn container_child_frame_is_origin_and_size() {
         ],
         ..Shape::default()
     };
-    let page = first_page(&one_line(0.0, vec![RunItem::Shape(container)]));
+    let page = first_page(&one_line(0.0, vec![RunItem::Shape(Box::new(container))]));
     let boxes: Vec<(f32, f32, f32, f32)> = page
         .items
         .iter()
         .filter_map(|item| match item {
-            Item::Fill { path, .. } => Some(path),
+            Item::Fill { path, .. } => {
+                let points = path.iter().filter_map(|op| match *op {
+                    PathOp::Move(x, y) | PathOp::Line(x, y) => Some((x, y)),
+                    _ => None,
+                });
+                Some(points.fold(
+                    (f32::MAX, f32::MAX, f32::MIN, f32::MIN),
+                    |(x0, y0, x1, y1), (x, y)| (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+                ))
+            }
+            Item::FillRect { rect, .. } => Some((rect.x, rect.y, rect.right(), rect.bottom())),
             _ => None,
-        })
-        .map(|path| {
-            let points = path.iter().filter_map(|op| match *op {
-                PathOp::Move(x, y) | PathOp::Line(x, y) => Some((x, y)),
-                _ => None,
-            });
-            points.fold(
-                (f32::MAX, f32::MAX, f32::MIN, f32::MIN),
-                |(x0, y0, x1, y1), (x, y)| (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
-            )
         })
         .collect();
     assert_eq!(boxes.len(), 2, "fills {boxes:?}");
@@ -401,7 +402,10 @@ fn paragraph_anchored_object_sits_at_paragraph_start_above_its_pushed_line() {
     paragraphs.push(Paragraph {
         runs: vec![Run {
             char_pr_id: 0,
-            items: vec![RunItem::Shape(block), RunItem::Text("B".to_string())],
+            items: vec![
+                RunItem::Shape(Box::new(block)),
+                RunItem::Text("B".to_string()),
+            ],
             supscript: false,
         }],
         line_segs: vec![line(4600.0)],
@@ -428,6 +432,7 @@ fn paragraph_anchored_object_sits_at_paragraph_start_above_its_pushed_line() {
                     _ => None,
                 })
                 .reduce(f32::min),
+            Item::FillRect { rect, .. } => Some(rect.y),
             _ => None,
         })
         .unwrap();
@@ -454,7 +459,7 @@ fn horizontal_paragraph_anchor_uses_paragraph_margins() {
             },
             ..Shape::default()
         };
-        let mut doc = one_line(0.0, vec![RunItem::Shape(shape)]);
+        let mut doc = one_line(0.0, vec![RunItem::Shape(Box::new(shape))]);
         doc.para_prs = vec![ParaPr {
             margin_left,
             margin_right,
@@ -468,6 +473,7 @@ fn horizontal_paragraph_anchor_uses_paragraph_margins() {
                     PathOp::Move(x, _) => Some(x),
                     _ => None,
                 },
+                Item::FillRect { rect, color, .. } if *color == 0xFF0000 => Some(rect.x),
                 _ => None,
             })
             .unwrap()
@@ -507,7 +513,7 @@ fn image_fill_stretches_over_the_shape_or_centres_at_natural_size() {
             }),
             ..Shape::default()
         };
-        let mut doc = one_line(0.0, vec![RunItem::Shape(shape)]);
+        let mut doc = one_line(0.0, vec![RunItem::Shape(Box::new(shape))]);
         doc.bins = vec![Blob {
             id: "bin1".to_string(),
             kind: BlobKind::Picture,
@@ -719,7 +725,10 @@ fn stored_lines_beside_a_float_rebreak_when_they_ignore_its_outer_margin() {
         };
         let mut doc = one_line(
             0.0,
-            vec![RunItem::Shape(float), RunItem::Text("abcd ".repeat(7))],
+            vec![
+                RunItem::Shape(Box::new(float)),
+                RunItem::Text("abcd ".repeat(7)),
+            ],
         );
         doc.sections[0].paragraphs[0].line_segs = vec![LineSeg {
             textpos: 0,
@@ -952,7 +961,7 @@ fn stored_line_run(font: &str, horzsize: f64) -> ttoryeot::scene::GlyphRun {
         .items
         .into_iter()
         .find_map(|item| match item {
-            Item::Glyphs(run) => Some(run),
+            Item::Glyphs(run) => Some(*run),
             _ => None,
         })
         .expect("glyph run")

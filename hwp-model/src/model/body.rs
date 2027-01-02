@@ -435,23 +435,19 @@ impl Memo {
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "F12 preserves the public RunItem::Shape(Shape) contract"
-)]
 pub enum RunItem {
     Text(String),
-    Table(Table),
-    Picture(Picture),
-    Shape(Shape),
+    Table(Box<Table>),
+    Picture(Box<Picture>),
+    Shape(Box<Shape>),
     Tab,
     SizedTab(HwpUnit),
     FormattedTab(Tab),
     LineBreak,
     AutoNum(String),
     Control(String),
-    Note(Note),
-    Compose(Compose),
+    Note(Box<Note>),
+    Compose(Box<Compose>),
     Skip(i32),
     Header {
         paragraphs: Vec<Paragraph>,
@@ -707,7 +703,7 @@ impl Section {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cell, Paragraph, Run, RunItem, Section, Shape, Table};
+    use super::{Cell, Paragraph, Run, RunItem, Section, Table};
     use crate::model::Document;
     use crate::num::resolve_heads;
 
@@ -754,18 +750,18 @@ mod tests {
 
     #[test]
     fn derived_header_and_footer_are_listed_once() {
-        let rectangle = || vec![holding(RunItem::Shape(Shape::default()))];
+        let rectangle = || vec![holding(RunItem::Shape(Box::default()))];
         let header = RunItem::Header {
             paragraphs: rectangle(),
             applies: "BOTH".into(),
         };
-        let nested = RunItem::Table(Table {
+        let nested = RunItem::Table(Box::new(Table {
             cells: vec![Cell {
                 paragraphs: vec![holding(header)],
                 ..Cell::default()
             }],
             ..Table::default()
-        });
+        }));
         let mut document = Document {
             sections: vec![Section {
                 paragraphs: vec![holding(nested)],
@@ -778,5 +774,18 @@ mod tests {
         let section = &document.sections[0];
         assert_eq!(section.header, rectangle());
         assert_eq!(listed_shapes(section), 2);
+    }
+
+    #[test]
+    fn run_item_is_compact_and_preserves_json_schema() {
+        assert!(
+            std::mem::size_of::<RunItem>() <= 80,
+            "RunItem size regressed to {} bytes",
+            std::mem::size_of::<RunItem>()
+        );
+        let json = serde_json::to_string(&RunItem::Shape(Box::default())).unwrap();
+        assert!(json.starts_with(r#"{"t":"shape","v":{"#), "{json}");
+        let note_json = serde_json::to_string(&RunItem::Note(Box::default())).unwrap();
+        assert!(note_json.starts_with(r#"{"t":"note","v":{"#), "{note_json}");
     }
 }

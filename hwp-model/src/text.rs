@@ -1,4 +1,4 @@
-use crate::model::{Caption, Compose, Document, RunItem};
+use crate::model::{Caption, Document, RunItem};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TextSummary {
@@ -33,7 +33,12 @@ fn paragraphs(values: &[crate::model::Paragraph], summary: &mut TextSummary) {
         let mut line = String::new();
         for run in &paragraph.runs {
             for item in &run.items {
-                if let RunItem::Text(text) | RunItem::Compose(Compose { text, .. }) = item {
+                let text = match item {
+                    RunItem::Text(text) => Some(text.as_str()),
+                    RunItem::Compose(compose) => Some(compose.text.as_str()),
+                    _ => None,
+                };
+                if let Some(text) = text {
                     let chars = text.chars().filter(|ch| !ch.is_whitespace());
                     let used = summary.char_prs.entry(run.char_pr_id).or_default();
                     used.extend(chars);
@@ -101,9 +106,7 @@ fn caption(caption: &Option<Caption>, summary: &mut TextSummary) {
 #[cfg(test)]
 mod tests {
     use super::text_summary;
-    use crate::model::{
-        Compose, Document, MasterPage, Paragraph, Picture, Run, RunItem, Section, Table,
-    };
+    use crate::model::{Compose, Document, MasterPage, Paragraph, Run, RunItem, Section};
 
     fn paragraph(char_pr_id: i32, items: Vec<RunItem>) -> Paragraph {
         Paragraph {
@@ -135,10 +138,10 @@ mod tests {
 
     #[test]
     fn master_pages_and_composed_text_count_only_toward_character_usage() {
-        let compose = RunItem::Compose(Compose {
+        let compose = RunItem::Compose(Box::new(Compose {
             text: "나".into(),
             ..Compose::default()
-        });
+        }));
         let document = Document {
             sections: vec![Section {
                 paragraphs: vec![paragraph(1, vec![RunItem::Text("가".into()), compose])],
@@ -148,8 +151,8 @@ mod tests {
                         2,
                         vec![
                             RunItem::Text("다".into()),
-                            RunItem::Table(Table::default()),
-                            RunItem::Picture(Picture::default()),
+                            RunItem::Table(Box::default()),
+                            RunItem::Picture(Box::default()),
                         ],
                     )],
                 }],

@@ -95,7 +95,7 @@ fn columns_without_a_single_cell_are_solved_from_spanning_cells() {
         ],
         ..Table::default()
     };
-    let chars = placed_chars(RunItem::Table(table));
+    let chars = placed_chars(RunItem::Table(Box::new(table)));
     let x = |letter: char| chars.iter().find(|(ch, _)| *ch == letter).unwrap().1;
     assert!((x('E') - x('A') - 20.0).abs() < 0.01, "chars {chars:?}");
     assert!((x('C') - x('A') - 50.0).abs() < 0.01, "chars {chars:?}");
@@ -136,7 +136,7 @@ fn right_border_reaches_the_table_width_when_a_row_is_short() {
         ],
         ..Table::default()
     };
-    let lines = lines(RunItem::Table(table), fills);
+    let lines = lines(RunItem::Table(Box::new(table)), fills);
     let xs: Vec<f32> = lines
         .iter()
         .filter(|((x0, _), (x1, _))| x0 == x1)
@@ -191,7 +191,7 @@ fn framed_table(cell_spacing: f64) -> (RunItem, Vec<BorderFill>) {
         }],
         ..Table::default()
     };
-    (RunItem::Table(table), fills)
+    (RunItem::Table(Box::new(table)), fills)
 }
 
 #[test]
@@ -241,7 +241,7 @@ fn horizontal_borders_reach_half_the_side_border_width() {
         }],
         ..Table::default()
     };
-    let lines = lines(RunItem::Table(table), fills);
+    let lines = lines(RunItem::Table(Box::new(table)), fills);
     let mut horizontal: Vec<_> = lines.iter().filter(|((_, y0), (_, y1))| y0 == y1).collect();
     horizontal.sort_by(|a, b| a.0.1.total_cmp(&b.0.1));
     assert_eq!(horizontal.len(), 3, "lines {lines:?}");
@@ -372,7 +372,7 @@ fn cell_cut_at_page_bottom_continues_with_remaining_lines() {
         cells: vec![cell_at(0, 10000.0, &["A"]), cell_at(1, 1000.0, &["B", "C"])],
         ..Table::default()
     };
-    let pages = pages(RunItem::Table(table));
+    let pages = pages(RunItem::Table(Box::new(table)));
     assert_eq!(pages.len(), 2);
     let first = baseline(&pages[0], 'B').expect("B on page 1");
     assert!((first - 227.7).abs() < 0.01, "B baseline {first}");
@@ -402,7 +402,7 @@ fn table_taller_than_the_body_breaks_between_rows_without_saved_page_fragments()
         cells,
         ..Table::default()
     };
-    let pages = pages(RunItem::Table(table));
+    let pages = pages(RunItem::Table(Box::new(table)));
     assert_eq!(pages.len(), 2);
     assert!(baseline(&pages[0], 'A').is_some());
     assert!(baseline(&pages[0], 'B').is_some());
@@ -425,7 +425,7 @@ fn row_taller_than_remaining_space_is_stretched_to_the_page_bottom() {
         ],
         ..Table::default()
     };
-    let pages = pages(RunItem::Table(table));
+    let pages = pages(RunItem::Table(Box::new(table)));
     assert_eq!(pages.len(), 2);
     let stretched = baseline(&pages[0], 'B').expect("B on page 1");
     assert!((stretched - 182.7).abs() < 0.01, "B baseline {stretched}");
@@ -457,7 +457,7 @@ fn row_above_a_split_inside_a_merged_cell_is_stretched_to_the_page_bottom() {
         ],
         ..Table::default()
     };
-    let pages = pages(RunItem::Table(table));
+    let pages = pages(RunItem::Table(Box::new(table)));
     assert_eq!(pages.len(), 2);
     let b = baseline(&pages[0], 'B').expect("B on page 1");
     assert!((b - 662.7).abs() < 0.01, "B baseline {b}");
@@ -515,7 +515,7 @@ fn merged_cells_ending_on_the_same_row_take_the_taller_needed_height() {
         ],
         ..Table::default()
     };
-    let pages = pages(RunItem::Table(table));
+    let pages = pages(RunItem::Table(Box::new(table)));
     assert_eq!(pages.len(), 2);
     let c = baseline(&pages[1], 'C').expect("C on page 2");
     assert!((c - 137.7).abs() < 0.01, "C baseline {c}");
@@ -539,7 +539,7 @@ fn stretched_last_row_does_not_add_a_header_only_page() {
         ],
         ..Table::default()
     };
-    let pages = pages(RunItem::Table(table));
+    let pages = pages(RunItem::Table(Box::new(table)));
     assert_eq!(pages.len(), 1);
     let b = baseline(&pages[0], 'B').expect("B on page 1");
     assert!((b - 192.7).abs() < 0.01, "B baseline {b}");
@@ -565,7 +565,7 @@ fn table_paragraph(table: Table, vertpos: f64) -> Paragraph {
         }],
         runs: vec![Run {
             char_pr_id: 0,
-            items: vec![RunItem::Table(table)],
+            items: vec![RunItem::Table(Box::new(table))],
             supscript: false,
         }],
         ..Paragraph::default()
@@ -642,7 +642,10 @@ fn float_then_text(para_pr_id: i32, text_vertpos: f64) -> Paragraph {
         }],
         runs: vec![Run {
             char_pr_id: 0,
-            items: vec![RunItem::Table(table), RunItem::Text("X".to_string())],
+            items: vec![
+                RunItem::Table(Box::new(table)),
+                RunItem::Text("X".to_string()),
+            ],
             supscript: false,
         }],
         ..Paragraph::default()
@@ -742,7 +745,7 @@ fn caption_below_an_inline_table_is_drawn_under_it() {
         }),
         ..Table::default()
     };
-    let items = first_page(RunItem::Table(table), Vec::new());
+    let items = first_page(RunItem::Table(Box::new(table)), Vec::new());
     let y = |letter: char| {
         items
             .iter()
@@ -781,7 +784,7 @@ fn caption_below_a_floating_table_is_drawn_under_it() {
     table.pos.treat_as_char = false;
     table.pos.vert_rel_to = "PARA".to_string();
     table.pos.text_wrap = "SQUARE".to_string();
-    let items = first_page(RunItem::Table(table), Vec::new());
+    let items = first_page(RunItem::Table(Box::new(table)), Vec::new());
     let y = |letter: char| {
         items
             .iter()

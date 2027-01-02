@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod omml;
 mod theme;
 mod xml;
 
@@ -7,9 +8,9 @@ use cfb::CompoundFile;
 use hwp_hwpx::zip::MiniZip;
 use hwp_model::info::{DocumentInfo, Metadata, non_empty};
 use hwp_model::model::{
-    Blob, BlobKind, Border, BorderFill, Cell, CharPr, ColumnDef, Document, FontFace, Margins, Note,
-    Page, ParaPr, Paragraph, Picture, Pos, Run, RunItem, Section, Shape, Style, TabPr, TabStop,
-    Table,
+    Blob, BlobKind, Border, BorderFill, Cell, CharPr, ColumnDef, Document, Equation, FontFace,
+    Margins, Note, Page, PageBorderFill, ParaPr, Paragraph, Picture, Pos, Run, RunItem, Section,
+    Shape, Style, TabPr, TabStop, Table,
 };
 use hwp_model::report::{Fatal, Warning};
 use hwp_model::{ParseOptions, Parsed};
@@ -1076,7 +1077,7 @@ impl<'a> Context<'a> {
                             para_pr_id: 0,
                             runs: vec![Run {
                                 char_pr_id: 0,
-                                items: vec![RunItem::Table(table)],
+                                items: vec![RunItem::Table(Box::new(table))],
                                 supscript: false,
                             }],
                             ..Paragraph::default()
@@ -1138,7 +1139,7 @@ impl<'a> Context<'a> {
         }
         let sect_props = ppr
             .and_then(|n| n.first("sectPr"))
-            .map(|sp| parse_sect_pr(sp, rels));
+            .map(|sp| parse_sect_pr(sp, rels, &self.theme));
         let mut styled_bullet: Option<(String, ResolvedChar)> = None;
         if let (Some(nid), ilvl) = (para_spec.num_id, para_spec.ilvl)
             && nid > 0
@@ -1164,7 +1165,7 @@ impl<'a> Context<'a> {
             let bcid = self.intern_char(&bch);
             push_run_item(&mut runs, bcid, RunItem::Text(format!("{label} ")));
         }
-        let mut field_stack: Vec<bool> = Vec::new();
+        let mut field_stack: Vec<FieldState> = Vec::new();
         for child in &p.children {
             self.collect_para_child(
                 child,
@@ -1219,7 +1220,7 @@ impl<'a> Context<'a> {
         depth: usize,
         runs: &mut Vec<Run>,
         page_break: &mut bool,
-        field_stack: &mut Vec<bool>,
+        field_stack: &mut Vec<FieldState>,
     ) {
         if depth > self.max_depth {
             return;
@@ -1235,7 +1236,26 @@ impl<'a> Context<'a> {
                 page_break,
                 field_stack,
             ),
-            "hyperlink" | "ins" | "smartTag" | "fldSimple" => {
+            "fldSimple" => {
+                if let Some(kind) = node.attr("instr").and_then(field_auto_num) {
+                    let cid = self.intern_char(base_char);
+                    push_run_item(runs, cid, RunItem::AutoNum(kind.to_string()));
+                    return;
+                }
+                for child in &node.children {
+                    self.collect_para_child(
+                        child,
+                        base_char,
+                        rels,
+                        avail_w,
+                        depth + 1,
+                        runs,
+                        page_break,
+                        field_stack,
+                    );
+                }
+            }
+            "hyperlink" | "ins" | "smartTag" => {
                 for child in &node.children {
                     self.collect_para_child(
                         child,
@@ -1283,15 +1303,34 @@ impl<'a> Context<'a> {
                 }
             }
             "oMath" | "oMathPara" => {
-                let mut text_nodes = Vec::new();
-                node.find_all("t", &mut text_nodes);
-                let mut math_text = String::new();
-                for t in text_nodes {
-                    math_text.push_str(&t.all_text());
-                }
-                if !math_text.is_empty() {
+                let script = omml::omml_to_script(node);
+                if !script.is_empty() {
                     let cid = self.intern_char(base_char);
-                    push_run_item(runs, cid, RunItem::Text(math_text));
+                    let half_pt = base_char.half_pt.unwrap_or(20).clamp(8, 200);
+                    let eq = Equation {
+                        script,
+                        size: f64::from(half_pt) * 50.0,
+                        color: base_char.color.unwrap_or(0),
+                        baseline: 0.0,
+                        font: String::new(),
+                    };
+                    push_run_item(
+                        runs,
+                        cid,
+                        RunItem::Shape(Box::new(Shape {
+                            kind: "equation".to_string(),
+                            width: 0.0,
+                            height: 0.0,
+                            pos: Pos {
+                                treat_as_char: true,
+                                ..Pos::default()
+                            },
+                            line_type: "NONE".to_string(),
+                            text_vert_align: "TOP".to_string(),
+                            equation: Some(eq),
+                            ..Shape::default()
+                        })),
+                    );
                 }
             }
             _ => {}
@@ -1308,7 +1347,7 @@ impl<'a> Context<'a> {
         depth: usize,
         runs: &mut Vec<Run>,
         page_break: &mut bool,
-        field_stack: &mut Vec<bool>,
+        field_stack: &mut Vec<FieldState>,
     ) {
         let mut ch = base_char.clone();
         if let Some(rpr) = r.first("rPr") {
@@ -1323,19 +1362,39 @@ impl<'a> Context<'a> {
         for child in &r.children {
             match child.name.as_str() {
                 "fldChar" => match child.attr("fldCharType") {
-                    Some("begin") => field_stack.push(false),
+                    Some("begin") => field_stack.push(FieldState::default()),
                     Some("separate") => {
                         if let Some(last) = field_stack.last_mut() {
-                            *last = true;
+                            last.in_result = true;
+                            if !last.emitted_auto
+                                && let Some(kind) = field_auto_num(&last.instr)
+                            {
+                                push_run_item(runs, cid, RunItem::AutoNum(kind.to_string()));
+                                last.emitted_auto = true;
+                            }
                         }
                     }
                     Some("end") => {
-                        field_stack.pop();
+                        if let Some(popped) = field_stack.pop()
+                            && !popped.emitted_auto
+                            && let Some(kind) = field_auto_num(&popped.instr)
+                        {
+                            push_run_item(runs, cid, RunItem::AutoNum(kind.to_string()));
+                        }
                     }
                     _ => {}
                 },
-                "instrText" => {}
-                _ if field_stack.last().is_some_and(|&in_result| !in_result) => {}
+                "instrText" => {
+                    if let Some(last) = field_stack.last_mut()
+                        && !last.in_result
+                        && last.instr.len() < 512
+                    {
+                        last.instr.push_str(&child.all_text());
+                    }
+                }
+                _ if field_stack
+                    .last()
+                    .is_some_and(|f| !f.in_result || f.emitted_auto) => {}
                 "t" => {
                     let mut txt = child.all_text();
                     if !txt.is_empty() {
@@ -1417,13 +1476,13 @@ impl<'a> Context<'a> {
                         push_run_item(
                             runs,
                             cid,
-                            RunItem::Note(Note {
+                            RunItem::Note(Box::new(Note {
                                 endnote: false,
                                 number: self.note_seq,
                                 seq: self.note_seq,
                                 paragraphs: paras,
                                 ..Note::default()
-                            }),
+                            })),
                         );
                     }
                 }
@@ -1435,13 +1494,13 @@ impl<'a> Context<'a> {
                         push_run_item(
                             runs,
                             cid,
-                            RunItem::Note(Note {
+                            RunItem::Note(Box::new(Note {
                                 endnote: true,
                                 number: self.note_seq,
                                 seq: self.note_seq,
                                 paragraphs: paras,
                                 ..Note::default()
-                            }),
+                            })),
                         );
                     }
                 }
@@ -1541,12 +1600,12 @@ impl<'a> Context<'a> {
             && let Some(shape) =
                 self.parse_wsp_shape(wsp, rels, w, h, pos.clone(), out_margins.clone(), depth + 1)
         {
-            return vec![RunItem::Shape(shape)];
+            return vec![RunItem::Shape(Box::new(shape))];
         }
         if let Some(txbx) = drawing.find("txbxContent") {
             let paras = self.parse_container_blocks(txbx, rels, w.max(2000.0), depth + 1);
             if !paras.is_empty() {
-                return vec![RunItem::Shape(Shape {
+                return vec![RunItem::Shape(Box::new(Shape {
                     kind: "rect".to_string(),
                     width: w.max(1000.0),
                     height: h.max(1000.0),
@@ -1556,7 +1615,7 @@ impl<'a> Context<'a> {
                     line_width: 0.0,
                     paragraphs: paras,
                     ..Shape::default()
-                })];
+                }))];
             }
         }
         let Some(blip) = drawing.find("blip") else {
@@ -1571,14 +1630,40 @@ impl<'a> Context<'a> {
         let Some(bin_id) = self.load_media(&target) else {
             return Vec::new();
         };
-        vec![RunItem::Picture(Picture {
+        let mut pic = Picture {
             width: w.clamp(100.0, 58000.0),
             height: h.clamp(100.0, 80000.0),
             pos,
             out_margins,
             binary_id: bin_id,
             ..Picture::default()
-        })]
+        };
+        if let Some(src_rect) = drawing
+            .find("blipFill")
+            .and_then(|bf| bf.first("srcRect"))
+            .or_else(|| drawing.find("srcRect"))
+        {
+            let attr_pct = |k: &str| {
+                src_rect
+                    .attr(k)
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 95_000.0)
+            };
+            let l = attr_pct("l");
+            let r = attr_pct("r");
+            let t = attr_pct("t");
+            let b = attr_pct("b");
+            if l + r < 99_000.0 && t + b < 99_000.0 && l + r + t + b > 0.0 {
+                pic.orig_width = 100_000.0;
+                pic.orig_height = 100_000.0;
+                pic.crop_left = l;
+                pic.crop_right = r;
+                pic.crop_top = t;
+                pic.crop_bottom = b;
+            }
+        }
+        vec![RunItem::Picture(Box::new(pic))]
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1665,7 +1750,7 @@ impl<'a> Context<'a> {
                         out_margins.clone(),
                         depth + 1,
                     ) {
-                        out.push(RunItem::Shape(shape));
+                        out.push(RunItem::Shape(Box::new(shape)));
                     }
                 }
                 "wgp" => {
@@ -1806,7 +1891,7 @@ impl<'a> Context<'a> {
         if let Some(txbx) = pict.find("txbxContent") {
             let paras = self.parse_container_blocks(txbx, rels, avail_w.min(30000.0), depth + 1);
             if !paras.is_empty() {
-                return Some(RunItem::Shape(Shape {
+                return Some(RunItem::Shape(Box::new(Shape {
                     kind: "rect".to_string(),
                     width: avail_w.min(30000.0),
                     height: 3000.0,
@@ -1816,14 +1901,14 @@ impl<'a> Context<'a> {
                     },
                     paragraphs: paras,
                     ..Shape::default()
-                }));
+                })));
             }
         }
         let img = pict.find("imagedata")?;
         let rid = img.attr("id").or_else(|| img.attr("relid"))?;
         let target = rels.get(rid)?.clone();
         let bin_id = self.load_media(&target)?;
-        Some(RunItem::Picture(Picture {
+        Some(RunItem::Picture(Box::new(Picture {
             width: avail_w.min(24000.0),
             height: 15000.0,
             pos: Pos {
@@ -1832,7 +1917,7 @@ impl<'a> Context<'a> {
             },
             binary_id: bin_id,
             ..Picture::default()
-        }))
+        })))
     }
 
     fn parse_table(
@@ -2365,6 +2450,29 @@ impl<'a> Context<'a> {
     }
 }
 
+#[derive(Default)]
+struct FieldState {
+    in_result: bool,
+    instr: String,
+    emitted_auto: bool,
+}
+
+fn field_auto_num(instr: &str) -> Option<&'static str> {
+    let head = instr.split_whitespace().next()?;
+    if head.eq_ignore_ascii_case("PAGE") {
+        Some("PAGE")
+    } else if head.eq_ignore_ascii_case("NUMPAGES") || head.eq_ignore_ascii_case("SECTIONPAGES") {
+        Some("TOTAL_PAGE")
+    } else {
+        None
+    }
+}
+
+struct PageBorderSpec {
+    borders: BorderSpec,
+    text_border: &'static str,
+}
+
 struct SectionProps {
     page: Page,
     columns: i32,
@@ -2375,6 +2483,7 @@ struct SectionProps {
     hide_first_footer: bool,
     doc_grid_pitch: f64,
     doc_grid_explicit: bool,
+    page_border: Option<PageBorderSpec>,
 }
 
 impl Default for SectionProps {
@@ -2389,6 +2498,7 @@ impl Default for SectionProps {
             hide_first_footer: false,
             doc_grid_pitch: 0.0,
             doc_grid_explicit: false,
+            page_border: None,
         }
     }
 }
@@ -2436,7 +2546,7 @@ pub fn parse(bytes: &[u8], options: &ParseOptions) -> Result<Parsed, Fatal> {
 
     let final_sect = body
         .first("sectPr")
-        .map(|sp| parse_sect_pr(sp, &rels))
+        .map(|sp| parse_sect_pr(sp, &rels, &ctx.theme))
         .unwrap_or_default();
     ctx.active_page = final_sect.page.clone();
     ctx.active_line_pitch = final_sect.doc_grid_pitch;
@@ -2465,7 +2575,7 @@ pub fn parse(bytes: &[u8], options: &ParseOptions) -> Result<Parsed, Fatal> {
                         para_pr_id: 0,
                         runs: vec![Run {
                             char_pr_id: 0,
-                            items: vec![RunItem::Table(table)],
+                            items: vec![RunItem::Table(Box::new(table))],
                             supscript: false,
                         }],
                         ..Paragraph::default()
@@ -2526,6 +2636,30 @@ pub fn parse(bytes: &[u8], options: &ParseOptions) -> Result<Parsed, Fatal> {
         {
             first.columns = Some(cols);
         }
+        let mut page_border_fills = Vec::new();
+        if let Some(pb) = sp.page_border {
+            let bf_id = ctx.intern_border_fill(
+                pb.borders.left.clone(),
+                pb.borders.right.clone(),
+                pb.borders.top.clone(),
+                pb.borders.bottom.clone(),
+                None,
+            );
+            page_border_fills.push(PageBorderFill {
+                kind: "BOTH".to_string(),
+                border_fill_id: bf_id,
+                text_border: pb.text_border.to_string(),
+                header_inside: false,
+                footer_inside: false,
+                fill_area: "BORDER".to_string(),
+                offsets: Margins {
+                    left: f64::from(pb.borders.left.space_pt) * 100.0,
+                    right: f64::from(pb.borders.right.space_pt) * 100.0,
+                    top: f64::from(pb.borders.top.space_pt) * 100.0,
+                    bottom: f64::from(pb.borders.bottom.space_pt) * 100.0,
+                },
+            });
+        }
         ctx.document.sections.push(Section {
             page: sp.page,
             paragraphs,
@@ -2533,6 +2667,7 @@ pub fn parse(bytes: &[u8], options: &ParseOptions) -> Result<Parsed, Fatal> {
             footer,
             columns: sp.columns,
             column_gap: sp.column_gap,
+            page_border_fills,
             ..Section::default()
         });
     }
@@ -2571,7 +2706,7 @@ fn parse_core_props(ctx: &Context<'_>) -> Metadata {
     }
 }
 
-fn parse_sect_pr(sp: &Node, rels: &BTreeMap<String, String>) -> SectionProps {
+fn parse_sect_pr(sp: &Node, rels: &BTreeMap<String, String>, theme: &Theme) -> SectionProps {
     let mut page = docx_default_page();
     let title_pg = sp.first("titlePg").is_some();
     let pick_ref = |tag: &str| -> (Option<String>, bool) {
@@ -2679,6 +2814,26 @@ fn parse_sect_pr(sp: &Node, rels: &BTreeMap<String, String>) -> SectionProps {
         doc_grid.and_then(|g| g.attr("type")),
         Some("lines" | "linesAndChars")
     );
+    let page_border = sp.first("pgBorders").and_then(|pg_bdr| {
+        let borders = parse_borders(pg_bdr, theme);
+        let visible = |e: &BorderEdge| !e.kind.is_empty() && e.kind != "NONE";
+        if !(visible(&borders.left)
+            || visible(&borders.right)
+            || visible(&borders.top)
+            || visible(&borders.bottom))
+        {
+            return None;
+        }
+        let text_border = if pg_bdr.attr("offsetFrom") == Some("page") {
+            "PAPER"
+        } else {
+            "CONTENT"
+        };
+        Some(PageBorderSpec {
+            borders,
+            text_border,
+        })
+    });
     SectionProps {
         page,
         columns,
@@ -2689,6 +2844,7 @@ fn parse_sect_pr(sp: &Node, rels: &BTreeMap<String, String>) -> SectionProps {
         hide_first_footer,
         doc_grid_pitch,
         doc_grid_explicit,
+        page_border,
     }
 }
 
@@ -3360,7 +3516,7 @@ mod tests {
         let node = parse_xml(xml).unwrap();
         let mut rels = BTreeMap::new();
         rels.insert("rId1".to_string(), "word/footer1.xml".to_string());
-        let sp = parse_sect_pr(&node, &rels);
+        let sp = parse_sect_pr(&node, &rels, &Theme::default());
         assert!(sp.hide_first_footer);
         assert_eq!(sp.doc_grid_pitch, 1800.0);
         assert!(!sp.doc_grid_explicit);
@@ -3488,5 +3644,134 @@ mod tests {
         assert!(tbl.cells[1].width < tbl.cells[2].width);
         let cell_pp = &parsed.document.para_prs[tbl.cells[0].paragraphs[0].para_pr_id as usize];
         assert_eq!(cell_pp.line_spacing_type, "AT_LEAST");
+    }
+
+    #[test]
+    fn parses_omml_equations_image_crop_page_borders_and_page_count_fields() {
+        let png = [
+            0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x26, 0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+            0x42, 0x60, 0x82,
+        ];
+        let rels_xml = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.png"/>
+        </Relationships>"#;
+        let doc_xml = r#"<w:document
+            xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"
+            xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+          <w:body>
+            <w:p>
+              <m:oMath>
+                <m:r><m:t>x=</m:t></m:r>
+                <m:f>
+                  <m:num><m:r><m:t>-b±</m:t></m:r><m:rad><m:e><m:sSup><m:e><m:r><m:t>b</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup><m:r><m:t>-4ac</m:t></m:r></m:e></m:rad></m:num>
+                  <m:den><m:r><m:t>2a</m:t></m:r></m:den>
+                </m:f>
+              </m:oMath>
+            </w:p>
+            <w:p>
+              <w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="914400"/>
+                <a:graphic><a:graphicData><pic:pic><pic:blipFill>
+                  <a:blip r:embed="rIdImg"/>
+                  <a:srcRect l="10000" t="20000" r="15000" b="5000"/>
+                </pic:blipFill></pic:pic></a:graphicData></a:graphic>
+              </wp:inline></w:drawing></w:r>
+            </w:p>
+            <w:p>
+              <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+              <w:r><w:instrText> PAGE </w:instrText></w:r>
+              <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+              <w:r><w:t>1</w:t></w:r>
+              <w:r><w:fldChar w:fldCharType="end"/></w:r>
+              <w:r><w:t> / </w:t></w:r>
+              <w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>5</w:t></w:r></w:fldSimple>
+            </w:p>
+            <w:sectPr>
+              <w:pgSz w:w="11906" w:h="16838"/>
+              <w:pgMar w:top="1440" w:bottom="1440" w:left="1440" w:right="1440"/>
+              <w:pgBorders w:offsetFrom="page">
+                <w:top w:val="single" w:sz="12" w:space="24" w:color="112233"/>
+                <w:bottom w:val="double" w:sz="8" w:space="24" w:color="112233"/>
+                <w:left w:val="single" w:sz="12" w:space="24" w:color="112233"/>
+                <w:right w:val="single" w:sz="12" w:space="24" w:color="112233"/>
+              </w:pgBorders>
+            </w:sectPr>
+          </w:body>
+        </w:document>"#.as_bytes();
+        let bytes = stored_zip(&[
+            ("word/document.xml", doc_xml),
+            ("word/_rels/document.xml.rels", rels_xml),
+            ("word/media/pic.png", &png),
+        ]);
+        let parsed = parse(&bytes, &ParseOptions::default()).unwrap();
+        let sec = &parsed.document.sections[0];
+
+        let eq = sec.paragraphs[0]
+            .runs
+            .iter()
+            .flat_map(|r| &r.items)
+            .find_map(|i| match i {
+                RunItem::Shape(s) => s.equation.as_ref(),
+                _ => None,
+            })
+            .expect("omml equation");
+        assert!(eq.script.contains("over"), "{}", eq.script);
+        assert!(eq.script.contains("sqrt"), "{}", eq.script);
+        assert!(eq.script.contains("pm"), "{}", eq.script);
+
+        let pic = sec.paragraphs[1]
+            .runs
+            .iter()
+            .flat_map(|r| &r.items)
+            .find_map(|i| match i {
+                RunItem::Picture(p) => Some(p),
+                _ => None,
+            })
+            .expect("cropped picture");
+        assert_eq!(pic.orig_width, 100_000.0);
+        assert_eq!(pic.crop_left, 10_000.0);
+        assert_eq!(pic.crop_top, 20_000.0);
+        assert_eq!(pic.crop_right, 15_000.0);
+        assert_eq!(pic.crop_bottom, 5_000.0);
+
+        let field_items: Vec<&RunItem> = sec.paragraphs[2]
+            .runs
+            .iter()
+            .flat_map(|r| &r.items)
+            .collect();
+        assert!(
+            field_items
+                .iter()
+                .any(|i| matches!(i, RunItem::AutoNum(k) if k == "PAGE"))
+        );
+        assert!(
+            field_items
+                .iter()
+                .any(|i| matches!(i, RunItem::AutoNum(k) if k == "TOTAL_PAGE"))
+        );
+        assert!(
+            !field_items
+                .iter()
+                .any(|i| matches!(i, RunItem::Text(t) if t == "1" || t == "5"))
+        );
+
+        assert_eq!(sec.page_border_fills.len(), 1);
+        let pbf = &sec.page_border_fills[0];
+        assert_eq!(pbf.text_border, "PAPER");
+        assert_eq!(pbf.offsets.top, 2400.0);
+        let bf = parsed
+            .document
+            .border_fills
+            .iter()
+            .find(|b| b.id == pbf.border_fill_id)
+            .expect("page border fill");
+        assert_eq!(bf.top.border_type, "SOLID");
+        assert_eq!(bf.top.color, 0x112233);
+        assert_eq!(bf.bottom.border_type, "DOUBLE_SLIM");
     }
 }

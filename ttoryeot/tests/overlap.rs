@@ -14,7 +14,7 @@ fn table(
     vert_offset: f64,
     fill: i32,
 ) -> RunItem {
-    RunItem::Table(Table {
+    RunItem::Table(Box::new(Table {
         rows: 1,
         cols: 1,
         width: 10000.0,
@@ -38,7 +38,7 @@ fn table(
             ..Cell::default()
         }],
         ..Table::default()
-    })
+    }))
 }
 
 fn second_table(allow_overlap: bool, inline_first: bool) -> (usize, (usize, f32)) {

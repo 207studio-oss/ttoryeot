@@ -127,11 +127,11 @@ fn stroke(rail: &Rail, color: u32, from: (f32, f32), to: (f32, f32), out: &mut V
     }
     out.push(Item::Stroke {
         path: vec![PathOp::Move(from.0, from.1), PathOp::Line(to.0, to.1)],
-        stroke: scene::Stroke {
+        stroke: Box::new(scene::Stroke {
             width: rail.width,
             color,
             dash: rail.dash.to_vec(),
-        },
+        }),
     });
 }
 
@@ -544,18 +544,30 @@ impl<'a> Renderer<'a> {
                 if let Some(size) = self.shape_sizes.get(&key) {
                     return *size;
                 }
-                let mut height = shape.height;
-                if shape
+                let mut width = pt(shape.width);
+                let mut height = pt(shape.height);
+                if let Some(equation) = &shape.equation {
+                    if (width <= 0.0 || height <= 0.0)
+                        && let Some((mw, mh)) = self.equations.measure(self.fonts, equation)
+                    {
+                        if width <= 0.0 {
+                            width = mw;
+                        }
+                        if height <= 0.0 {
+                            height = mh;
+                        }
+                    }
+                } else if shape
                     .paragraphs
                     .iter()
                     .any(|para| para.line_segs.is_empty())
                 {
                     let margins = &shape.text_margins;
-                    let width = shape.width - margins.left - margins.right;
-                    let content = self.content_height(&shape.paragraphs, width);
-                    height = height.max(content + margins.top + margins.bottom);
+                    let content_w = shape.width - margins.left - margins.right;
+                    let content = self.content_height(&shape.paragraphs, content_w);
+                    height = height.max(pt(content + margins.top + margins.bottom));
                 }
-                let size = (pt(shape.width), pt(height));
+                let size = (width, height);
                 self.shape_sizes.insert(key, size);
                 size
             }
@@ -570,7 +582,7 @@ impl<'a> Renderer<'a> {
     }
 
     pub(crate) fn inline_equation_top(
-        &self,
+        &mut self,
         item: &RunItem,
         baseline: f32,
         height: f32,
@@ -579,7 +591,7 @@ impl<'a> Renderer<'a> {
             return None;
         };
         let equation = shape.equation.as_ref()?;
-        let fraction = crate::equation::baseline_fraction(equation);
+        let fraction = self.equations.baseline_ratio(self.fonts, equation);
         Some(baseline - height * fraction)
     }
 
@@ -788,11 +800,11 @@ impl<'a> Renderer<'a> {
                     if !mapped.is_empty() && *width > 0.0 {
                         self.add(Item::Stroke {
                             path: mapped,
-                            stroke: scene::Stroke {
+                            stroke: Box::new(scene::Stroke {
                                 width: *width,
                                 color: effect.apply_rgb(*color),
                                 dash: dash.clone(),
-                            },
+                            }),
                         });
                     }
                 }
@@ -926,7 +938,7 @@ impl<'a> Renderer<'a> {
                             ranges.push(s..run_text.len());
                             run_glyphs.push((gid, gx));
                         }
-                        self.add(Item::Glyphs(scene::GlyphRun {
+                        self.add(Item::Glyphs(Box::new(scene::GlyphRun {
                             face,
                             size: *size,
                             origin: (origin_x, origin_y),
@@ -938,30 +950,20 @@ impl<'a> Renderer<'a> {
                             glyphs: run_glyphs,
                             text: run_text,
                             ranges,
-                        }));
+                        })));
                         start = end;
                     }
                     let line_thick = (*size * 0.06).max(0.4);
                     if *underline {
-                        self.add(Item::Fill {
-                            path: scene::rect_path(Rect::new(
-                                origin_x,
-                                origin_y + *size * 0.1,
-                                pen,
-                                line_thick,
-                            )),
+                        self.add(Item::FillRect {
+                            rect: Rect::new(origin_x, origin_y + *size * 0.1, pen, line_thick),
                             color: text_color,
                             alpha: 1.0,
                         });
                     }
                     if *strikeout {
-                        self.add(Item::Fill {
-                            path: scene::rect_path(Rect::new(
-                                origin_x,
-                                origin_y - *size * 0.3,
-                                pen,
-                                line_thick,
-                            )),
+                        self.add(Item::FillRect {
+                            rect: Rect::new(origin_x, origin_y - *size * 0.3, pen, line_thick),
                             color: text_color,
                             alpha: 1.0,
                         });
@@ -1206,14 +1208,16 @@ impl<'a> Renderer<'a> {
             && picture.orig_height > 0.0
             && picture.crop_left + picture.crop_right + picture.crop_top + picture.crop_bottom > 0.0
         {
-            let sx = px_w / picture.orig_width;
-            let sy = px_h / picture.orig_height;
-            let left = (picture.crop_left * sx).floor();
-            let top = (picture.crop_top * sy).floor();
-            let w = ((picture.orig_width - picture.crop_left - picture.crop_right) * sx)
+            let left = (picture.crop_left * px_w / picture.orig_width + 1e-6).floor();
+            let top = (picture.crop_top * px_h / picture.orig_height + 1e-6).floor();
+            let w = ((picture.orig_width - picture.crop_left - picture.crop_right) * px_w
+                / picture.orig_width
+                - 1e-6)
                 .max(1.0)
                 .ceil();
-            let h = ((picture.orig_height - picture.crop_top - picture.crop_bottom) * sy)
+            let h = ((picture.orig_height - picture.crop_top - picture.crop_bottom) * px_h
+                / picture.orig_height
+                - 1e-6)
                 .max(1.0)
                 .ceil();
             crop = Some((left, top, w, h));
@@ -1394,11 +1398,11 @@ impl<'a> Renderer<'a> {
                     if width > 0.0 {
                         self.add(Item::Stroke {
                             path,
-                            stroke: scene::Stroke {
+                            stroke: Box::new(scene::Stroke {
                                 width,
                                 color: shape.line_color,
                                 dash,
-                            },
+                            }),
                         });
                     }
                 }
@@ -1550,7 +1554,7 @@ impl<'a> Renderer<'a> {
         if width > 0.0 {
             self.add(Item::Stroke {
                 path,
-                stroke: scene::Stroke { width, color, dash },
+                stroke: Box::new(scene::Stroke { width, color, dash }),
             });
         }
     }

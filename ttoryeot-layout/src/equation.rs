@@ -1,5 +1,5 @@
 use crate::fonts::{FaceId, FontBook, Ink};
-use crate::scene::{self, GlyphRun, Item, PathOp, Rect, Stroke};
+use crate::scene::{GlyphRun, Item, PathOp, Rect, Stroke};
 use crate::subst::Rules;
 use hwp_model::Equation;
 use hwp_model::FontFace;
@@ -15,12 +15,7 @@ pub(crate) struct EquationCache {
 }
 
 impl EquationCache {
-    pub(crate) fn items(
-        &mut self,
-        fonts: &mut FontBook,
-        equation: &Equation,
-        rect: Rect,
-    ) -> Vec<Item> {
+    fn ensure(&mut self, fonts: &mut FontBook, equation: &Equation) -> Option<&(Faces, Frame)> {
         let key = (
             equation.script.clone(),
             equation.font.clone(),
@@ -28,17 +23,51 @@ impl EquationCache {
             equation.baseline.to_bits(),
             equation.color,
         );
-        let laid_out = self.frames.entry(key).or_insert_with(|| {
-            let faces = Faces::resolve(fonts, Rules::builtin(), &equation.font)?;
-            let size = crate::layout::pt(equation.size).max(1.0);
-            let mut painter = Painter::new(fonts, faces);
-            let frame = typeset(equation, size, faces.pua, &mut painter)?;
-            Some((faces, frame))
-        });
-        let Some((faces, frame)) = laid_out else {
+        self.frames
+            .entry(key)
+            .or_insert_with(|| {
+                let faces = Faces::resolve(fonts, Rules::builtin(), &equation.font)?;
+                let size = crate::layout::pt(equation.size).max(1.0);
+                let mut painter = Painter::new(fonts, faces);
+                let frame = typeset(equation, size, faces.pua, &mut painter)?;
+                Some((faces, frame))
+            })
+            .as_ref()
+    }
+
+    pub(crate) fn measure(
+        &mut self,
+        fonts: &mut FontBook,
+        equation: &Equation,
+    ) -> Option<(f32, f32)> {
+        let (_, frame) = self.ensure(fonts, equation)?;
+        Some((frame.width.max(1.0), (frame.asc + frame.desc).max(1.0)))
+    }
+
+    pub(crate) fn baseline_ratio(&mut self, fonts: &mut FontBook, equation: &Equation) -> f32 {
+        if equation.baseline > 0.0 && equation.baseline <= 100.0 {
+            return baseline_fraction(equation);
+        }
+        if let Some((_, frame)) = self.ensure(fonts, equation) {
+            let total = frame.asc + frame.desc;
+            if total > 0.01 {
+                return (frame.asc / total).clamp(0.1, 0.95);
+            }
+        }
+        baseline_fraction(equation)
+    }
+
+    pub(crate) fn items(
+        &mut self,
+        fonts: &mut FontBook,
+        equation: &Equation,
+        rect: Rect,
+    ) -> Vec<Item> {
+        let ratio = self.baseline_ratio(fonts, equation);
+        let Some((faces, frame)) = self.ensure(fonts, equation) else {
             return Vec::new();
         };
-        Painter::new(fonts, *faces).ops(frame, rect, baseline_fraction(equation), equation.color)
+        Painter::new(fonts, *faces).ops(frame, rect, ratio, equation.color)
     }
 }
 
@@ -273,7 +302,7 @@ impl<'a> Painter<'a> {
                     baseline * (1.0 - run.vs),
                 ]));
             }
-            items.push(Item::Glyphs(GlyphRun {
+            items.push(Item::Glyphs(Box::new(GlyphRun {
                 face,
                 size: run.size,
                 origin: (left + run.x * scale, baseline),
@@ -285,7 +314,7 @@ impl<'a> Painter<'a> {
                 glyphs,
                 text,
                 ranges,
-            }));
+            })));
             if (run.vs - 1.0).abs() > 1e-4 {
                 items.push(Item::Pop);
             }
@@ -300,8 +329,8 @@ impl<'a> Painter<'a> {
                 rule.width * scale,
                 rule.height,
             );
-            items.push(Item::Fill {
-                path: scene::rect_path(area),
+            items.push(Item::FillRect {
+                rect: area,
                 color,
                 alpha: 1.0,
             });
@@ -311,11 +340,11 @@ impl<'a> Painter<'a> {
             let b = (left + seg.b.0 * scale, base + seg.b.1);
             items.push(Item::Stroke {
                 path: vec![PathOp::Move(a.0, a.1), PathOp::Line(b.0, b.1)],
-                stroke: Stroke {
+                stroke: Box::new(Stroke {
                     width: seg.width,
                     color,
                     dash: Vec::new(),
-                },
+                }),
             });
         }
         items

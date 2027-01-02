@@ -26,7 +26,7 @@ fn paragraph(items: Vec<RunItem>) -> Paragraph {
 }
 
 fn table(fill: i32, items: Vec<RunItem>) -> RunItem {
-    RunItem::Table(Table {
+    RunItem::Table(Box::new(Table {
         rows: 1,
         cols: 1,
         width: 10000.0,
@@ -39,7 +39,7 @@ fn table(fill: i32, items: Vec<RunItem>) -> RunItem {
             ..Cell::default()
         }],
         ..Table::default()
-    })
+    }))
 }
 
 fn rules_per_page(applies: &str) -> Vec<usize> {

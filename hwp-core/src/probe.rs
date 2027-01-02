@@ -440,14 +440,14 @@ mod tests {
         let mut para = paragraph(vec![segment(0.0, 0, 0)]);
         para.runs[0].items.insert(
             0,
-            RunItem::Table(Table {
+            RunItem::Table(Box::new(Table {
                 height: 12000.0,
                 pos: crate::model::Pos {
                     treat_as_char: true,
                     ..crate::model::Pos::default()
                 },
                 ..Table::default()
-            }),
+            })),
         );
         para.line_segs = vec![segment(0.0, 0, 0), segment(1000.0, 9, 0)];
         let doc = Document {
@@ -465,14 +465,14 @@ mod tests {
         let mut tall = paragraph(vec![segment(0.0, 0, 0), segment(0.0, 9, 0)]);
         tall.runs[0].items.insert(
             0,
-            RunItem::Table(Table {
+            RunItem::Table(Box::new(Table {
                 height: f64::from(u32::MAX),
                 pos: crate::model::Pos {
                     treat_as_char: true,
                     ..crate::model::Pos::default()
                 },
                 ..Table::default()
-            }),
+            })),
         );
         let broken = Paragraph {
             page_break: true,

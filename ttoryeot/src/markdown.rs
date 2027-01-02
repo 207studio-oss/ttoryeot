@@ -264,7 +264,7 @@ fn escape(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use hwp_core::{Caption, Cell, Equation, Note, Picture, Run, Section, Shape};
+    use hwp_core::{Caption, Cell, Equation, Note, Run, Section, Shape};
 
     use super::*;
 
@@ -314,28 +314,28 @@ mod tests {
     fn equations_stay_inline_and_blocks_split_text_in_order() {
         let mut paragraph = text("a");
         paragraph.runs[0].items.extend([
-            RunItem::Shape(Shape {
+            RunItem::Shape(Box::new(Shape {
                 equation: Some(Equation {
                     script: "x``y".into(),
                     ..Equation::default()
                 }),
                 ..Shape::default()
-            }),
+            })),
             RunItem::Text("b".into()),
-            RunItem::Picture(Picture::default()),
+            RunItem::Picture(Box::default()),
             RunItem::Text("c".into()),
-            RunItem::Shape(Shape {
+            RunItem::Shape(Box::new(Shape {
                 paragraphs: vec![text("box")],
                 ..Shape::default()
-            }),
+            })),
             RunItem::Text("d".into()),
-            RunItem::Table(Table {
+            RunItem::Table(Box::new(Table {
                 cells: vec![Cell {
                     paragraphs: vec![text("cell")],
                     ..Cell::default()
                 }],
                 ..Table::default()
-            }),
+            })),
             RunItem::Text("e".into()),
         ]);
         assert_eq!(
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn nested_tables_keep_their_captions() {
-        let inner = with(RunItem::Table(Table {
+        let inner = with(RunItem::Table(Box::new(Table {
             cells: vec![Cell {
                 paragraphs: vec![text("cell")],
                 ..Cell::default()
@@ -356,14 +356,14 @@ mod tests {
                 ..Caption::default()
             }),
             ..Table::default()
-        }));
-        let outer = with(RunItem::Table(Table {
+        })));
+        let outer = with(RunItem::Table(Box::new(Table {
             cells: vec![Cell {
                 paragraphs: vec![inner],
                 ..Cell::default()
             }],
             ..Table::default()
-        }));
+        })));
         assert_eq!(
             all(&document(vec![outer])),
             "| cell<br>caption |\n| --- |\n"
@@ -397,17 +397,17 @@ mod tests {
             ..Table::default()
         };
         assert_eq!(
-            all(&document(vec![with(RunItem::Table(table))])),
+            all(&document(vec![with(RunItem::Table(Box::new(table)))])),
             "| 가 | 나\\|다 |\n| --- | --- |\n| 라 |  |\n"
         );
     }
 
     #[test]
     fn notes_move_to_the_end_and_unwanted_paragraphs_are_left_out() {
-        let note = RunItem::Note(Note {
+        let note = RunItem::Note(Box::new(Note {
             paragraphs: vec![text("각주")],
             ..Note::default()
-        });
+        }));
         let doc = document(vec![text("앞"), with(note), text("뒤")]);
         let wanted = HashMap::from([(0, BTreeSet::from([1]))]);
         assert_eq!(write(&doc, &wanted), "[^1]\n\n[^1]: 각주\n");
@@ -427,7 +427,7 @@ mod tests {
             cells,
             ..Table::default()
         };
-        let out = all(&document(vec![with(RunItem::Table(table))]));
+        let out = all(&document(vec![with(RunItem::Table(Box::new(table)))]));
         assert!(!out.contains('|'));
     }
 
@@ -440,10 +440,10 @@ mod tests {
                 ..Cell::default()
             })
             .collect();
-        let paragraph = with(RunItem::Table(Table {
+        let paragraph = with(RunItem::Table(Box::new(Table {
             cells,
             ..Table::default()
-        }));
+        })));
         let document = Document::default();
         let mut writer = Writer::new(&document);
         for _ in 0..2000 {

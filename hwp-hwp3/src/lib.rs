@@ -5,8 +5,9 @@ mod hnc;
 use flate2::read::DeflateDecoder;
 use hwp_model::info::{DocumentInfo, Metadata, non_empty};
 use hwp_model::model::{
-    Blob, BlobKind, Border, BorderFill, Caption, Cell, CharPr, Document, FontFace, Margins, Note,
-    Page, ParaPr, Paragraph, Picture, Pos, Run, RunItem, Section, Shape, ShapeChild, Table,
+    Blob, BlobKind, Border, BorderFill, Caption, Cell, CharPr, ColumnDef, Document, Equation,
+    FontFace, Margins, Note, Page, ParaPr, Paragraph, Picture, Pos, Run, RunItem, Section, Shape,
+    ShapeChild, Table,
 };
 use hwp_model::report::{Fatal, Warning, WarningKind};
 use hwp_model::{ParseOptions, Parsed};
@@ -76,6 +77,7 @@ struct Builder {
     para_map: BTreeMap<ParaKey, i32>,
     border_map: BTreeMap<[u8; 6], i32>,
     last_para_pr_id: i32,
+    last_col_def: Option<ColumnDef>,
     note_seq: i32,
     picture_refs: Vec<String>,
     warnings: Vec<Warning>,
@@ -117,6 +119,7 @@ impl Builder {
             para_map: BTreeMap::new(),
             border_map: BTreeMap::new(),
             last_para_pr_id: 0,
+            last_col_def: None,
             note_seq: 0,
             picture_refs: Vec::new(),
             warnings: Vec::new(),
@@ -223,9 +226,9 @@ impl Builder {
         let right = i16::from_le_bytes([raw[2], raw[3]]);
         let indent = i16::from_le_bytes([raw[4], raw[5]]);
         let line_spacing = u16::from_le_bytes([raw[6], raw[7]]);
-        let prev = i16::from_le_bytes([raw[8], raw[9]]);
-        let next = i16::from_le_bytes([raw[10], raw[11]]);
-        let align = raw[12];
+        let next = i16::from_le_bytes([raw[8], raw[9]]);
+        let align = raw[11];
+        let prev = i16::from_le_bytes([raw[183], raw[184]]);
         let key = ParaKey {
             align,
             left,
@@ -471,9 +474,15 @@ pub fn parse(bytes: &[u8], options: &ParseOptions) -> Result<Parsed, Fatal> {
     let paragraphs = parse_para_list(&mut cursor, &mut builder, 0, max_depth);
     parse_additional_info(&mut cursor, &mut builder);
 
+    let (columns, column_gap) = paragraphs
+        .first()
+        .and_then(|p| p.columns.as_ref())
+        .map_or((1, 1134.0), |c| (c.count.max(1), c.gap));
     let section = Section {
         page,
         paragraphs,
+        columns,
+        column_gap,
         ..Section::default()
     };
     builder.document.sections.push(section);
@@ -547,10 +556,20 @@ fn parse_para(
     let base_char_raw = cursor.read_bytes(31)?;
     let base_char_pr = builder.intern_char(base_char_raw);
 
+    let mut para_columns: Option<ColumnDef> = None;
     let para_pr_id = if prev_para_shape == 0 && n_chars > 0 {
         let ps_raw = cursor.read_bytes(187)?;
         let id = builder.intern_para(ps_raw);
         builder.last_para_pr_id = id;
+        let parsed_cols = parse_hwp3_coldef(ps_raw);
+        if depth == 0 && parsed_cols != builder.last_col_def {
+            builder.last_col_def = parsed_cols.clone();
+            if parsed_cols.is_some() {
+                para_columns = parsed_cols;
+            } else {
+                para_columns = Some(ColumnDef::default());
+            }
+        }
         id
     } else {
         builder.last_para_pr_id
@@ -651,8 +670,8 @@ fn parse_para(
                 }
                 read_chars += 3;
                 flush_text(&mut runs, cur_char_pr, &mut cur_text);
-                if let Some(table) = parse_table(cursor, builder, depth + 1, max_depth) {
-                    push_item(&mut runs, cur_char_pr, RunItem::Table(table));
+                if let Some(item) = parse_box_or_table(cursor, builder, depth + 1, max_depth) {
+                    push_item(&mut runs, cur_char_pr, item);
                 }
             }
             11 => {
@@ -724,13 +743,13 @@ fn parse_para(
                 push_item(
                     &mut runs,
                     cur_char_pr,
-                    RunItem::Note(Note {
+                    RunItem::Note(Box::new(Note {
                         endnote,
                         number: builder.note_seq,
                         seq: builder.note_seq,
                         paragraphs: nested,
                         ..Note::default()
-                    }),
+                    })),
                 );
             }
             18..=21 => {
@@ -781,7 +800,42 @@ fn parse_para(
     Some(Paragraph {
         para_pr_id,
         runs,
+        columns: para_columns,
         ..Paragraph::default()
+    })
+}
+
+fn parse_hwp3_coldef(ps_raw: &[u8]) -> Option<ColumnDef> {
+    if ps_raw.len() < 180 {
+        return None;
+    }
+    let ncols = ps_raw[172];
+    if ncols < 2 {
+        return None;
+    }
+    let separator = ps_raw[173];
+    let spacing = u16::from_le_bytes([ps_raw[174], ps_raw[175]]);
+    let gap = (f64::from(spacing) * HWP3_TO_HWPUNIT).clamp(0.0, 10000.0);
+    let line_type = match separator {
+        0 => "NONE",
+        3 => "DOT",
+        4 => "DOUBLE_SLIM",
+        5 => "DASH",
+        _ => "SOLID",
+    };
+    let line_width = if separator == 0 {
+        0.0
+    } else if separator == 2 {
+        0.4
+    } else {
+        0.12
+    };
+    Some(ColumnDef {
+        count: i32::from(ncols.min(8)),
+        gap,
+        line_type: line_type.to_string(),
+        line_width,
+        ..ColumnDef::default()
     })
 }
 
@@ -794,13 +848,19 @@ struct RawCell {
     paragraphs: Vec<Paragraph>,
 }
 
-fn parse_table(
+fn parse_box_or_table(
     cursor: &mut Cursor<'_>,
     builder: &mut Builder,
     depth: usize,
     max_depth: usize,
-) -> Option<Table> {
+) -> Option<RunItem> {
     let hdr = cursor.read_bytes(84)?;
+    let box_xs = u16::from_le_bytes([hdr[42], hdr[43]]);
+    let box_ys = u16::from_le_bytes([hdr[44], hdr[45]]);
+    let xs = u16::from_le_bytes([hdr[52], hdr[53]]);
+    let ys = u16::from_le_bytes([hdr[54], hdr[55]]);
+    let baseline_raw = u16::from_le_bytes([hdr[76], hdr[77]]);
+    let box_type = u16::from_le_bytes([hdr[78], hdr[79]]);
     let n_cells = usize::from(u16::from_le_bytes([hdr[80], hdr[81]]));
     if n_cells > 16_384 {
         return None;
@@ -838,6 +898,79 @@ fn parse_table(
         paragraphs: caption_paras,
         ..Caption::default()
     });
+
+    if box_type == 2 {
+        let mut lines = Vec::new();
+        let mut eq_size = 1000.0;
+        let mut eq_color = 0u32;
+        if let Some(first_cell) = raw_cells.first() {
+            for p in &first_cell.paragraphs {
+                let mut line = String::new();
+                for r in &p.runs {
+                    if eq_size == 1000.0
+                        && let Some(cp) = builder.document.char_prs.get(r.char_pr_id as usize)
+                    {
+                        if cp.height > 0.0 {
+                            eq_size = cp.height;
+                        }
+                        eq_color = cp.text_color;
+                    }
+                    for item in &r.items {
+                        if let RunItem::Text(t) = item {
+                            line.push_str(t);
+                        }
+                    }
+                }
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    lines.push(trimmed.to_string());
+                }
+            }
+        }
+        let script = lines.join("\n");
+        if script.is_empty() {
+            return None;
+        }
+        let w = if box_xs > 0 {
+            f64::from(box_xs) * HWP3_TO_HWPUNIT
+        } else if xs > 0 {
+            f64::from(xs) * HWP3_TO_HWPUNIT
+        } else {
+            0.0
+        };
+        let h = if box_ys > 0 {
+            f64::from(box_ys) * HWP3_TO_HWPUNIT
+        } else if ys > 0 {
+            f64::from(ys) * HWP3_TO_HWPUNIT
+        } else {
+            0.0
+        };
+        let baseline = if (1..=100).contains(&baseline_raw) {
+            f64::from(baseline_raw)
+        } else {
+            0.0
+        };
+        return Some(RunItem::Shape(Box::new(Shape {
+            kind: "equation".to_string(),
+            width: w,
+            height: h,
+            pos: Pos {
+                treat_as_char: true,
+                ..Pos::default()
+            },
+            line_type: "NONE".to_string(),
+            text_vert_align: "TOP".to_string(),
+            equation: Some(Equation {
+                script,
+                size: eq_size,
+                color: eq_color,
+                baseline,
+                font: String::new(),
+            }),
+            caption,
+            ..Shape::default()
+        })));
+    }
 
     if raw_cells.is_empty() {
         return None;
@@ -920,7 +1053,7 @@ fn parse_table(
         });
     }
 
-    Some(Table {
+    Some(RunItem::Table(Box::new(Table {
         rows: rows as i32,
         cols: cols as i32,
         width: total_w.max(2000.0),
@@ -933,7 +1066,7 @@ fn parse_table(
         cells,
         caption,
         ..Table::default()
-    })
+    })))
 }
 
 fn dedup_edges(mut vals: Vec<u32>) -> Vec<u32> {
@@ -1149,7 +1282,7 @@ fn parse_hwp3_drawing(
                 ) {
                     children.push(ShapeChild {
                         frame: [[cx, cy], [child_shape.width, child_shape.height]],
-                        item: Box::new(RunItem::Shape(child_shape)),
+                        item: Box::new(RunItem::Shape(Box::new(child_shape))),
                         transform: None,
                     });
                 }
@@ -1158,7 +1291,7 @@ fn parse_hwp3_drawing(
                 scan += 4;
             }
         }
-        return Some(RunItem::Shape(Shape {
+        return Some(RunItem::Shape(Box::new(Shape {
             kind: "container".to_string(),
             width: width.clamp(100.0, 56000.0),
             height: height.clamp(100.0, 76000.0),
@@ -1168,7 +1301,7 @@ fn parse_hwp3_drawing(
             children,
             caption,
             ..Shape::default()
-        }));
+        })));
     }
     let shape = parse_hwp3_shape_body(
         &inline_data[32..],
@@ -1179,7 +1312,7 @@ fn parse_hwp3_drawing(
         depth,
         max_depth,
     )?;
-    Some(RunItem::Shape(shape))
+    Some(RunItem::Shape(Box::new(shape)))
 }
 
 fn parse_picture(
@@ -1262,14 +1395,14 @@ fn parse_picture(
     if width <= 0.0 || height <= 0.0 {
         return None;
     }
-    Some(RunItem::Picture(Picture {
+    Some(RunItem::Picture(Box::new(Picture {
         width: width.min(50000.0),
         height: height.min(70000.0),
         pos,
         binary_id: bin_id,
         caption,
         ..Picture::default()
-    }))
+    })))
 }
 
 fn parse_additional_info(cursor: &mut Cursor<'_>, builder: &mut Builder) {
@@ -1430,5 +1563,64 @@ mod tests {
         let mut c2 = Cursor::new(&add);
         parse_additional_info(&mut c2, &mut builder);
         assert!(builder.document.bins.iter().any(|b| b.id == "diag.wmf"));
+    }
+
+    #[test]
+    fn parses_hwp3_coldef_and_equation_box() {
+        let mut ps = vec![0u8; 187];
+        ps[11] = 3;
+        ps[172] = 2;
+        ps[173] = 1;
+        ps[174..176].copy_from_slice(&400u16.to_le_bytes());
+        let cols = parse_hwp3_coldef(&ps).expect("coldef");
+        assert_eq!(cols.count, 2);
+        assert_eq!(cols.gap, 1600.0);
+        assert_eq!(cols.line_type, "SOLID");
+
+        let mut eq_stream = Vec::new();
+        let mut hdr = vec![0u8; 84];
+        hdr[42..44].copy_from_slice(&1200u16.to_le_bytes());
+        hdr[44..46].copy_from_slice(&500u16.to_le_bytes());
+        hdr[76..78].copy_from_slice(&80u16.to_le_bytes());
+        hdr[78..80].copy_from_slice(&2u16.to_le_bytes());
+        hdr[80..82].copy_from_slice(&1u16.to_le_bytes());
+        eq_stream.extend(hdr);
+        eq_stream.extend(vec![0u8; 27]);
+        let script_str = "a over b";
+        let mut para = Vec::new();
+        para.push(1u8);
+        para.extend((script_str.len() as u16).to_le_bytes());
+        para.extend(0u16.to_le_bytes());
+        para.push(0u8);
+        para.push(0u8);
+        para.extend(0u32.to_le_bytes());
+        para.push(0u8);
+        let mut base_ch = vec![0u8; 31];
+        base_ch[0..2].copy_from_slice(&300u16.to_le_bytes());
+        para.extend(base_ch);
+        for b in script_str.bytes() {
+            para.extend(u16::from(b).to_le_bytes());
+        }
+        eq_stream.extend(para);
+        eq_stream.extend(vec![0u8; 43]);
+        eq_stream.extend(vec![0u8; 43]);
+
+        let mut builder = Builder::new();
+        builder.default_char_pr();
+        builder.default_para_pr();
+        let mut cursor = Cursor::new(&eq_stream);
+        let item = parse_box_or_table(&mut cursor, &mut builder, 0, 8).expect("equation");
+        match item {
+            RunItem::Shape(shape) => {
+                assert_eq!(shape.kind, "equation");
+                assert_eq!(shape.width, 4800.0);
+                assert_eq!(shape.height, 2000.0);
+                let eq = shape.equation.expect("equation payload");
+                assert_eq!(eq.script, "a over b");
+                assert_eq!(eq.baseline, 80.0);
+                assert_eq!(eq.size, 1200.0);
+            }
+            _ => panic!("expected equation shape"),
+        }
     }
 }

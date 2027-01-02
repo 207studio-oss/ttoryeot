@@ -194,7 +194,7 @@ fn text_page(fonts: &mut FontBook, face: usize, text: &str) -> Page {
         width: 300.0,
         height: 100.0,
         scale: 1.0,
-        items: vec![Item::Glyphs(GlyphRun {
+        items: vec![Item::Glyphs(Box::new(GlyphRun {
             face,
             size,
             origin: (20.0, 50.0),
@@ -206,7 +206,7 @@ fn text_page(fonts: &mut FontBook, face: usize, text: &str) -> Page {
             glyphs,
             text: text.to_string(),
             ranges,
-        })],
+        }))],
     }
 }
 

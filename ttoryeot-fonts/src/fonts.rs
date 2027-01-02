@@ -898,7 +898,7 @@ fn ink_of(data: &[u8], index: u32, text: &str) -> Ink {
     let outlines = font.outline_glyphs();
     let mut pen = InkPen::default();
     let (mut left, mut right) = (f32::MAX, f32::MIN);
-    let (mut top, mut bottom) = (f32::MAX, f32::MIN);
+    let (mut top, mut bottom) = (f32::MIN, f32::MAX);
     let mut drawn = false;
     let mut x = 0.0f32;
     for character in text.chars() {
@@ -1439,5 +1439,25 @@ mod tests {
         assert!(scanned.loaded.is_empty());
         assert!(scanned.files.is_empty());
         assert!(scanned.glyph(id, 'A').is_some());
+    }
+
+    #[test]
+    fn ink_bounds_are_finite_and_ordered_for_glyphs() {
+        let path = PathBuf::from("../assets/fonts/LiberationSans-Regular.ttf");
+        let mut book = FontBook::scan(std::slice::from_ref(&path));
+        let (id, _) = book.find("Liberation Sans", false).expect("face");
+        for sample in ["A", "[", "g"] {
+            let ink = book.ink(id, sample);
+            assert!(
+                ink.min_x.is_finite() && ink.max_x.is_finite(),
+                "{sample}: {ink:?}"
+            );
+            assert!(
+                ink.min_y.is_finite() && ink.max_y.is_finite(),
+                "{sample}: {ink:?}"
+            );
+            assert!(ink.min_y < ink.max_y, "{sample}: {ink:?}");
+            assert!(ink.min_y > -2.0 && ink.max_y < 2.0, "{sample}: {ink:?}");
+        }
     }
 }

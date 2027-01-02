@@ -71,7 +71,7 @@ fn picture_clip_uses_origin_and_extent_not_two_corners() {
         ..Picture::default()
     };
     let doc = doc_with_item(
-        RunItem::Picture(picture),
+        RunItem::Picture(Box::new(picture)),
         vec![Blob {
             id: "bin1".to_string(),
             kind: BlobKind::Picture,
@@ -141,7 +141,7 @@ fn arc_shapes_render_normal_pie_and_chord_beziers() {
             }),
             ..Shape::default()
         };
-        let doc = doc_with_item(RunItem::Shape(shape), Vec::new());
+        let doc = doc_with_item(RunItem::Shape(Box::new(shape)), Vec::new());
         let mut book = empty_book();
         let page = ttoryeot::render(&doc, &mut book).swap_remove(0);
         let has_fill = page
@@ -185,7 +185,7 @@ fn picture_grayscale_and_black_white_effects_emit_luma_in_pdf() {
             ..Picture::default()
         };
         let doc = doc_with_item(
-            RunItem::Picture(picture),
+            RunItem::Picture(Box::new(picture)),
             vec![Blob {
                 id: "bin1".to_string(),
                 kind: BlobKind::Picture,

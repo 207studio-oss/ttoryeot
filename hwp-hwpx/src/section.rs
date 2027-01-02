@@ -313,23 +313,26 @@ impl<'a> Parser<'a> {
                 match child.name.as_str() {
                     "t" => read_text(child, &mut run.items, &mut markpens),
                     "tab" => run.items.push(tab_item(child)),
-                    "tbl" => run.items.push(RunItem::Table(self.parse_table(child))),
-                    "pic" => run
+                    "tbl" => run
                         .items
-                        .push(RunItem::Picture(parse_picture(child, &mut |paragraph| {
-                            self.parse_paragraph(paragraph)
-                        }))),
+                        .push(RunItem::Table(Box::new(self.parse_table(child)))),
+                    "pic" => run.items.push(RunItem::Picture(Box::new(parse_picture(
+                        child,
+                        &mut |paragraph| self.parse_paragraph(paragraph),
+                    )))),
                     "rect" | "ellipse" | "line" | "polygon" | "curve" | "arc" | "container"
-                    | "textart" | "ole" | "chart" | "connectLine" => {
-                        run.items.push(RunItem::Shape(self.parse_shape(child)))
-                    }
-                    "equation" => run.items.push(RunItem::Shape(parse_equation(child))),
-                    "compose" => run.items.push(RunItem::Compose(Compose {
+                    | "textart" | "ole" | "chart" | "connectLine" => run
+                        .items
+                        .push(RunItem::Shape(Box::new(self.parse_shape(child)))),
+                    "equation" => run
+                        .items
+                        .push(RunItem::Shape(Box::new(parse_equation(child)))),
+                    "compose" => run.items.push(RunItem::Compose(Box::new(Compose {
                         text: child.attr("composeText").unwrap_or_default().to_string(),
                         shape: child.attr("circleType").unwrap_or_default().to_string(),
                         char_size: narrow(child.int("charSz").unwrap_or(0)),
                         overlap: child.attr("composeType") == Some("OVERLAP"),
-                    })),
+                    }))),
                     "secPr" => {
                         if self.depth == 1 && !self.in_master_page {
                             self.parse_sec_pr(child);
@@ -500,8 +503,8 @@ impl<'a> Parser<'a> {
                     format: child.attr("formatType").unwrap_or("DIGIT").to_string(),
                     side: child.attr("sideChar").unwrap_or("").to_string(),
                 }),
-                "footNote" => items.push(RunItem::Note(self.parse_note(child, false))),
-                "endNote" => items.push(RunItem::Note(self.parse_note(child, true))),
+                "footNote" => items.push(RunItem::Note(Box::new(self.parse_note(child, false)))),
+                "endNote" => items.push(RunItem::Note(Box::new(self.parse_note(child, true)))),
                 "pageNumCtrl" | "#text" => {}
                 _ => items.push(RunItem::Control(format!("hp:{}", child.name))),
             }

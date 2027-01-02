@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "hwp-hwp3"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "flate2",
  "hwp-model",
@@ -819,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "hwp-hwp5"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "aes",
  "cfb",
@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "hwp-hwpml"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "flate2",
  "hwp-model",
@@ -842,7 +842,7 @@ dependencies = [
 
 [[package]]
 name = "hwp-hwpx"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "aes",
  "crc32fast",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "hwp-model"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -1769,7 +1769,7 @@ dependencies = [
 
 [[package]]
 name = "ttoryeot"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "flate2",
  "image",
@@ -1782,14 +1782,14 @@ dependencies = [
 
 [[package]]
 name = "ttoryeot-alloc"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "ttoryeot-cli"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "clap",
  "serde",
@@ -1802,7 +1802,7 @@ dependencies = [
 
 [[package]]
 name = "ttoryeot-doc"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "cfb",
  "encoding_rs",
@@ -1811,7 +1811,7 @@ dependencies = [
 
 [[package]]
 name = "ttoryeot-docx"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "cfb",
  "hwp-hwpx",
@@ -1821,14 +1821,14 @@ dependencies = [
 
 [[package]]
 name = "ttoryeot-equation"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "hwp-model",
 ]
 
 [[package]]
 name = "ttoryeot-ffi"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "libc",
  "serde_json",
@@ -1839,7 +1839,7 @@ dependencies = [
 
 [[package]]
 name = "ttoryeot-fonts"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "hwp-model",
  "skrifa 0.42.1",
@@ -1850,7 +1850,7 @@ dependencies = [
 
 [[package]]
 name = "ttoryeot-hwp-core"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "aes",
  "cfb",
@@ -1902,7 +1902,7 @@ dependencies = [
 
 [[package]]
 name = "ttoryeot-layout"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "hwp-model",
  "image",
@@ -1913,7 +1913,7 @@ dependencies = [
 
 [[package]]
 name = "ttoryeot-mcp"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -1930,14 +1930,14 @@ dependencies = [
 
 [[package]]
 name = "ttoryeot-metafile"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "encoding_rs",
 ]
 
 [[package]]
 name = "ttoryeot-raster"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "hayro",
  "image",
@@ -1949,7 +1949,7 @@ dependencies = [
 
 [[package]]
 name = "ttoryeot-rtf"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "encoding_rs",
  "hwp-model",
@@ -1957,7 +1957,7 @@ dependencies = [
 
 [[package]]
 name = "ttoryeot-score"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "hayro",
  "libc",

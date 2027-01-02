@@ -105,7 +105,7 @@ impl<'a> Typesetter<'a> {
             }
             let (face, glyph, width) = self.glyph(c, bold, size);
             if run.as_ref().is_some_and(|r| r.face != face) {
-                items.push(Item::Glyphs(run.take().unwrap()));
+                items.push(Item::Glyphs(Box::new(run.take().unwrap())));
             }
             let current = run.get_or_insert_with(|| GlyphRun {
                 face,
@@ -127,7 +127,7 @@ impl<'a> Typesetter<'a> {
             advance += width;
         }
         if let Some(run) = run {
-            items.push(Item::Glyphs(run));
+            items.push(Item::Glyphs(Box::new(run)));
         }
         advance
     }

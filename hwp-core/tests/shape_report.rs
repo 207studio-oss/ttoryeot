@@ -17,7 +17,7 @@ fn paragraphs(item: RunItem) -> Vec<Paragraph> {
 
 #[test]
 fn fill_distribution_visits_every_shape_location_and_combined_fills() {
-    let filled = RunItem::Shape(Shape {
+    let filled = RunItem::Shape(Box::new(Shape {
         fill_color: Some(0x112233),
         gradient: Some(Gradient {
             kind: "LINEAR".into(),
@@ -37,14 +37,14 @@ fn fill_distribution_visits_every_shape_location_and_combined_fills() {
             effect: "REAL_PIC".into(),
         }),
         ..Shape::default()
-    });
+    }));
     let nested = paragraphs(filled.clone());
     let caption = Some(Caption {
         paragraphs: nested.clone(),
         ..Caption::default()
     });
     let items = vec![
-        RunItem::Shape(Shape {
+        RunItem::Shape(Box::new(Shape {
             kind: "container".into(),
             paragraphs: nested.clone(),
             caption: caption.clone(),
@@ -54,23 +54,23 @@ fn fill_distribution_visits_every_shape_location_and_combined_fills() {
                 transform: None,
             }],
             ..Shape::default()
-        }),
-        RunItem::Table(Table {
+        })),
+        RunItem::Table(Box::new(Table {
             cells: vec![Cell {
                 paragraphs: nested.clone(),
                 ..Cell::default()
             }],
             caption: caption.clone(),
             ..Table::default()
-        }),
-        RunItem::Picture(Picture {
+        })),
+        RunItem::Picture(Box::new(Picture {
             caption,
             ..Picture::default()
-        }),
-        RunItem::Note(Note {
+        })),
+        RunItem::Note(Box::new(Note {
             paragraphs: nested.clone(),
             ..Note::default()
-        }),
+        })),
         RunItem::Header {
             paragraphs: nested.clone(),
             applies: "BOTH".into(),

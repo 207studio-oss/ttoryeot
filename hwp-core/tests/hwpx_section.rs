@@ -198,10 +198,10 @@ fn ctrl_header_footer_colpr_pagenum_with_header_paragraphs_counted_in_section_or
                 format: "ROMAN_CAPITAL".to_string(),
                 side: "-".to_string(),
             },
-            RunItem::Note(Note {
+            RunItem::Note(Box::new(Note {
                 seq: 1,
                 ..Note::default()
-            }),
+            })),
         ]
     );
 }
@@ -694,12 +694,12 @@ fn hwpx_compose() {
     let items = &section.paragraphs[0].runs[0].items;
     assert_eq!(
         items[1],
-        RunItem::Compose(Compose {
+        RunItem::Compose(Box::new(Compose {
             text: "10".to_string(),
             shape: "SHAPE_REVERSAL_CIRCLE".to_string(),
             char_size: -3,
             overlap: false,
-        })
+        }))
     );
     assert_eq!(items[2], RunItem::Text("뒤".to_string()));
 }

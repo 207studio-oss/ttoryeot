@@ -92,6 +92,9 @@ fn fills(page: &Page) -> Vec<(usize, Rect)> {
         .iter()
         .enumerate()
         .filter_map(|(at, item)| {
+            if let Item::FillRect { rect, .. } = item {
+                return Some((at, *rect));
+            }
             let Item::Fill { path, .. } = item else {
                 return None;
             };
@@ -324,7 +327,7 @@ fn a_table_inside_a_bordered_paragraph_keeps_the_outer_box() {
         ..Table::default()
     };
     let mut host = styled("", 1);
-    host.runs[0].items = vec![RunItem::Table(table)];
+    host.runs[0].items = vec![RunItem::Table(Box::new(table))];
     let pp = ParaPr {
         connect: true,
         ..ParaPr::default()
@@ -635,7 +638,7 @@ fn split_tables_follow_uneven_column_offsets() {
     };
     let def = uneven(2, &[1.0, 3.0], &[0.2], "LEFT");
     let mut doc = in_columns(def, &[""]);
-    doc.sections[0].paragraphs[0].runs[0].items = vec![RunItem::Table(table)];
+    doc.sections[0].paragraphs[0].runs[0].items = vec![RunItem::Table(Box::new(table))];
     doc.sections[0].page.height = 18_000.0;
     let page = &render(&doc)[0];
     near(left_of(page, "r5") - left_of(page, "r0"), 1.2 * 500.0 / 4.2);

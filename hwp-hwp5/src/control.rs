@@ -354,7 +354,7 @@ pub(super) fn parse_control_record<D: AsRef<[u8]>>(
                 caption,
                 context,
             );
-            Some(RunItem::Table(table))
+            Some(RunItem::Table(Box::new(table)))
         }
         GSO => {
             let common = parse_common(&mut reader);
@@ -376,7 +376,7 @@ pub(super) fn parse_control_record<D: AsRef<[u8]>>(
                 picture.z_order = common.z_order;
                 picture.caption = caption;
                 read_picture(&mut picture, picture_record, context.state.max_bin);
-                return Some(RunItem::Picture(picture));
+                return Some(RunItem::Picture(Box::new(picture)));
             }
             let mut shape = blank_shape(common.pos, common.margins);
             shape.width = common.width;
@@ -390,13 +390,13 @@ pub(super) fn parse_control_record<D: AsRef<[u8]>>(
                 shape.kind = "container".to_string();
                 shape.line_type = "NONE".to_string();
                 shape.children = group_children(component_record, context);
-                return Some(RunItem::Shape(shape));
+                return Some(RunItem::Shape(Box::new(shape)));
             }
             apply_geometry(&mut shape, component_record, &component, [0.0, 0.0]);
             if let Some(group) = list_groups(&component_record.children).next() {
                 read_text_box(&mut shape, &group, context);
             }
-            Some(RunItem::Shape(shape))
+            Some(RunItem::Shape(Box::new(shape)))
         }
         EQED => {
             let common = parse_common(&mut reader);
@@ -409,7 +409,7 @@ pub(super) fn parse_control_record<D: AsRef<[u8]>>(
             shape.z_order = common.z_order;
             shape.line_type = "NONE".to_string();
             shape.equation = Some(equation);
-            Some(RunItem::Shape(shape))
+            Some(RunItem::Shape(Box::new(shape)))
         }
         SECD => {
             if reader.remaining() >= 14 {
@@ -547,7 +547,7 @@ pub(super) fn parse_control_record<D: AsRef<[u8]>>(
             if let Some(group) = list_groups(&record.children).next() {
                 note.paragraphs = parse_nested(group.paragraphs(), context);
             }
-            Some(RunItem::Note(note))
+            Some(RunItem::Note(Box::new(note)))
         }
         TCMP => {
             let text = reader.hwp_string();
@@ -558,12 +558,12 @@ pub(super) fn parse_control_record<D: AsRef<[u8]>>(
                 .to_string();
             let char_size = i32::from(reader.i8());
             let overlap = reader.u8() == 0;
-            Some(RunItem::Compose(Compose {
+            Some(RunItem::Compose(Box::new(Compose {
                 text,
                 shape,
                 char_size,
                 overlap,
-            }))
+            })))
         }
         _ => Some(RunItem::Control(fourcc(id))),
     }
@@ -683,7 +683,7 @@ mod tests {
         let mut paras = vec![hwp_model::Paragraph {
             runs: vec![hwp_model::Run {
                 items: vec![
-                    hwp_model::RunItem::Shape(hwp_model::Shape {
+                    hwp_model::RunItem::Shape(Box::new(hwp_model::Shape {
                         pos: hwp_model::Pos {
                             treat_as_char: false,
                             vert_rel_to: "PAPER".into(),
@@ -691,8 +691,8 @@ mod tests {
                             ..hwp_model::Pos::default()
                         },
                         ..hwp_model::Shape::default()
-                    }),
-                    hwp_model::RunItem::Shape(hwp_model::Shape {
+                    })),
+                    hwp_model::RunItem::Shape(Box::new(hwp_model::Shape {
                         pos: hwp_model::Pos {
                             treat_as_char: true,
                             vert_rel_to: "PAPER".into(),
@@ -700,7 +700,7 @@ mod tests {
                             ..hwp_model::Pos::default()
                         },
                         ..hwp_model::Shape::default()
-                    }),
+                    })),
                 ],
                 ..hwp_model::Run::default()
             }],

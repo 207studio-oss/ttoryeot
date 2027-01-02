@@ -91,7 +91,10 @@ fn wide_inline_table_after_a_control_stays_on_the_first_flowed_line() {
         ..Table::default()
     };
     let doc = document(vec![paragraph(
-        vec![RunItem::Control("secd".to_string()), RunItem::Table(table)],
+        vec![
+            RunItem::Control("secd".to_string()),
+            RunItem::Table(Box::new(table)),
+        ],
         Vec::new(),
     )]);
     let (page, baseline) = find(&render(&doc), 'A');
@@ -127,7 +130,11 @@ fn letter_after(tables: Vec<Table>, spacer: f64, gap: f64) -> Document {
     document(vec![
         text("S", vec![line(0.0, spacer, 600.0)]),
         paragraph(
-            tables.into_iter().map(RunItem::Table).collect(),
+            tables
+                .into_iter()
+                .map(Box::new)
+                .map(RunItem::Table)
+                .collect(),
             vec![line(table_top, height, 600.0)],
         ),
         text("Z", vec![line(z_top, 1000.0, 600.0)]),
@@ -171,7 +178,7 @@ fn column_separator_respects_a_spanning_float_and_a_grown_table() {
         line_width: 0.2,
         ..ColumnDef::default()
     });
-    first.runs[0].items = vec![RunItem::Shape(Shape {
+    first.runs[0].items = vec![RunItem::Shape(Box::new(Shape {
         width: 45000.0,
         height: 6000.0,
         line_type: "NONE".to_string(),
@@ -180,7 +187,7 @@ fn column_separator_respects_a_spanning_float_and_a_grown_table() {
             ..Pos::default()
         },
         ..Shape::default()
-    })];
+    }))];
 
     let pages = render(&doc);
     let (page, a) = find(&pages, 'A');
@@ -238,7 +245,7 @@ fn cell_paragraphs_that_overlap_only_by_negative_line_spacing_keep_their_stored_
     table.height = 1600.0;
     table.cells[0].height = 1600.0;
     let doc = document(vec![paragraph(
-        vec![RunItem::Table(table)],
+        vec![RunItem::Table(Box::new(table))],
         vec![line(0.0, 1600.0, 600.0)],
     )]);
     let pages = render(&doc);
@@ -261,7 +268,10 @@ fn stacked_cells_that_already_fit_the_stored_height_leave_later_paragraphs_in_pl
 #[test]
 fn flowed_line_holding_a_stacked_table_is_not_grown_twice() {
     let doc = document(vec![
-        paragraph(vec![RunItem::Table(overlapping_cell_table())], Vec::new()),
+        paragraph(
+            vec![RunItem::Table(Box::new(overlapping_cell_table()))],
+            Vec::new(),
+        ),
         paragraph(vec![RunItem::Text("Z".to_string())], Vec::new()),
     ]);
     let pages = render(&doc);

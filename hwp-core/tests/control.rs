@@ -154,7 +154,7 @@ fn run(record: &Record, section: &mut Section, state: &mut ParseState) -> Option
 
 fn table_of(item: Option<RunItem>) -> hwp_core::model::Table {
     match item {
-        Some(RunItem::Table(table)) => table,
+        Some(RunItem::Table(table)) => *table,
         other => panic!("expected table, got {other:?}"),
     }
 }
